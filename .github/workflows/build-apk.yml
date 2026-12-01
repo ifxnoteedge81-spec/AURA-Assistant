@@ -1,0 +1,107 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.6.0'
+          cache-provider: basic
+
+      - name: Install Android SDK packages
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"'
+
+      - name: Configure NDK and Go Mobile
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          GOPATH_BIN="$(go env GOPATH)/bin"
+          echo "$GOPATH_BIN" >> "$GITHUB_PATH"
+          export PATH="$GOPATH_BIN:$PATH"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          gomobile init
+
+      - name: Build Whatsmeow Android AAR
+        working-directory: android-app/wa-bridge
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          mkdir -p ../app/libs
+          go get go.mau.fi/whatsmeow@latest modernc.org/sqlite@latest golang.org/x/mobile/bind@latest google.golang.org/protobuf@latest
+          go mod tidy
+          gomobile bind -v -target=android/arm64,android/arm -androidapi 26 -o ../app/libs/whatsmeow.aar .
+
+      - name: Cache persistent debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
+      - name: Ensure consistent debug keystore exists
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore ~/.android/debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build debug APK
+        working-directory: android-app
+        run: gradle :app:assembleDebug -PappVersionCode=${{ github.run_number }} -PappVersionName=1.0.${{ github.run_number }} --no-daemon --stacktrace
+
+      - name: Prepare Release Metadata
+        run: |
+          printf '{"versionCode":%s,"versionName":"1.0.%s","apkName":"app-debug.apk"}\n' "${{ github.run_number }}" "${{ github.run_number }}" > version.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-debug
+          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Publish rolling GitHub Release for in-place updates
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: latest
+          name: Latest WhatsApp Mobile Build (v1.0.${{ github.run_number }})
+          body: |
+            Automated WhatsApp-only Mobile APK build.
+            VERSION_CODE=${{ github.run_number }}
+          files: |
+            android-app/app/build/outputs/apk/debug/app-debug.apk
+            version.json
+          overwrite_files: true
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

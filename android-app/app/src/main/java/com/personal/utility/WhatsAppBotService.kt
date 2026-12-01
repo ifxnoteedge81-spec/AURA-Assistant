@@ -1,0 +1,656 @@
+package com.personal.utility
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.IBinder
+import org.json.JSONObject
+import wabridge.EventCallback
+import wabridge.Wabridge
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Collections
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import kotlin.random.Random
+
+class WhatsAppBotService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.personal.utility.ACTION_START"
+        const val ACTION_STOP = "com.personal.utility.ACTION_STOP"
+        const val ACTION_PAIR = "com.personal.utility.ACTION_PAIR"
+        const val ACTION_LOGOUT = "com.personal.utility.ACTION_LOGOUT"
+        const val EXTRA_PHONE = "extra_phone"
+        private const val CHANNEL_ID = "wanexus_wa_channel"
+        private const val NOTIF_ID = 1001
+
+        @Volatile
+        var currentStatus: String = "Disconnected"
+            private set
+
+        @Volatile
+        var lastPairingCode: String = ""
+            private set
+
+        private val recentLogs = Collections.synchronizedList(mutableListOf<String>())
+        private val listeners = Collections.synchronizedSet(mutableSetOf<ServiceUiListener>())
+
+        fun addUiListener(l: ServiceUiListener) {
+            listeners.add(l)
+            l.onStatusUpdate(currentStatus, lastPairingCode)
+            l.onLogsUpdated(getLogsSnapshot())
+        }
+
+        fun removeUiListener(l: ServiceUiListener) {
+            listeners.remove(l)
+        }
+
+        fun getLogsSnapshot(): String = synchronized(recentLogs) {
+            recentLogs.joinToString("\n").ifEmpty { "Ready." }
+        }
+
+        fun appendLog(msg: String) {
+            val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+            synchronized(recentLogs) {
+                recentLogs.add(0, "[$ts] $msg")
+                if (recentLogs.size > 60) recentLogs.removeAt(recentLogs.lastIndex)
+            }
+            val snap = getLogsSnapshot()
+            synchronized(listeners) {
+                for (l in listeners) l.onLogsUpdated(snap)
+            }
+        }
+    }
+
+    interface ServiceUiListener {
+        fun onStatusUpdate(status: String, pairingCode: String)
+        fun onLogsUpdated(logsText: String)
+    }
+
+    private lateinit var store: BotConfigStore
+    private val workerExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val chatQueues = ConcurrentHashMap<String, ExecutorService>()
+    private val dmCooldowns = ConcurrentHashMap<String, Long>()
+    private val groupCooldowns = ConcurrentHashMap<String, Long>()
+    private val storyCooldowns = ConcurrentHashMap<String, Long>()
+    private val seenIncomingIds = Collections.synchronizedSet(LinkedHashSet<String>())
+
+    override fun onCreate() {
+        super.onCreate()
+        store = BotConfigStore(this)
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureForeground("WaNexus WhatsApp running (mobile data)")
+
+        when (intent?.action) {
+            ACTION_STOP -> {
+                workerExecutor.execute {
+                    try {
+                        Wabridge.stop()
+                    } catch (_: Exception) {}
+                    updateStatus("Disconnected", "")
+                    appendLog("WhatsApp service stopped by owner.")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_LOGOUT -> {
+                workerExecutor.execute {
+                    try {
+                        Wabridge.logout()
+                        appendLog("WhatsApp session logged out & unlinked.")
+                    } catch (e: Exception) {
+                        appendLog("Logout note: ${e.message}")
+                    }
+                    updateStatus("Logged Out", "")
+                }
+                return START_STICKY
+            }
+            ACTION_PAIR -> {
+                val phone = intent.getStringExtra(EXTRA_PHONE)?.trim().orEmpty()
+                workerExecutor.execute {
+                    startBridgeIfNeeded()
+                    try {
+                        appendLog("Requesting pairing code for $phone...")
+                        val code = Wabridge.requestPairingCode(phone)
+                        updateStatus("Awaiting Pairing", code)
+                        appendLog("Pairing Code generated: $code")
+                    } catch (e: Exception) {
+                        appendLog("Pairing failed: ${e.message}")
+                    }
+                }
+                return START_STICKY
+            }
+            else -> {
+                workerExecutor.execute {
+                    startBridgeIfNeeded()
+                }
+                return START_STICKY
+            }
+        }
+    }
+
+    private fun startBridgeIfNeeded() {
+        if (!hasInternetConnection()) {
+            updateStatus("Waiting for Mobile Data", lastPairingCode)
+            appendLog("No active internet/mobile data connection.")
+            return
+        }
+        val dbFile = File(filesDir, "whatsmeow_session.db").absolutePath
+        try {
+            Wabridge.start(dbFile, bridgeCallback)
+        } catch (e: Exception) {
+            appendLog("WhatsApp start error: ${e.message}")
+            updateStatus("Error", lastPairingCode)
+        }
+    }
+
+    private val bridgeCallback = object : EventCallback {
+        override fun onStatus(status: String) {
+            val label = when (status) {
+                "connected" -> "Connected (Online)"
+                "connecting" -> "Connecting..."
+                "awaiting_pairing" -> "Ready to Pair (Enter Phone)"
+                "logged_out" -> "Logged Out (Pair Again)"
+                else -> "Disconnected"
+            }
+            val code = if (status == "connected") "" else lastPairingCode
+            updateStatus(label, code)
+            ensureForeground("WaNexus: $label")
+        }
+
+        override fun onPairingCode(code: String) {
+            updateStatus("Enter Code in WhatsApp", code)
+        }
+
+        override fun onLog(level: String, msg: String) {
+            appendLog("[$level] $msg")
+        }
+
+        override fun onOwnerManualMessage(chatJid: String, text: String) {
+            val s = store.loadSettings()
+            store.appendTurn(chatJid, "assistant", text)
+            if (s.takeoverPauseMin > 0) {
+                val until = System.currentTimeMillis() + s.takeoverPauseMin * 60_000L
+                store.setTakeoverUntil(chatJid, until)
+                appendLog("Owner typed in ${chatJid.substringBefore('@')}; AI paused ${s.takeoverPauseMin}m.")
+            }
+        }
+
+        override fun onIncomingMessage(jsonPayload: String) {
+            val data = try { JSONObject(jsonPayload) } catch (_: Exception) { return }
+            val msgId = data.optString("msgId", "")
+            val chatJid = data.optString("chatJid", "")
+            if (chatJid.isEmpty()) return
+
+            // Strictly deduplicate per msgId to prevent double processing
+            if (msgId.isNotEmpty()) {
+                synchronized(seenIncomingIds) {
+                    if (!seenIncomingIds.add(msgId)) return
+                    if (seenIncomingIds.size > 500) {
+                        val iter = seenIncomingIds.iterator()
+                        if (iter.hasNext()) {
+                            iter.next()
+                            iter.remove()
+                        }
+                    }
+                }
+            }
+
+            enqueueForChat(chatJid) {
+                handleIncomingQueued(data)
+            }
+        }
+    }
+
+    private fun enqueueForChat(chatJid: String, task: () -> Unit) {
+        val queue = chatQueues.computeIfAbsent(chatJid) { Executors.newSingleThreadExecutor() }
+        queue.execute {
+            try {
+                if (hasInternetConnection()) task()
+            } catch (e: Exception) {
+                appendLog("Queue error (${chatJid.substringBefore('@')}): ${e.message}")
+            }
+        }
+    }
+
+    private fun handleIncomingQueued(data: JSONObject) {
+        val settings = store.loadSettings()
+        val msgId = data.optString("msgId", "")
+        val chatJid = data.optString("chatJid", "")
+        val senderJid = data.optString("senderJid", chatJid)
+        val rawSenderJid = data.optString("rawSenderJid", senderJid).ifBlank { senderJid }
+        val senderPhone = data.optString("senderPhone", "")
+        val senderName = data.optString("senderName", "").ifBlank { senderPhone.ifBlank { "Friend" } }
+        val groupName = data.optString("groupName", "WhatsApp Group")
+        val rawText = data.optString("text", "")
+        val mediaKind = data.optString("mediaKind", "text")
+        val isGroup = data.optBoolean("isGroup", false)
+        val isStory = data.optBoolean("isStory", false)
+        val isSelfChat = data.optBoolean("isSelfChat", false)
+        val isDirectlyAddressed = data.optBoolean("isDirectlyAddressed", false)
+        val senderIsAdmin = data.optBoolean("senderIsAdmin", false)
+        val botIsAdmin = data.optBoolean("botIsAdmin", false)
+
+        // 1. Self-Chat Copilot (works directly from your own WhatsApp chat!)
+        if (isSelfChat) {
+            if (!settings.selfChatEnabled || rawText.isBlank()) return
+            if (rawText.startsWith(".")) {
+                if (handleDotCommand(rawText, chatJid, rawSenderJid, msgId, false, senderIsAdmin, botIsAdmin, isSelfChat = true, settings = settings)) {
+                    return
+                }
+            }
+            val reply = SelfChatCopilot.handleCommand(rawText, store, currentStatus) { updated ->
+                appendLog("Settings updated via Self-Chat.")
+                ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
+            }
+            sendHumanizedText(chatJid, rawSenderJid, msgId, reply, msgId, rawSenderJid, rawText, settings, markReadFirst = false, useHumanDelay = false)
+            appendLog("Self-Chat handled command.")
+            return
+        }
+
+        // Master Switch Check (Single Engine Guard)
+        if (!settings.masterEnabled) return
+
+        // 2. Story Automation (status@broadcast)
+        if (isStory) {
+            if (!settings.storyAutoEnabled) return
+            val cooldownMs = settings.storyCooldownMin * 60_000L
+            val last = storyCooldowns[senderJid] ?: 0L
+            if (System.currentTimeMillis() - last < cooldownMs) return
+            if (store.getDailyReplyCount() >= settings.dailyLimit) return
+
+            storyCooldowns[senderJid] = System.currentTimeMillis()
+            try { Wabridge.markRead(chatJid, rawSenderJid, msgId) } catch (_: Exception) {}
+
+            val storyEmoji = when {
+                Regex("(haha|হাহা|😂|lol|funny)", RegexOption.IGNORE_CASE).containsMatchIn(rawText) -> "😂"
+                Regex("(sad|কষ্ট|মন খারাপ|😢|😭)", RegexOption.IGNORE_CASE).containsMatchIn(rawText) -> "🫂"
+                else -> "❤️"
+            }
+            if (settings.reactionsEnabled) {
+                try { Wabridge.sendReaction(chatJid, rawSenderJid, msgId, storyEmoji) } catch (_: Exception) {}
+            }
+
+            val captionDesc = if (rawText.isNotBlank()) "[Story ($mediaKind): $rawText]" else "[Story ($mediaKind) from $senderName]"
+            val turns = store.getTurns(senderJid)
+            val dmRes = AiBrainEngine.generateDmReply(
+                settings = settings,
+                geminiKeys = store.getGeminiKeys(),
+                contactName = senderName,
+                incomingText = captionDesc,
+                turns = turns,
+                policy = store.findContactPolicy(senderJid, senderPhone),
+                isStoryReply = true
+            )
+            if (dmRes.replyText.isNotBlank()) {
+                sendHumanizedText(senderJid, senderJid, "", dmRes.replyText, "", "", "", settings, markReadFirst = false)
+                store.appendTurn(senderJid, "user", captionDesc)
+                store.appendTurn(senderJid, "assistant", dmRes.replyText)
+                store.incrementDailyReplyCount()
+                appendLog("Story react ($storyEmoji) + reply -> $senderName")
+            }
+            return
+        }
+
+        // 3. Group Anti-Link Protection
+        if (isGroup && rawText.isNotBlank() && !rawText.startsWith(".antilink", true)) {
+            if (store.isGroupAntilinkEnabled(chatJid, settings.antiLinkEnabled) && AiBrainEngine.containsLink(rawText)) {
+                if (botIsAdmin && !senderIsAdmin) {
+                    try {
+                        Wabridge.deleteMessage(chatJid, rawSenderJid, msgId)
+                        val tag = senderPhone.ifBlank { rawSenderJid.substringBefore('@') }
+                        Wabridge.sendText(
+                            chatJid,
+                            "🚫 *Anti-Link Protection*\n@$tag, এই গ্রুপে লিংক দেওয়া নিষেধ। আপনার মেসেজ ডিলিট করা হয়েছে।",
+                            "", "", "", rawSenderJid
+                        )
+                        appendLog("Anti-Link deleted message in $groupName from $senderName")
+                    } catch (e: Exception) {
+                        appendLog("Anti-Link error: ${e.message}")
+                    }
+                    return
+                }
+            }
+        }
+
+        // 4. Dot Commands (.)
+        if (rawText.startsWith(".")) {
+            if (handleDotCommand(rawText, chatJid, rawSenderJid, msgId, isGroup, senderIsAdmin, botIsAdmin, isSelfChat = false, settings = settings)) {
+                return
+            }
+        }
+
+        // Effective text (supports media tags too)
+        val effectiveText = when {
+            rawText.isNotBlank() && mediaKind == "text" -> rawText
+            rawText.isNotBlank() -> "[$mediaKind: $rawText]"
+            mediaKind == "reaction" -> return
+            else -> "[$mediaKind message from $senderName]"
+        }
+
+        // Contact policy check (mute_ai applies to both DM & Group)
+        val policy = store.findContactPolicy(senderJid, senderPhone)
+        if (policy?.mode == "mute_ai") {
+            store.appendTurn(chatJid, "user", if (isGroup) "$senderName: $effectiveText" else effectiveText)
+            return
+        }
+
+        // Owner Manual Takeover Pause Check
+        if (System.currentTimeMillis() < store.getTakeoverUntil(chatJid)) {
+            store.appendTurn(chatJid, "user", if (isGroup) "$senderName: $effectiveText" else effectiveText)
+            return
+        }
+
+        // Daily Limit Check
+        if (store.getDailyReplyCount() >= settings.dailyLimit) {
+            store.appendTurn(chatJid, "user", if (isGroup) "$senderName: $effectiveText" else effectiveText)
+            appendLog("Daily reply safety limit reached (${settings.dailyLimit}).")
+            return
+        }
+
+        // 5. Group AI Clone
+        if (isGroup) {
+            if (!store.isGroupAiEnabledForChat(chatJid, settings.groupAiEnabled)) {
+                store.appendTurn(chatJid, "user", "$senderName: $effectiveText")
+                return
+            }
+            val now = System.currentTimeMillis()
+            val lastGrp = groupCooldowns[chatJid] ?: 0L
+            val canTextReply = now - lastGrp >= settings.groupCooldownSec * 1000L
+
+            val turns = store.getTurns(chatJid)
+            val decision = AiBrainEngine.generateGroupAction(
+                settings = settings,
+                geminiKeys = store.getGeminiKeys(),
+                groupName = groupName,
+                senderName = senderName,
+                incomingText = effectiveText,
+                turns = turns,
+                isDirectlyAddressed = isDirectlyAddressed,
+                canTextReply = canTextReply
+            )
+
+            store.appendTurn(chatJid, "user", "$senderName: $effectiveText")
+
+            if ((decision.action == "react" || decision.action == "reply_and_react") &&
+                settings.reactionsEnabled && decision.reactionEmoji.isNotEmpty()
+            ) {
+                try {
+                    Wabridge.sendReaction(chatJid, rawSenderJid, msgId, decision.reactionEmoji)
+                    appendLog("Group react ${decision.reactionEmoji} in $groupName")
+                } catch (_: Exception) {}
+            }
+
+            if ((decision.action == "reply" || decision.action == "reply_and_react") && decision.replyText.isNotBlank()) {
+                groupCooldowns[chatJid] = System.currentTimeMillis()
+                val quoteId = if (decision.shouldQuote) msgId else ""
+                val quoteSender = if (decision.shouldQuote) rawSenderJid else ""
+                val quoteTxt = if (decision.shouldQuote) rawText else ""
+                sendHumanizedText(chatJid, rawSenderJid, msgId, decision.replyText, quoteId, quoteSender, quoteTxt, settings)
+                store.appendTurn(chatJid, "assistant", decision.replyText)
+                store.incrementDailyReplyCount()
+                appendLog("Group reply ($groupName · ${decision.providerUsed})")
+            }
+            return
+        }
+
+        // 6. Private DM Auto-Reply
+        if (!settings.autoReplyEnabled) {
+            store.appendTurn(chatJid, "user", effectiveText)
+            return
+        }
+
+        val effectiveCooldownMs = if (policy?.mode == "long_engage") 2000L else settings.dmCooldownSec * 1000L
+        val lastDm = dmCooldowns[chatJid] ?: 0L
+        if (System.currentTimeMillis() - lastDm < effectiveCooldownMs) {
+            store.appendTurn(chatJid, "user", effectiveText)
+            return
+        }
+
+        val turns = store.getTurns(chatJid)
+        if (policy?.mode == "hold_wait") {
+            dmCooldowns[chatJid] = System.currentTimeMillis()
+            val prev = turns.filter { it.role == "assistant" }.map { it.text }
+            val holdText = AiBrainEngine.generateHoldReply(senderName, policy.note, settings.ownerName, prev)
+            sendHumanizedText(chatJid, rawSenderJid, msgId, holdText, msgId, rawSenderJid, rawText, settings)
+            store.appendTurn(chatJid, "user", effectiveText)
+            store.appendTurn(chatJid, "assistant", holdText)
+            store.incrementDailyReplyCount()
+            appendLog("DM Hold/Wait -> $senderName")
+            return
+        }
+
+        val aiRes = AiBrainEngine.generateDmReply(
+            settings = settings,
+            geminiKeys = store.getGeminiKeys(),
+            contactName = senderName,
+            incomingText = effectiveText,
+            turns = turns,
+            policy = policy
+        )
+
+        store.appendTurn(chatJid, "user", effectiveText)
+        dmCooldowns[chatJid] = System.currentTimeMillis()
+
+        if (settings.reactionsEnabled && aiRes.reactionEmoji.isNotEmpty()) {
+            try { Wabridge.sendReaction(chatJid, rawSenderJid, msgId, aiRes.reactionEmoji) } catch (_: Exception) {}
+        }
+
+        val shouldQuote = Random.nextFloat() < 0.45f && rawText.isNotBlank()
+        sendHumanizedText(
+            chatJid = chatJid,
+            senderJid = rawSenderJid,
+            incomingMsgId = msgId,
+            replyText = aiRes.replyText,
+            quoteMsgId = if (shouldQuote) msgId else "",
+            quoteSender = if (shouldQuote) rawSenderJid else "",
+            quoteText = if (shouldQuote) rawText else "",
+            settings = settings
+        )
+        store.appendTurn(chatJid, "assistant", aiRes.replyText)
+        store.incrementDailyReplyCount()
+        appendLog("DM reply -> $senderName (${aiRes.providerUsed})")
+    }
+
+    private fun handleDotCommand(
+        rawText: String,
+        chatJid: String,
+        senderJid: String,
+        msgId: String,
+        isGroup: Boolean,
+        senderIsAdmin: Boolean,
+        botIsAdmin: Boolean,
+        isSelfChat: Boolean,
+        settings: BotSettings
+    ): Boolean {
+        val parts = rawText.trim().drop(1).split(Regex("""\s+"""), limit = 2)
+        val cmd = parts.getOrNull(0)?.lowercase().orEmpty()
+        val arg = parts.getOrNull(1)?.trim().orEmpty()
+
+        when (cmd) {
+            "ping" -> {
+                sendHumanizedText(chatJid, senderJid, msgId, "🏓 Pong! WaNexus Mobile is active.", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                return true
+            }
+            "ai", "gemini" -> {
+                val reply = if (arg.isBlank()) "ব্যবহার: *.ai আপনার প্রশ্ন লিখুন*" else AiBrainEngine.askDirectAi(settings, store.getGeminiKeys(), arg)
+                sendHumanizedText(chatJid, senderJid, msgId, reply, msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                return true
+            }
+            "autoreply" -> {
+                if (!isSelfOrAdminAllowed(isSelfChat, isGroup, senderIsAdmin)) return false
+                when (arg.lowercase()) {
+                    "on" -> {
+                        store.saveSettings(settings.copy(autoReplyEnabled = true))
+                        sendHumanizedText(chatJid, senderJid, msgId, "✅ Private Auto-Reply ON.", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                    }
+                    "off" -> {
+                        store.saveSettings(settings.copy(autoReplyEnabled = false))
+                        sendHumanizedText(chatJid, senderJid, msgId, "🛑 Private Auto-Reply OFF.", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                    }
+                    else -> sendHumanizedText(chatJid, senderJid, msgId, "Usage: *.autoreply on* | *.autoreply off*", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                }
+                return true
+            }
+            "antilink" -> {
+                if (!isGroup || !senderIsAdmin) return false
+                when (arg.lowercase()) {
+                    "delete on", "on" -> {
+                        store.setGroupAntilink(chatJid, true)
+                        val note = if (botIsAdmin) "" else "\n⚠️ বটকে গ্রুপ অ্যাডমিন বানালে তবেই লিংক ডিলিট করতে পারবে।"
+                        sendHumanizedText(chatJid, senderJid, msgId, "🛡️ *Anti-Link Delete ON* এই গ্রুপের জন্য।$note", msgId, senderJid, rawText, settings)
+                    }
+                    "delete off", "off" -> {
+                        store.setGroupAntilink(chatJid, false)
+                        sendHumanizedText(chatJid, senderJid, msgId, "🛑 *Anti-Link Delete OFF*।", msgId, senderJid, rawText, settings)
+                    }
+                    else -> sendHumanizedText(chatJid, senderJid, msgId, "Usage: *.antilink delete on* | *.antilink delete off*", msgId, senderJid, rawText, settings)
+                }
+                return true
+            }
+            "groupai" -> {
+                if (!isSelfOrAdminAllowed(isSelfChat, isGroup, senderIsAdmin)) return false
+                when (arg.lowercase()) {
+                    "on" -> {
+                        store.saveSettings(settings.copy(groupAiEnabled = true))
+                        if (isGroup) store.setGroupAiForChat(chatJid, true)
+                        sendHumanizedText(chatJid, senderJid, msgId, "✅ *Group AI ON* (${settings.groupAiMode})।", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                    }
+                    "off" -> {
+                        if (isGroup) {
+                            store.setGroupAiForChat(chatJid, false)
+                            sendHumanizedText(chatJid, senderJid, msgId, "🛑 *Group AI OFF* এই গ্রুপের জন্য।", msgId, senderJid, rawText, settings)
+                        } else {
+                            store.saveSettings(settings.copy(groupAiEnabled = false))
+                            sendHumanizedText(chatJid, senderJid, msgId, "🛑 *Group AI OFF* গ্লোবালি।", msgId, senderJid, rawText, settings, markReadFirst = false, useHumanDelay = false)
+                        }
+                    }
+                    "mode smart", "smart" -> {
+                        store.saveSettings(settings.copy(groupAiMode = "smart_blend"))
+                        sendHumanizedText(chatJid, senderJid, msgId, "🎭 Group AI mode: *smart_blend*", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                    }
+                    "mode mention", "mention" -> {
+                        store.saveSettings(settings.copy(groupAiMode = "mention_only"))
+                        sendHumanizedText(chatJid, senderJid, msgId, "🏷️ Group AI mode: *mention_only*", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                    }
+                    "mode active", "active" -> {
+                        store.saveSettings(settings.copy(groupAiMode = "active_chat"))
+                        sendHumanizedText(chatJid, senderJid, msgId, "⚡ Group AI mode: *active_chat*", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                    }
+                    else -> sendHumanizedText(chatJid, senderJid, msgId, "Usage: *.groupai on|off|mode smart|mention|active*", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isSelfOrAdminAllowed(isSelfChat: Boolean, isGroup: Boolean, senderIsAdmin: Boolean): Boolean =
+        isSelfChat || (isGroup && senderIsAdmin)
+
+    private fun sendHumanizedText(
+        chatJid: String,
+        senderJid: String,
+        incomingMsgId: String,
+        replyText: String,
+        quoteMsgId: String,
+        quoteSender: String,
+        quoteText: String,
+        settings: BotSettings,
+        markReadFirst: Boolean = true,
+        useHumanDelay: Boolean = true
+    ) {
+        val applyDelay = useHumanDelay && settings.humanTypingEnabled
+        if (applyDelay) {
+            try {
+                Thread.sleep(Random.nextLong(800L, 1500L))
+                if (markReadFirst && incomingMsgId.isNotEmpty()) {
+                    Wabridge.markRead(chatJid, senderJid, incomingMsgId)
+                }
+                Wabridge.sendPresence(chatJid, true)
+                val typingDelayMs = (replyText.length * 40L + Random.nextLong(300L, 900L)).coerceIn(1500L, 5500L)
+                Thread.sleep(typingDelayMs)
+            } catch (_: InterruptedException) {
+            }
+        }
+
+        try {
+            Wabridge.sendText(chatJid, replyText, quoteMsgId, quoteSender, quoteText, "")
+        } catch (e: Exception) {
+            appendLog("Send failed: ${e.message}")
+        } finally {
+            if (applyDelay) {
+                try { Wabridge.sendPresence(chatJid, false) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun hasInternetConnection(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun updateStatus(status: String, pairingCode: String) {
+        currentStatus = status
+        lastPairingCode = pairingCode
+        synchronized(listeners) {
+            for (l in listeners) l.onStatusUpdate(status, pairingCode)
+        }
+    }
+
+    private fun createNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val ch = NotificationChannel(CHANNEL_ID, "WaNexus WhatsApp Engine", NotificationManager.IMPORTANCE_LOW)
+        nm.createNotificationChannel(ch)
+    }
+
+    private fun ensureForeground(contentText: String) {
+        val openIntent = Intent(this, MainActivity::class.java)
+        val pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE)
+        val notif = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("WaNexus WhatsApp")
+            .setContentText(contentText)
+            .setSmallIcon(R.drawable.ic_wa_shield)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        for (q in chatQueues.values) q.shutdownNow()
+        chatQueues.clear()
+        workerExecutor.shutdownNow()
+        Thread {
+            try {
+                Wabridge.stop()
+            } catch (_: Exception) {}
+        }.start()
+        super.onDestroy()
+    }
+}
