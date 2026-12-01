@@ -51,8 +51,10 @@ data class BotSettings(
     val dailyLimit: Int = 120,
     val dmCooldownSec: Int = 4,
     val groupCooldownSec: Int = 6,
-    val storyCooldownMin: Int = 15,
+    val storyCooldownMin: Int = 1,
+    val ownerTakeoverEnabled: Boolean = true,
     val takeoverPauseMin: Int = 30,
+    val serviceShouldRun: Boolean = false,
     val githubRepo: String = "ifxnoteedge81-spec/AURA-Assistant"
 )
 
@@ -102,8 +104,10 @@ class BotConfigStore(context: Context) {
             dailyLimit = prefs.getInt("dailyLimit", 120).coerceIn(5, 2000),
             dmCooldownSec = prefs.getInt("dmCooldownSec", 4).coerceIn(0, 120),
             groupCooldownSec = prefs.getInt("groupCooldownSec", 6).coerceIn(1, 300),
-            storyCooldownMin = prefs.getInt("storyCooldownMin", 15).coerceIn(1, 1440),
-            takeoverPauseMin = prefs.getInt("takeoverPauseMin", 30).coerceIn(0, 240),
+            storyCooldownMin = prefs.getInt("storyCooldownMin", 1).coerceIn(0, 1440),
+            ownerTakeoverEnabled = prefs.getBoolean("ownerTakeoverEnabled", true),
+            takeoverPauseMin = prefs.getInt("takeoverPauseMin", 30).coerceIn(1, 1440),
+            serviceShouldRun = prefs.getBoolean("serviceShouldRun", false),
             githubRepo = savedRepo.ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" }
         )
     }
@@ -140,8 +144,10 @@ class BotConfigStore(context: Context) {
             .putInt("dailyLimit", s.dailyLimit.coerceIn(5, 2000))
             .putInt("dmCooldownSec", s.dmCooldownSec.coerceIn(0, 120))
             .putInt("groupCooldownSec", s.groupCooldownSec.coerceIn(1, 300))
-            .putInt("storyCooldownMin", s.storyCooldownMin.coerceIn(1, 1440))
-            .putInt("takeoverPauseMin", s.takeoverPauseMin.coerceIn(0, 240))
+            .putInt("storyCooldownMin", s.storyCooldownMin.coerceIn(0, 1440))
+            .putBoolean("ownerTakeoverEnabled", s.ownerTakeoverEnabled)
+            .putInt("takeoverPauseMin", s.takeoverPauseMin.coerceIn(1, 1440))
+            .putBoolean("serviceShouldRun", s.serviceShouldRun)
             .putString("githubRepo", s.githubRepo.trim())
             .apply()
     }

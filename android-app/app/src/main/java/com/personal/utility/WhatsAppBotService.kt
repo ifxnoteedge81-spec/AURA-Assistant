@@ -1,5 +1,6 @@
 package com.personal.utility
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,9 +10,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import org.json.JSONObject
 import wabridge.EventCallback
 import wabridge.Wabridge
@@ -23,6 +27,8 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 class WhatsAppBotService : Service() {
@@ -110,31 +116,44 @@ class WhatsAppBotService : Service() {
 
     private lateinit var store: BotConfigStore
     private val workerExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val watchdogExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val chatQueues = ConcurrentHashMap<String, ExecutorService>()
     private val dmCooldowns = ConcurrentHashMap<String, Long>()
     private val groupCooldowns = ConcurrentHashMap<String, Long>()
     private val storyCooldowns = ConcurrentHashMap<String, Long>()
     private val seenIncomingIds = Collections.synchronizedSet(LinkedHashSet<String>())
+    private val seenStoryIds = Collections.synchronizedSet(LinkedHashSet<String>())
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var stopRequested = false
 
     override fun onCreate() {
         super.onCreate()
         store = BotConfigStore(this)
         createNotificationChannel()
+        acquireWakeLock()
+        registerNetworkWatchdog()
+        startKeepAliveWatchdog()
         AiBrainEngine.progressReporter = { pct, eta, detail ->
             emitProgress("ai", pct, eta, detail)
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        ensureForeground("WaNexus WhatsApp running (mobile data)")
+        ensureForeground("WaNexus 24/7 Active (Screen-Off Safe)")
         val dbFile = File(filesDir, "whatsmeow_session.db").absolutePath
 
         when (intent?.action) {
             ACTION_STOP -> {
+                stopRequested = true
+                val cur = store.loadSettings()
+                store.saveSettings(cur.copy(serviceShouldRun = false))
                 workerExecutor.execute {
                     try {
                         Wabridge.stop()
                     } catch (_: Exception) {}
+                    releaseWakeLock()
                     updateStatus("Disconnected", "")
                     appendLog("WhatsApp service stopped by owner.")
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -143,6 +162,7 @@ class WhatsAppBotService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_RESET_SESSION -> {
+                stopRequested = false
                 workerExecutor.execute {
                     try {
                         lastPairingCode = ""
@@ -156,6 +176,9 @@ class WhatsAppBotService : Service() {
                 return START_STICKY
             }
             ACTION_LOGOUT -> {
+                stopRequested = true
+                val cur = store.loadSettings()
+                store.saveSettings(cur.copy(serviceShouldRun = false))
                 workerExecutor.execute {
                     try {
                         Wabridge.logout()
@@ -168,6 +191,10 @@ class WhatsAppBotService : Service() {
                 return START_STICKY
             }
             ACTION_PAIR -> {
+                stopRequested = false
+                val cur = store.loadSettings()
+                store.saveSettings(cur.copy(serviceShouldRun = true))
+                acquireWakeLock()
                 val phone = intent.getStringExtra(EXTRA_PHONE)?.trim().orEmpty()
                 workerExecutor.execute {
                     if (!hasInternetConnection()) {
@@ -192,6 +219,12 @@ class WhatsAppBotService : Service() {
                 return START_STICKY
             }
             else -> {
+                stopRequested = false
+                val cur = store.loadSettings()
+                if (!cur.serviceShouldRun) {
+                    store.saveSettings(cur.copy(serviceShouldRun = true))
+                }
+                acquireWakeLock()
                 workerExecutor.execute {
                     startBridgeIfNeeded()
                 }
@@ -246,7 +279,7 @@ class WhatsAppBotService : Service() {
         override fun onOwnerManualMessage(chatJid: String, text: String) {
             val s = store.loadSettings()
             store.appendTurn(chatJid, "assistant", text)
-            if (s.takeoverPauseMin > 0) {
+            if (s.ownerTakeoverEnabled && s.takeoverPauseMin > 0) {
                 val until = System.currentTimeMillis() + s.takeoverPauseMin * 60_000L
                 store.setTakeoverUntil(chatJid, until)
                 appendLog("Owner typed in ${chatJid.substringBefore('@')}; AI paused ${s.takeoverPauseMin}m.")
@@ -300,6 +333,8 @@ class WhatsAppBotService : Service() {
         val senderName = data.optString("senderName", "").ifBlank { senderPhone.ifBlank { "Friend" } }
         val groupName = data.optString("groupName", "WhatsApp Group")
         val rawText = data.optString("text", "")
+        val matchedUrl = data.optString("matchedUrl", "")
+        val linkInspectText = listOf(rawText, matchedUrl).filter { it.isNotBlank() }.joinToString(" ")
         val mediaKind = data.optString("mediaKind", "text")
         val isGroup = data.optBoolean("isGroup", false)
         val isStory = data.optBoolean("isStory", false)
@@ -331,12 +366,17 @@ class WhatsAppBotService : Service() {
         // 2. Story Automation (status@broadcast)
         if (isStory) {
             if (!settings.storyAutoEnabled) return
-            val cooldownMs = settings.storyCooldownMin * 60_000L
-            val last = storyCooldowns[senderJid] ?: 0L
-            if (System.currentTimeMillis() - last < cooldownMs) return
-            if (store.getDailyReplyCount() >= settings.dailyLimit) return
+            if (msgId.isNotEmpty()) {
+                synchronized(seenStoryIds) {
+                    if (!seenStoryIds.add(msgId)) return
+                    if (seenStoryIds.size > 300) {
+                        val it = seenStoryIds.iterator()
+                        if (it.hasNext()) { it.next(); it.remove() }
+                    }
+                }
+            }
 
-            storyCooldowns[senderJid] = System.currentTimeMillis()
+            // Always mark status as viewed + react to new story
             try { Wabridge.markRead(chatJid, rawSenderJid, msgId) } catch (_: Exception) {}
 
             val storyEmoji = when {
@@ -344,10 +384,28 @@ class WhatsAppBotService : Service() {
                 Regex("(sad|কষ্ট|মন খারাপ|😢|😭)", RegexOption.IGNORE_CASE).containsMatchIn(rawText) -> "🫂"
                 else -> "❤️"
             }
+            var reacted = false
             if (settings.reactionsEnabled) {
-                try { Wabridge.sendReaction(chatJid, rawSenderJid, msgId, storyEmoji) } catch (_: Exception) {}
+                try {
+                    Wabridge.sendReaction(chatJid, rawSenderJid, msgId, storyEmoji)
+                    reacted = true
+                } catch (e: Exception) {
+                    appendLog("Story react error ($senderName): ${e.message}")
+                }
             }
 
+            val cooldownMs = settings.storyCooldownMin * 60_000L
+            val last = storyCooldowns[senderJid] ?: 0L
+            if (cooldownMs > 0L && System.currentTimeMillis() - last < cooldownMs) {
+                appendLog("Story viewed${if (reacted) " + $storyEmoji" else ""} -> $senderName (reply cooldown active)")
+                return
+            }
+            if (store.getDailyReplyCount() >= settings.dailyLimit) {
+                appendLog("Story viewed${if (reacted) " + $storyEmoji" else ""} -> $senderName (daily cap reached)")
+                return
+            }
+
+            storyCooldowns[senderJid] = System.currentTimeMillis()
             val captionDesc = if (rawText.isNotBlank()) "[Story ($mediaKind): $rawText]" else "[Story ($mediaKind) from $senderName]"
             val turns = store.getTurns(senderJid)
             val dmRes = AiBrainEngine.generateDmReply(
@@ -360,19 +418,30 @@ class WhatsAppBotService : Service() {
                 isStoryReply = true
             )
             if (dmRes.replyText.isNotBlank()) {
-                sendHumanizedText(senderJid, senderJid, "", dmRes.replyText, "", "", "", settings, markReadFirst = false)
-                store.appendTurn(senderJid, "user", captionDesc)
-                store.appendTurn(senderJid, "assistant", dmRes.replyText)
-                store.incrementDailyReplyCount()
-                appendLog("Story react ($storyEmoji) + reply -> $senderName")
+                try {
+                    if (settings.humanTypingEnabled) {
+                        Thread.sleep(Random.nextLong(900L, 1800L))
+                    }
+                    Wabridge.sendStoryReply(senderJid, rawSenderJid, msgId, rawText, dmRes.replyText)
+                    store.appendTurn(senderJid, "user", captionDesc)
+                    store.appendTurn(senderJid, "assistant", dmRes.replyText)
+                    store.incrementDailyReplyCount()
+                    appendLog("Story viewed + ${if (reacted) "react ($storyEmoji) + " else ""}reply -> $senderName")
+                } catch (e: Exception) {
+                    appendLog("Story reply failed ($senderName): ${e.message}")
+                }
             }
             return
         }
 
         // 3. Group Anti-Link Protection
-        if (isGroup && rawText.isNotBlank() && !rawText.startsWith(".antilink", true)) {
-            if (store.isGroupAntilinkEnabled(chatJid, settings.antiLinkEnabled) && AiBrainEngine.containsLink(rawText)) {
-                if (botIsAdmin && !senderIsAdmin) {
+        if (isGroup && linkInspectText.isNotBlank() && !rawText.startsWith(".antilink", true)) {
+            if (store.isGroupAntilinkEnabled(chatJid, settings.antiLinkEnabled) && AiBrainEngine.containsLink(linkInspectText)) {
+                if (!botIsAdmin) {
+                    appendLog("Anti-Link skipped in $groupName: Make this WhatsApp account a Group Admin to delete links.")
+                } else if (senderIsAdmin) {
+                    appendLog("Anti-Link allowed link from group admin $senderName in $groupName.")
+                } else {
                     try {
                         Wabridge.deleteMessage(chatJid, rawSenderJid, msgId)
                         val tag = senderPhone.ifBlank { rawSenderJid.substringBefore('@') }
@@ -383,7 +452,7 @@ class WhatsAppBotService : Service() {
                         )
                         appendLog("Anti-Link deleted message in $groupName from $senderName")
                     } catch (e: Exception) {
-                        appendLog("Anti-Link error: ${e.message}")
+                        appendLog("Anti-Link delete error: ${e.message}")
                     }
                     return
                 }
@@ -413,7 +482,7 @@ class WhatsAppBotService : Service() {
         }
 
         // Owner Manual Takeover Pause Check
-        if (System.currentTimeMillis() < store.getTakeoverUntil(chatJid)) {
+        if (settings.ownerTakeoverEnabled && System.currentTimeMillis() < store.getTakeoverUntil(chatJid)) {
             store.appendTurn(chatJid, "user", if (isGroup) "$senderName: $effectiveText" else effectiveText)
             return
         }
@@ -701,9 +770,86 @@ class WhatsAppBotService : Service() {
         }
     }
 
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WaNexus:KeepAliveLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+
+    private fun registerNetworkWatchdog() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (!stopRequested) {
+                        val dbFile = File(filesDir, "whatsmeow_session.db").absolutePath
+                        workerExecutor.execute {
+                            try { Wabridge.reconnectIfNeeded(dbFile) } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startKeepAliveWatchdog() {
+        watchdogExecutor.scheduleWithFixedDelay({
+            if (stopRequested) return@scheduleWithFixedDelay
+            try {
+                if (hasInternetConnection()) {
+                    val dbFile = File(filesDir, "whatsmeow_session.db").absolutePath
+                    Wabridge.reconnectIfNeeded(dbFile)
+                }
+            } catch (_: Exception) {
+            }
+        }, 45L, 45L, TimeUnit.SECONDS)
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val s = store.loadSettings()
+        if (!stopRequested && s.serviceShouldRun) {
+            try {
+                val restartIntent = Intent(applicationContext, WhatsAppBotService::class.java).setAction(ACTION_START)
+                val pi = PendingIntent.getForegroundService(
+                    applicationContext,
+                    2002,
+                    restartIntent,
+                    PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                am?.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1500L, pi)
+            } catch (_: Exception) {
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            networkCallback?.let { cm?.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {}
+        watchdogExecutor.shutdownNow()
+        releaseWakeLock()
         for (q in chatQueues.values) q.shutdownNow()
         chatQueues.clear()
         workerExecutor.shutdownNow()

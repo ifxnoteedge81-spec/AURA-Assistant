@@ -63,6 +63,7 @@ type incomingPayload struct {
 	SenderName          string `json:"senderName"`
 	GroupName           string `json:"groupName"`
 	Text                string `json:"text"`
+	MatchedURL          string `json:"matchedUrl"`
 	MediaKind           string `json:"mediaKind"`
 	IsGroup             bool   `json:"isGroup"`
 	IsStory             bool   `json:"isStory"`
@@ -156,38 +157,74 @@ func extractDigits(raw string) string {
 	return b.String()
 }
 
-func extractTextAndMedia(msg *waE2E.Message) (text, mediaKind, reactionEmoji string, ctxInfo *waE2E.ContextInfo) {
+func unwrapMessage(msg *waE2E.Message) *waE2E.Message {
+	for i := 0; i < 6 && msg != nil; i++ {
+		if m := msg.GetEphemeralMessage().GetMessage(); m != nil {
+			msg = m
+			continue
+		}
+		if m := msg.GetViewOnceMessage().GetMessage(); m != nil {
+			msg = m
+			continue
+		}
+		if m := msg.GetViewOnceMessageV2().GetMessage(); m != nil {
+			msg = m
+			continue
+		}
+		if m := msg.GetViewOnceMessageV2Extension().GetMessage(); m != nil {
+			msg = m
+			continue
+		}
+		if m := msg.GetDocumentWithCaptionMessage().GetMessage(); m != nil {
+			msg = m
+			continue
+		}
+		if m := msg.GetDeviceSentMessage().GetMessage(); m != nil {
+			msg = m
+			continue
+		}
+		if m := msg.GetEditedMessage().GetMessage(); m != nil {
+			msg = m
+			continue
+		}
+		break
+	}
+	return msg
+}
+
+func extractTextAndMedia(raw *waE2E.Message) (text, matchedURL, mediaKind, reactionEmoji string, ctxInfo *waE2E.ContextInfo) {
+	msg := unwrapMessage(raw)
 	if msg == nil {
-		return "", "text", "", nil
+		return "", "", "text", "", nil
 	}
 	if r := msg.GetReactionMessage(); r != nil {
-		return "", "reaction", r.GetText(), nil
+		return "", "", "reaction", r.GetText(), nil
 	}
 	if conv := msg.GetConversation(); conv != "" {
-		return conv, "text", "", nil
+		return conv, "", "text", "", nil
 	}
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
-		return ext.GetText(), "text", "", ext.GetContextInfo()
+		return ext.GetText(), ext.GetMatchedText(), "text", "", ext.GetContextInfo()
 	}
 	if img := msg.GetImageMessage(); img != nil {
-		return img.GetCaption(), "image", "", img.GetContextInfo()
+		return img.GetCaption(), "", "image", "", img.GetContextInfo()
 	}
 	if vid := msg.GetVideoMessage(); vid != nil {
 		if vid.GetGifPlayback() {
-			return vid.GetCaption(), "gif", "", vid.GetContextInfo()
+			return vid.GetCaption(), "", "gif", "", vid.GetContextInfo()
 		}
-		return vid.GetCaption(), "video", "", vid.GetContextInfo()
+		return vid.GetCaption(), "", "video", "", vid.GetContextInfo()
 	}
 	if stk := msg.GetStickerMessage(); stk != nil {
-		return "", "sticker", "", stk.GetContextInfo()
+		return "", "", "sticker", "", stk.GetContextInfo()
 	}
 	if aud := msg.GetAudioMessage(); aud != nil {
-		return "", "audio", "", aud.GetContextInfo()
+		return "", "", "audio", "", aud.GetContextInfo()
 	}
 	if doc := msg.GetDocumentMessage(); doc != nil {
-		return doc.GetCaption(), "document", "", doc.GetContextInfo()
+		return doc.GetCaption(), "", "document", "", doc.GetContextInfo()
 	}
-	return "", "text", "", nil
+	return "", "", "text", "", nil
 }
 
 func resolveSenderPhoneJID(ctx context.Context, cli *whatsmeow.Client, info types.MessageInfo) types.JID {
@@ -257,16 +294,24 @@ func handleWhatsAppEvent(rawEvt any) {
 			return
 		}
 
-		text, mediaKind, reactionEmoji, ctxInfo := extractTextAndMedia(evt.Message)
+		text, matchedURL, mediaKind, reactionEmoji, ctxInfo := extractTextAndMedia(evt.Message)
 		if evt.Info.IsFromMe && mediaKind == "reaction" {
 			return
 		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
 
 		var selfID types.JID
 		var selfLID types.JID
 		if cli.Store != nil && cli.Store.ID != nil {
 			selfID = cli.Store.ID.ToNonAD()
 			selfLID = cli.Store.LID.ToNonAD()
+			if selfLID.IsEmpty() && cli.Store.LIDs != nil {
+				if lid, err := cli.Store.LIDs.GetLIDForPN(ctx, selfID); err == nil && !lid.IsEmpty() {
+					selfLID = lid.ToNonAD()
+				}
+			}
 		}
 
 		isSelfChat := !evt.Info.IsGroup && !isStory && !selfID.IsEmpty() &&
@@ -278,9 +323,6 @@ func handleWhatsAppEvent(rawEvt any) {
 			}
 			return
 		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		defer cancel()
 
 		resolvedSender := resolveSenderPhoneJID(ctx, cli, evt.Info)
 		senderPhone := ""
@@ -296,21 +338,22 @@ func handleWhatsAppEvent(rawEvt any) {
 		if evt.Info.IsGroup {
 			if gInfo, err := cli.GetGroupInfo(ctx, chat); err == nil && gInfo != nil {
 				groupName = gInfo.GroupName.Name
+				sNonAD := evt.Info.Sender.ToNonAD()
+				sAltNonAD := evt.Info.SenderAlt.ToNonAD()
 				for _, p := range gInfo.Participants {
 					pNonAD := p.JID.ToNonAD()
 					pPhone := p.PhoneNumber.ToNonAD()
 					pLID := p.LID.ToNonAD()
-					if (!selfID.IsEmpty() && (pNonAD == selfID || pPhone == selfID)) ||
-						(!selfLID.IsEmpty() && (pNonAD == selfLID || pLID == selfLID)) {
-						if p.IsAdmin || p.IsSuperAdmin {
-							botIsAdmin = true
-						}
+					isBot := (!selfID.IsEmpty() && (pNonAD.User == selfID.User || pPhone.User == selfID.User)) ||
+						(!selfLID.IsEmpty() && (pNonAD.User == selfLID.User || pLID.User == selfLID.User))
+					if isBot && (p.IsAdmin || p.IsSuperAdmin) {
+						botIsAdmin = true
 					}
-					sNonAD := evt.Info.Sender.ToNonAD()
-					if pNonAD == sNonAD || pNonAD == resolvedSender || pPhone == resolvedSender || pLID == sNonAD {
-						if p.IsAdmin || p.IsSuperAdmin {
-							senderIsAdmin = true
-						}
+					isSender := (pNonAD.User != "" && (pNonAD.User == sNonAD.User || pNonAD.User == resolvedSender.User || (!sAltNonAD.IsEmpty() && pNonAD.User == sAltNonAD.User))) ||
+						(pPhone.User != "" && (pPhone.User == resolvedSender.User || pPhone.User == sNonAD.User)) ||
+						(pLID.User != "" && (pLID.User == sNonAD.User || (!sAltNonAD.IsEmpty() && pLID.User == sAltNonAD.User)))
+					if isSender && (p.IsAdmin || p.IsSuperAdmin) {
+						senderIsAdmin = true
 					}
 				}
 			}
@@ -323,7 +366,7 @@ func handleWhatsAppEvent(rawEvt any) {
 			quotedStanzaID = ctxInfo.GetStanzaID()
 			quotedSenderJid = ctxInfo.GetParticipant()
 			if qm := ctxInfo.GetQuotedMessage(); qm != nil {
-				qt, _, _, _ := extractTextAndMedia(qm)
+				qt, _, _, _, _ := extractTextAndMedia(qm)
 				quotedText = qt
 			}
 			if !selfID.IsEmpty() {
@@ -353,6 +396,7 @@ func handleWhatsAppEvent(rawEvt any) {
 			SenderName:          evt.Info.PushName,
 			GroupName:           groupName,
 			Text:                text,
+			MatchedURL:          matchedURL,
 			MediaKind:           mediaKind,
 			IsGroup:             evt.Info.IsGroup,
 			IsStory:             isStory,
@@ -391,6 +435,8 @@ func initStoreAndClient(dbPath string) (*whatsmeow.Client, error) {
 	}
 
 	cli := whatsmeow.NewClient(deviceStore, &bridgeLogger{module: "WA"})
+	cli.EnableAutoReconnect = true
+	cli.AutoTrustIdentity = true
 	cli.AddEventHandler(handleWhatsAppEvent)
 
 	mu.Lock()
@@ -398,6 +444,25 @@ func initStoreAndClient(dbPath string) (*whatsmeow.Client, error) {
 	client = cli
 	mu.Unlock()
 	return cli, nil
+}
+
+func ReconnectIfNeeded(dbPath string) {
+	mu.Lock()
+	cli := client
+	cb := callback
+	mu.Unlock()
+	if cli == nil {
+		if cb != nil {
+			_ = Start(dbPath, cb)
+		}
+		return
+	}
+	if cli.Store != nil && cli.Store.ID != nil && !cli.IsConnected() {
+		emitLog("INFO", "Watchdog reconnecting WhatsApp socket...")
+		if err := cli.Connect(); err != nil {
+			emitLog("WARN", "Watchdog reconnect note: "+err.Error())
+		}
+	}
 }
 
 func SetCallback(cb EventCallback) {
@@ -686,12 +751,56 @@ func MarkRead(chatJid string, senderJid string, msgID string) {
 	sender := types.EmptyJID
 	if senderJid != "" {
 		if parsed, err := types.ParseJID(senderJid); err == nil {
-			sender = parsed
+			sender = parsed.ToNonAD()
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
-	_ = cli.MarkRead(ctx, []types.MessageID{types.MessageID(msgID)}, time.Now(), chat, sender)
+	if err := cli.MarkRead(ctx, []types.MessageID{types.MessageID(msgID)}, time.Now(), chat, sender); err != nil {
+		emitLog("WARN", fmt.Sprintf("MarkRead error (%s): %v", chatJid, err))
+	}
+}
+
+func SendStoryReply(targetJid string, participantJid string, storyMsgID string, storyCaption string, replyText string) (string, error) {
+	mu.Lock()
+	cli := client
+	mu.Unlock()
+	if cli == nil {
+		return "", fmt.Errorf("client not connected")
+	}
+	target, err := types.ParseJID(targetJid)
+	if err != nil {
+		target, err = types.ParseJID(participantJid)
+		if err != nil {
+			return "", fmt.Errorf("invalid target JID: %w", err)
+		}
+	}
+	part := participantJid
+	if part == "" {
+		part = target.ToNonAD().String()
+	}
+	ctxInfo := &waE2E.ContextInfo{
+		StanzaID:    proto.String(storyMsgID),
+		Participant: proto.String(part),
+		RemoteJID:   proto.String(types.StatusBroadcastJID.String()),
+	}
+	if strings.TrimSpace(storyCaption) != "" {
+		ctxInfo.QuotedMessage = &waE2E.Message{Conversation: proto.String(storyCaption)}
+	}
+	msg := &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text:        proto.String(replyText),
+			ContextInfo: ctxInfo,
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := cli.SendMessage(ctx, target.ToNonAD(), msg)
+	if err != nil {
+		return "", err
+	}
+	rememberSentMsgID(string(resp.ID))
+	return string(resp.ID), nil
 }
 
 func SendPresence(chatJid string, composing bool) {

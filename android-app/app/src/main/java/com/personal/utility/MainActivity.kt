@@ -2,11 +2,15 @@ package com.personal.utility
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CountDownTimer
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.View
 import android.view.WindowInsets
 import android.widget.ArrayAdapter
@@ -19,14 +23,34 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 
 class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
+
+    companion object {
+        @Volatile
+        private var activeRef: WeakReference<MainActivity>? = null
+
+        fun launchInstallerDialog(intent: Intent): Boolean {
+            val act = activeRef?.get() ?: return false
+            if (act.isFinishing || act.isDestroyed) return false
+            act.runOnUiThread {
+                try {
+                    act.startActivity(intent)
+                } catch (e: Exception) {
+                    WhatsAppBotService.appendLog("Installer launch failed: ${e.message}")
+                }
+            }
+            return true
+        }
+    }
 
     private lateinit var store: BotConfigStore
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var pairingCountdown: CountDownTimer? = null
     private var lastCountdownCode: String? = null
+    private var isBindingUi = false
 
     private lateinit var rootScrollView: ScrollView
     private lateinit var rootContainer: LinearLayout
@@ -37,6 +61,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var progressStageText: TextView
     private lateinit var progressTimerText: TextView
     private lateinit var masterSwitch: Switch
+    private lateinit var batteryStatusText: TextView
     private lateinit var phoneInput: EditText
     private lateinit var pairingCodeText: TextView
     private lateinit var pairingTimerText: TextView
@@ -54,6 +79,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var ownerBoundariesInput: EditText
     private lateinit var dailyLimitInput: EditText
     private lateinit var dmCooldownSecInput: EditText
+    private lateinit var switchOwnerPause: Switch
+    private lateinit var takeoverPauseMinInput: EditText
     private lateinit var switchAutoReply: Switch
     private lateinit var switchGroupAi: Switch
     private lateinit var switchReactions: Switch
@@ -72,6 +99,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        activeRef = WeakReference(this)
         store = BotConfigStore(this)
 
         bindViews()
@@ -80,11 +108,14 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         loadUiFromStore()
         wireActions()
         requestNotificationPermissionIfNeeded()
+        refreshBatteryStatus()
     }
 
     override fun onStart() {
         super.onStart()
+        activeRef = WeakReference(this)
         WhatsAppBotService.addUiListener(this)
+        refreshBatteryStatus()
     }
 
     override fun onStop() {
@@ -93,6 +124,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     }
 
     override fun onDestroy() {
+        if (activeRef?.get() === this) activeRef = null
         pairingCountdown?.cancel()
         ioExecutor.shutdownNow()
         super.onDestroy()
@@ -108,6 +140,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         progressStageText = findViewById(R.id.progressStageText)
         progressTimerText = findViewById(R.id.progressTimerText)
         masterSwitch = findViewById(R.id.masterSwitch)
+        batteryStatusText = findViewById(R.id.batteryStatusText)
         phoneInput = findViewById(R.id.phoneInput)
         pairingCodeText = findViewById(R.id.pairingCodeText)
         pairingTimerText = findViewById(R.id.pairingTimerText)
@@ -125,6 +158,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         ownerBoundariesInput = findViewById(R.id.ownerBoundariesInput)
         dailyLimitInput = findViewById(R.id.dailyLimitInput)
         dmCooldownSecInput = findViewById(R.id.dmCooldownSecInput)
+        switchOwnerPause = findViewById(R.id.switchOwnerPause)
+        takeoverPauseMinInput = findViewById(R.id.takeoverPauseMinInput)
         switchAutoReply = findViewById(R.id.switchAutoReply)
         switchGroupAi = findViewById(R.id.switchGroupAi)
         switchReactions = findViewById(R.id.switchReactions)
@@ -135,6 +170,33 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         currentVersionText = findViewById(R.id.currentVersionText)
         githubRepoInput = findViewById(R.id.githubRepoInput)
         logText = findViewById(R.id.logText)
+    }
+
+    private fun refreshBatteryStatus() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val ignoring = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        batteryStatusText.text = if (ignoring) {
+            "24/7 Screen-Off Mode: Battery Unrestricted ✅"
+        } else {
+            "24/7 Warning: Tap 'Allow 24/7 Battery' so lock-screen never kills bot!"
+        }
+    }
+
+    private fun promptBatteryOptimizationExemption() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm?.isIgnoringBatteryOptimizations(packageName) == true) {
+            Toast.makeText(this, "24/7 Battery Unrestricted is already granted!", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
     }
 
     private fun setupKeyboardSafeInsets() {
@@ -168,7 +230,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         val allInputs = listOf(
             phoneInput, geminiKey1Input, geminiKey2Input, geminiKey3Input, geminiKey4Input,
             openRouterKeyInput, ownerNameInput, ownerBioInput, ownerBoundariesInput,
-            dailyLimitInput, dmCooldownSecInput, githubRepoInput
+            dailyLimitInput, dmCooldownSecInput, takeoverPauseMinInput, githubRepoInput
         )
         val focusScroll = View.OnFocusChangeListener { focused, hasFocus ->
             if (hasFocus) {
@@ -206,6 +268,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     }
 
     private fun loadUiFromStore() {
+        isBindingUi = true
         val s = store.loadSettings()
         masterSwitch.isChecked = s.masterEnabled
         phoneInput.setText(s.phoneNumber)
@@ -224,6 +287,9 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         ownerBoundariesInput.setText(s.ownerBoundaries)
         dailyLimitInput.setText(s.dailyLimit.toString())
         dmCooldownSecInput.setText(s.dmCooldownSec.toString())
+        switchOwnerPause.isChecked = s.ownerTakeoverEnabled
+        takeoverPauseMinInput.setText(s.takeoverPauseMin.toString())
+        takeoverPauseMinInput.isEnabled = s.ownerTakeoverEnabled
         switchAutoReply.isChecked = s.autoReplyEnabled
         switchGroupAi.isChecked = s.groupAiEnabled
         switchReactions.isChecked = s.reactionsEnabled
@@ -235,6 +301,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
 
         val (vCode, vName) = UpdateHelper.getInstalledVersionInfo(this)
         currentVersionText.text = "Installed: v$vName (build $vCode)"
+        isBindingUi = false
     }
 
     private fun updateApiBadge(s: BotSettings) {
@@ -265,6 +332,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             ownerBoundaries = ownerBoundariesInput.text.toString().trim(),
             dailyLimit = dailyLimitInput.text.toString().toIntOrNull()?.coerceIn(5, 2000) ?: 120,
             dmCooldownSec = dmCooldownSecInput.text.toString().toIntOrNull()?.coerceIn(0, 120) ?: 4,
+            ownerTakeoverEnabled = switchOwnerPause.isChecked,
+            takeoverPauseMin = takeoverPauseMinInput.text.toString().toIntOrNull()?.coerceIn(1, 1440) ?: 30,
             autoReplyEnabled = switchAutoReply.isChecked,
             groupAiEnabled = switchGroupAi.isChecked,
             reactionsEnabled = switchReactions.isChecked,
@@ -280,21 +349,53 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     }
 
     private fun wireActions() {
+        findViewById<Button>(R.id.btnBatteryExempt).setOnClickListener {
+            promptBatteryOptimizationExemption()
+        }
+
+        findViewById<Button>(R.id.btnAppAutostart).setOnClickListener {
+            try {
+                val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                startActivity(i)
+                Toast.makeText(this, "Enable Autostart / Background Activity -> Unrestricted", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {}
+        }
+
         findViewById<Button>(R.id.btnSaveConfig).setOnClickListener {
             saveUiToStore()
             onProgressUpdate("saved", 100, 0, "All settings saved locally")
             Toast.makeText(this, "All settings saved locally.", Toast.LENGTH_SHORT).show()
         }
 
-        masterSwitch.setOnCheckedChangeListener { _, isChecked ->
-            val current = store.loadSettings()
-            store.saveSettings(current.copy(masterEnabled = isChecked))
-            WhatsAppBotService.appendLog(if (isChecked) "Master Bot enabled." else "Master Bot paused (OFF).")
+        val immediateSwitches = listOf(
+            masterSwitch, switchAutoReply, switchGroupAi, switchReactions,
+            switchStoryAuto, switchAntiLink, switchHumanTyping, switchSelfChat, switchOwnerPause
+        )
+        for (sw in immediateSwitches) {
+            sw.setOnCheckedChangeListener { _, isChecked ->
+                if (isBindingUi) return@setOnCheckedChangeListener
+                takeoverPauseMinInput.isEnabled = switchOwnerPause.isChecked
+                val updated = saveUiToStore()
+                if (sw.id == R.id.switchOwnerPause && !isChecked) {
+                    val cleared = store.clearAllTakeovers()
+                    WhatsAppBotService.appendLog("Owner Auto-Pause OFF ($cleared active pause(s) cleared).")
+                } else if (sw.id == R.id.masterSwitch) {
+                    WhatsAppBotService.appendLog(if (updated.masterEnabled) "Master Bot enabled." else "Master Bot paused (OFF).")
+                } else {
+                    WhatsAppBotService.appendLog("Switch updated & saved automatically.")
+                }
+            }
+        }
+
+        findViewById<Button>(R.id.btnClearTakeovers).setOnClickListener {
+            val count = store.clearAllTakeovers()
+            WhatsAppBotService.appendLog("Resumed $count paused chat(s) immediately.")
+            Toast.makeText(this, "Resumed $count paused chat(s).", Toast.LENGTH_SHORT).show()
         }
 
         findViewById<Button>(R.id.btnStartService).setOnClickListener {
             saveUiToStore()
-            onProgressUpdate("connecting", 20, 6, "Starting WhatsApp background engine...")
+            onProgressUpdate("connecting", 20, 6, "Starting 24/7 WhatsApp background engine...")
             val intent = Intent(this, WhatsAppBotService::class.java).setAction(WhatsAppBotService.ACTION_START)
             startForegroundService(intent)
         }
@@ -355,26 +456,43 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
 
         findViewById<Button>(R.id.btnCheckUpdate).setOnClickListener {
+            runApkUpdate(forceDownload = false)
+        }
+
+        findViewById<Button>(R.id.btnForceUpdate).setOnClickListener {
+            runApkUpdate(forceDownload = true)
+        }
+
+        findViewById<Button>(R.id.btnBrowserDownload).setOnClickListener {
             val s = saveUiToStore()
             if (s.githubRepo.isBlank() || !s.githubRepo.contains('/')) {
-                Toast.makeText(this, "Enter GitHub repo (username/repo) first.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Enter GitHub repo (owner/repo) first.", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
-            onProgressUpdate("update", 15, 5, "Checking GitHub Release (${s.githubRepo})...")
-            ioExecutor.execute {
-                val res = UpdateHelper.checkGitHubRelease(this, s.githubRepo)
-                WhatsAppBotService.appendLog(res.message)
-                if (res.hasUpdate && res.apkDownloadUrl.isNotBlank()) {
-                    val installMsg = UpdateHelper.downloadAndPromptInstall(this, res.apkDownloadUrl) { pct, eta, detail ->
-                        runOnUiThread { onProgressUpdate("update", pct, eta, detail) }
-                    }
-                    WhatsAppBotService.appendLog(installMsg)
-                    runOnUiThread { Toast.makeText(this, installMsg, Toast.LENGTH_LONG).show() }
-                } else {
-                    runOnUiThread {
-                        onProgressUpdate("update", 100, 0, res.message)
-                        Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
-                    }
+            UpdateHelper.openDownloadInBrowser(this, s.githubRepo)
+        }
+    }
+
+    private fun runApkUpdate(forceDownload: Boolean) {
+        val s = saveUiToStore()
+        if (s.githubRepo.isBlank() || !s.githubRepo.contains('/')) {
+            Toast.makeText(this, "Enter GitHub repo (username/repo) first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        onProgressUpdate("update", 10, 6, "Checking GitHub Release (${s.githubRepo})...")
+        ioExecutor.execute {
+            val res = UpdateHelper.checkGitHubRelease(this, s.githubRepo, forceDownload)
+            WhatsAppBotService.appendLog(res.message)
+            if (res.hasUpdate && res.apkDownloadUrl.isNotBlank()) {
+                val installMsg = UpdateHelper.downloadAndPromptInstall(this, res.apkDownloadUrl) { pct, eta, detail ->
+                    runOnUiThread { onProgressUpdate("update", pct, eta, detail) }
+                }
+                WhatsAppBotService.appendLog(installMsg)
+                runOnUiThread { Toast.makeText(this, installMsg, Toast.LENGTH_LONG).show() }
+            } else {
+                runOnUiThread {
+                    onProgressUpdate("update", 100, 0, res.message)
+                    Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
                 }
             }
         }

@@ -41,7 +41,7 @@ data class GroupAiResult(
 object AiBrainEngine {
     private val VALID_REACTIONS = setOf("😂", "🤣", "🔥", "💀", "❤️", "😏", "👀", "👏", "💯", "🙌", "😭", "😎", "🤭", "👍")
     private val LINK_REGEX = Regex(
-        """((?:https?://|www\.)\S+|\b(?:t\.me|wa\.me|chat\.whatsapp\.com|youtube\.com|youtu\.be|fb\.watch|facebook\.com|instagram\.com|tiktok\.com|discord\.gg|bit\.ly|tinyurl\.com)\b\S*|\b[a-z0-9-]+\.(?:com|net|org|io|co|xyz|site|online|link|top)(?:/\S*)?)""",
+        """((?:https?://|www\.)\S+|\b(?:t\.me|wa\.me|chat\.whatsapp\.com|youtube\.com|youtu\.be|fb\.watch|fb\.com|facebook\.com|instagram\.com|tiktok\.com|x\.com|twitter\.com|discord\.gg|bit\.ly|tinyurl\.com)\b\S*|\b[a-z0-9-]+\.(?:com|net|org|io|co|xyz|site|online|link|top|bd|me|tv|app|dev|info|biz|in|club|shop|store)(?:/\S*)?)""",
         RegexOption.IGNORE_CASE
     )
     private val keyIndex = AtomicInteger(0)

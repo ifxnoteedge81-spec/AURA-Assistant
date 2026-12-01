@@ -31,6 +31,11 @@ class ApkContentProvider : ContentProvider() {
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
+    override fun openAssetFile(uri: Uri, mode: String): android.content.res.AssetFileDescriptor {
+        val pfd = openFile(uri, mode)
+        return android.content.res.AssetFileDescriptor(pfd, 0, pfd.statSize)
+    }
+
     override fun query(
         uri: Uri,
         projection: Array<out String>?,
