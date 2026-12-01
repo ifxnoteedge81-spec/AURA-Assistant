@@ -1,246 +1,458 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootScrollView"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#F3F6F8">
+    android:background="@drawable/bg_3d_screen"
+    android:clipToPadding="false"
+    android:fillViewport="true">
 
     <LinearLayout
+        android:id="@+id/rootContainer"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="14dp">
+        android:paddingStart="14dp"
+        android:paddingTop="14dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="28dp">
 
-        <!-- Header & Master Switch -->
+        <!-- 3D Hero HUD & Live Progress Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="#FFFFFF"
-            android:elevation="2dp"
+            android:background="@drawable/bg_3d_card_accent"
             android:orientation="vertical"
-            android:padding="14dp">
+            android:padding="16dp">
 
-            <TextView
-                android:layout_width="wrap_content"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="WaNexus WhatsApp Mobile"
-                android:textColor="#065F46"
-                android:textSize="19sp"
-                android:textStyle="bold" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <View
+                    android:id="@+id/statusOrb"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:background="@drawable/bg_3d_orb_off" />
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:layout_weight="1"
+                    android:text="WaNexus 3D WhatsApp Engine"
+                    android:textColor="#ECFDF5"
+                    android:textSize="18sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/progressPercentText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="0%"
+                    android:textColor="#34D399"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/statusText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
+                android:layout_marginTop="6dp"
                 android:text="Status: Disconnected | Data-only mobile mode"
-                android:textColor="#374151"
+                android:textColor="#A7F3D0"
                 android:textSize="13sp" />
+
+            <ProgressBar
+                android:id="@+id/mainProgressBar"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="12dp"
+                android:layout_marginTop="10dp"
+                android:max="100"
+                android:progress="0"
+                android:progressDrawable="@drawable/bg_3d_progress" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/progressStageText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Idle · Ready to connect"
+                    android:textColor="#CBD5E1"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/progressTimerText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="ETA: --"
+                    android:textColor="#38BDF8"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
             <Switch
                 android:id="@+id/masterSwitch"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
+                android:layout_marginTop="12dp"
                 android:text="Master Bot Active (Single Engine)"
-                android:textColor="#111827"
+                android:textColor="#F8FAFC"
                 android:textSize="15sp"
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <!-- WhatsApp Pairing Card -->
+        <!-- 1. WhatsApp Linked-Device Pairing Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:background="#FFFFFF"
-            android:elevation="2dp"
+            android:background="@drawable/bg_3d_card"
             android:orientation="vertical"
-            android:padding="14dp">
+            android:padding="16dp">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="1. WhatsApp Linked-Device Pairing"
-                android:textColor="#111827"
-                android:textSize="16sp"
+                android:textColor="#34D399"
+                android:textSize="15sp"
                 android:textStyle="bold" />
 
             <EditText
                 android:id="@+id/phoneInput"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_3d_input"
                 android:hint="Phone with country code (e.g. 88017XXXXXXXX)"
                 android:inputType="phone"
-                android:singleLine="true" />
+                android:padding="12dp"
+                android:singleLine="true"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="14sp" />
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="10dp"
                 android:orientation="horizontal">
 
                 <Button
                     android:id="@+id/btnStartService"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
+                    android:layout_height="46dp"
                     android:layout_weight="1"
-                    android:text="Start" />
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Start"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnRequestPairing"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
+                    android:layout_height="46dp"
                     android:layout_marginStart="6dp"
-                    android:layout_weight="1"
-                    android:text="Get Code" />
+                    android:layout_weight="1.25"
+                    android:background="@drawable/bg_3d_btn_primary"
+                    android:text="Get Code"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textStyle="bold" />
 
                 <Button
                     android:id="@+id/btnStopService"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
+                    android:layout_height="46dp"
                     android:layout_marginStart="6dp"
                     android:layout_weight="1"
-                    android:text="Stop" />
+                    android:background="@drawable/bg_3d_btn_danger"
+                    android:text="Stop"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textStyle="bold" />
             </LinearLayout>
 
             <TextView
                 android:id="@+id/pairingCodeText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:background="#ECFDF5"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_3d_input"
                 android:gravity="center"
-                android:padding="10dp"
+                android:padding="12dp"
                 android:text="Pairing Code will appear here"
-                android:textColor="#065F46"
+                android:textColor="#34D399"
                 android:textIsSelectable="true"
                 android:textSize="18sp"
                 android:textStyle="bold" />
 
-            <Button
-                android:id="@+id/btnLogoutWa"
+            <TextView
+                android:id="@+id/pairingTimerText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="Unlink / Logout WhatsApp Session" />
+                android:layout_marginTop="4dp"
+                android:gravity="center"
+                android:text="Tap 'Get Code' (approx 5–12 sec handshake)"
+                android:textColor="#94A3B8"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnResetSession"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Fresh Session Reset"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnLogoutWa"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_danger"
+                    android:text="Unlink / Logout"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
         </LinearLayout>
 
-        <!-- API Settings Card -->
+        <!-- 2. API Keys & AI Engine Card (Separate Boxes!) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:background="#FFFFFF"
-            android:elevation="2dp"
+            android:background="@drawable/bg_3d_card"
             android:orientation="vertical"
-            android:padding="14dp">
+            android:padding="16dp">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="2. API Keys &amp; AI Settings"
-                android:textColor="#111827"
-                android:textSize="16sp"
+                android:text="2. API Keys (Separate Slots) &amp; AI Settings"
+                android:textColor="#38BDF8"
+                android:textSize="15sp"
                 android:textStyle="bold" />
 
+            <TextView
+                android:id="@+id/apiStatusBadge"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="AI Engine: Enter up to 4 Gemini Keys + OpenRouter fallback"
+                android:textColor="#94A3B8"
+                android:textSize="12sp" />
+
             <EditText
-                android:id="@+id/geminiKeysInput"
+                android:id="@+id/geminiKey1Input"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:hint="Gemini API Key(s) - comma separated for rotation"
-                android:inputType="textVisiblePassword" />
+                android:background="@drawable/bg_3d_input"
+                android:hint="Gemini API Key #1 (Primary)"
+                android:inputType="textVisiblePassword"
+                android:padding="11dp"
+                android:singleLine="true"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/geminiKey2Input"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_3d_input"
+                android:hint="Gemini API Key #2 (Rotation Backup)"
+                android:inputType="textVisiblePassword"
+                android:padding="11dp"
+                android:singleLine="true"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/geminiKey3Input"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_3d_input"
+                android:hint="Gemini API Key #3 (Rotation Backup)"
+                android:inputType="textVisiblePassword"
+                android:padding="11dp"
+                android:singleLine="true"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/geminiKey4Input"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_3d_input"
+                android:hint="Gemini API Key #4 (Rotation Backup)"
+                android:inputType="textVisiblePassword"
+                android:padding="11dp"
+                android:singleLine="true"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
 
             <EditText
                 android:id="@+id/openRouterKeyInput"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:hint="OpenRouter Fallback API Key (optional)"
-                android:inputType="textVisiblePassword" />
+                android:background="@drawable/bg_3d_input"
+                android:hint="OpenRouter Fallback API Key (Optional)"
+                android:inputType="textVisiblePassword"
+                android:padding="11dp"
+                android:singleLine="true"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btnTestApiKeys"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_3d_btn_secondary"
+                android:text="Test API Keys (Live % &amp; Speed Check)"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textStyle="bold" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="10dp"
                 android:text="Gemini Model"
-                android:textColor="#4B5563"
+                android:textColor="#94A3B8"
                 android:textSize="12sp" />
 
             <Spinner
                 android:id="@+id/geminiModelSpinner"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content" />
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:background="@drawable/bg_3d_input"
+                android:padding="6dp" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:text="Assistant Tone"
-                android:textColor="#4B5563"
+                android:textColor="#94A3B8"
                 android:textSize="12sp" />
 
             <Spinner
                 android:id="@+id/toneSpinner"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content" />
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:background="@drawable/bg_3d_input"
+                android:padding="6dp" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:text="Group AI Mode"
-                android:textColor="#4B5563"
+                android:textColor="#94A3B8"
                 android:textSize="12sp" />
 
             <Spinner
                 android:id="@+id/groupModeSpinner"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content" />
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:background="@drawable/bg_3d_input"
+                android:padding="6dp" />
         </LinearLayout>
 
-        <!-- Persona & Anti-Ban Card -->
+        <!-- 3. Persona & Anti-Ban Limits Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:background="#FFFFFF"
-            android:elevation="2dp"
+            android:background="@drawable/bg_3d_card"
             android:orientation="vertical"
-            android:padding="14dp">
+            android:padding="16dp">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="3. Persona, Memory &amp; Anti-Ban Limits"
-                android:textColor="#111827"
-                android:textSize="16sp"
+                android:textColor="#34D399"
+                android:textSize="15sp"
                 android:textStyle="bold" />
 
             <EditText
                 android:id="@+id/ownerNameInput"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_3d_input"
                 android:hint="Owner Name (e.g. Sir / Rabbi)"
-                android:singleLine="true" />
+                android:padding="11dp"
+                android:singleLine="true"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="14sp" />
 
             <EditText
                 android:id="@+id/ownerBioInput"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
+                android:background="@drawable/bg_3d_input"
                 android:hint="Owner Bio"
-                android:maxLines="3" />
+                android:maxLines="3"
+                android:padding="11dp"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
 
             <EditText
                 android:id="@+id/ownerBoundariesInput"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
+                android:background="@drawable/bg_3d_input"
                 android:hint="Strict Boundaries"
-                android:maxLines="3" />
+                android:maxLines="3"
+                android:padding="11dp"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -253,8 +465,13 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
+                    android:background="@drawable/bg_3d_input"
                     android:hint="Daily Cap (120)"
-                    android:inputType="number" />
+                    android:inputType="number"
+                    android:padding="11dp"
+                    android:textColor="#F8FAFC"
+                    android:textColorHint="#64748B"
+                    android:textSize="13sp" />
 
                 <EditText
                     android:id="@+id/dmCooldownSecInput"
@@ -262,102 +479,117 @@
                     android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
+                    android:background="@drawable/bg_3d_input"
                     android:hint="DM Cooldown sec (4)"
-                    android:inputType="number" />
+                    android:inputType="number"
+                    android:padding="11dp"
+                    android:textColor="#F8FAFC"
+                    android:textColorHint="#64748B"
+                    android:textSize="13sp" />
             </LinearLayout>
         </LinearLayout>
 
-        <!-- Feature Switches Card -->
+        <!-- 4. Feature Switches Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:background="#FFFFFF"
-            android:elevation="2dp"
+            android:background="@drawable/bg_3d_card"
             android:orientation="vertical"
-            android:padding="14dp">
+            android:padding="16dp">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="4. WhatsApp Feature Switches"
-                android:textColor="#111827"
-                android:textSize="16sp"
+                android:textColor="#38BDF8"
+                android:textSize="15sp"
                 android:textStyle="bold" />
 
             <Switch
                 android:id="@+id/switchAutoReply"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="Private DM Auto-Reply" />
+                android:layout_marginTop="8dp"
+                android:text="Private DM Auto-Reply"
+                android:textColor="#E2E8F0" />
 
             <Switch
                 android:id="@+id/switchGroupAi"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="Group AI Clone (1st-person)" />
+                android:layout_marginTop="6dp"
+                android:text="Group AI Clone (1st-person)"
+                android:textColor="#E2E8F0" />
 
             <Switch
                 android:id="@+id/switchReactions"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="Emoji Reactions (DM &amp; Group)" />
+                android:layout_marginTop="6dp"
+                android:text="Emoji Reactions (DM, Group &amp; Story)"
+                android:textColor="#E2E8F0" />
 
             <Switch
                 android:id="@+id/switchStoryAuto"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="Story Auto-Read, React &amp; Reply" />
+                android:layout_marginTop="6dp"
+                android:text="Story Auto-Read, React &amp; Reply"
+                android:textColor="#E2E8F0" />
 
             <Switch
                 android:id="@+id/switchAntiLink"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="Group Anti-Link Auto-Delete" />
+                android:layout_marginTop="6dp"
+                android:text="Group Anti-Link Auto-Delete"
+                android:textColor="#E2E8F0" />
 
             <Switch
                 android:id="@+id/switchHumanTyping"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="Anti-Ban Human Typing Delay" />
+                android:layout_marginTop="6dp"
+                android:text="Anti-Ban Human Typing Delay"
+                android:textColor="#E2E8F0" />
 
             <Switch
                 android:id="@+id/switchSelfChat"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="Own-Number Self-Chat Copilot" />
+                android:layout_marginTop="6dp"
+                android:text="Own-Number Self-Chat Copilot"
+                android:textColor="#E2E8F0" />
 
             <Button
                 android:id="@+id/btnSaveConfig"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="Save All Settings" />
+                android:layout_height="48dp"
+                android:layout_marginTop="12dp"
+                android:background="@drawable/bg_3d_btn_primary"
+                android:text="Save All Settings"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="15sp"
+                android:textStyle="bold" />
         </LinearLayout>
 
-        <!-- GitHub Release In-Place Auto-Update Card -->
+        <!-- 5. In-Place Auto-Update Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:background="#FFFFFF"
-            android:elevation="2dp"
+            android:background="@drawable/bg_3d_card"
             android:orientation="vertical"
-            android:padding="14dp">
+            android:padding="16dp">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="5. In-Place Auto-Update (GitHub Release)"
-                android:textColor="#111827"
-                android:textSize="16sp"
+                android:textColor="#34D399"
+                android:textSize="15sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -365,42 +597,50 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="Installed version: 1.0.1 (build 1)"
-                android:textColor="#4B5563"
+                android:text="Installed: v1.0.1 (build 1)"
+                android:textColor="#94A3B8"
                 android:textSize="12sp" />
 
             <EditText
                 android:id="@+id/githubRepoInput"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:hint="GitHub repo (username/repo-name)"
-                android:singleLine="true" />
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_3d_input"
+                android:hint="GitHub repo (ifxnoteedge81-spec/AURA-Assistant)"
+                android:padding="11dp"
+                android:singleLine="true"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
 
             <Button
                 android:id="@+id/btnCheckUpdate"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="Check &amp; Install Update (No Uninstall)" />
+                android:layout_height="46dp"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_3d_btn_primary"
+                android:text="Check &amp; Install Update (No Uninstall)"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textStyle="bold" />
         </LinearLayout>
 
-        <!-- Activity Log Card -->
+        <!-- 6. Live Activity Log Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:background="#FFFFFF"
-            android:elevation="2dp"
+            android:background="@drawable/bg_3d_card"
             android:orientation="vertical"
-            android:padding="14dp">
+            android:padding="16dp">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="Live Activity Log"
-                android:textColor="#111827"
-                android:textSize="16sp"
+                android:textColor="#38BDF8"
+                android:textSize="15sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -410,7 +650,7 @@
                 android:layout_marginTop="6dp"
                 android:fontFamily="monospace"
                 android:text="Ready."
-                android:textColor="#1F2937"
+                android:textColor="#CBD5E1"
                 android:textSize="11sp" />
         </LinearLayout>
 

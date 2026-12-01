@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -22,9 +23,35 @@ import (
 type EventCallback interface {
 	OnStatus(status string)
 	OnPairingCode(code string)
+	OnProgress(task string, percent int32, etaSeconds int32, detail string)
 	OnIncomingMessage(jsonPayload string)
 	OnOwnerManualMessage(chatJid string, text string)
 	OnLog(level string, msg string)
+}
+
+type bridgeLogger struct {
+	module string
+}
+
+func (l *bridgeLogger) Errorf(msg string, args ...any) {
+	emitLog("ERROR", "["+l.module+"] "+fmt.Sprintf(msg, args...))
+}
+
+func (l *bridgeLogger) Warnf(msg string, args ...any) {
+	emitLog("WARN", "["+l.module+"] "+fmt.Sprintf(msg, args...))
+}
+
+func (l *bridgeLogger) Infof(msg string, args ...any) {
+	text := fmt.Sprintf(msg, args...)
+	if strings.Contains(text, "Pair") || strings.Contains(text, "Connect") || strings.Contains(text, "Error") || strings.Contains(text, "login") || strings.Contains(text, "QR") {
+		emitLog("INFO", "["+l.module+"] "+text)
+	}
+}
+
+func (l *bridgeLogger) Debugf(msg string, args ...any) {}
+
+func (l *bridgeLogger) Sub(module string) waLog.Logger {
+	return &bridgeLogger{module: l.module + "/" + module}
 }
 
 type incomingPayload struct {
@@ -60,6 +87,7 @@ var (
 	client      *whatsmeow.Client
 	container   *sqlstore.Container
 	callback    EventCallback
+	pairCancel  context.CancelFunc
 	sentMsgIDs  = make(map[string]int64)
 	sentMsgList []string
 )
@@ -79,6 +107,15 @@ func emitStatus(status string) {
 	mu.Unlock()
 	if cb != nil {
 		cb.OnStatus(status)
+	}
+}
+
+func emitProgress(task string, percent int32, etaSeconds int32, detail string) {
+	mu.Lock()
+	cb := callback
+	mu.Unlock()
+	if cb != nil {
+		cb.OnProgress(task, percent, etaSeconds, detail)
 	}
 }
 
@@ -178,15 +215,30 @@ func handleWhatsAppEvent(rawEvt any) {
 	}
 
 	switch evt := rawEvt.(type) {
+	case *events.PairSuccess:
+		emitProgress("pairing", 92, 3, "Pairing verified! Completing encrypted device sync...")
+		emitStatus("connecting")
+		emitLog("INFO", "PairSuccess for "+evt.ID.String()+" ("+evt.Platform+")")
 	case *events.Connected:
+		emitProgress("connected", 100, 0, "WhatsApp Connected & Listening")
 		emitStatus("connected")
-		emitLog("INFO", "WhatsApp linked and connected.")
+		emitLog("INFO", "WhatsApp linked and connected online.")
 	case *events.Disconnected:
 		emitStatus("disconnected")
-		emitLog("INFO", "WhatsApp socket disconnected; waiting for network.")
+		emitLog("INFO", "WhatsApp socket disconnected; auto-reconnecting if paired.")
+	case *events.ConnectFailure:
+		emitProgress("error", 0, 0, fmt.Sprintf("Connect failure: %v", evt.Reason))
+		emitStatus("disconnected")
+		emitLog("ERROR", fmt.Sprintf("WhatsApp ConnectFailure: reason=%v message=%s", evt.Reason, evt.Message))
+	case *events.StreamError:
+		emitLog("ERROR", fmt.Sprintf("WhatsApp StreamError: code=%s", evt.Code))
 	case *events.LoggedOut:
+		emitProgress("error", 0, 0, "Session logged out from WhatsApp")
 		emitStatus("logged_out")
-		emitLog("ERROR", "WhatsApp session logged out from primary phone.")
+		emitLog("ERROR", fmt.Sprintf("WhatsApp session logged out (reason: %v).", evt.Reason))
+	case *events.TemporaryBan:
+		emitProgress("error", 0, 0, "Temporary ban reported by WhatsApp")
+		emitLog("ERROR", fmt.Sprintf("Temporary ban event: code=%v expire=%v", evt.Code, evt.Expire))
 	case *events.Message:
 		if evt.Message == nil {
 			return
@@ -220,7 +272,6 @@ func handleWhatsAppEvent(rawEvt any) {
 		isSelfChat := !evt.Info.IsGroup && !isStory && !selfID.IsEmpty() &&
 			(chat.User == selfID.User || (!selfLID.IsEmpty() && chat.User == selfLID.User))
 
-		// Owner typed manually from primary phone / WhatsApp Web -> pause AI for this external chat
 		if evt.Info.IsFromMe && !isSelfChat {
 			if !isStory && strings.TrimSpace(text) != "" && !strings.HasPrefix(strings.TrimSpace(text), ".") {
 				cb.OnOwnerManualMessage(chat.String(), text)
@@ -322,6 +373,39 @@ func handleWhatsAppEvent(rawEvt any) {
 	}
 }
 
+func initStoreAndClient(dbPath string) (*whatsmeow.Client, error) {
+	store.DeviceProps.Os = proto.String("Chrome (Linux)")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dbLog := &bridgeLogger{module: "DB"}
+	c, err := sqlstore.New(ctx, "sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)", dbLog)
+	if err != nil {
+		return nil, fmt.Errorf("sqlstore init failed: %w", err)
+	}
+
+	deviceStore, err := c.GetFirstDevice(ctx)
+	if err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("device store failed: %w", err)
+	}
+
+	cli := whatsmeow.NewClient(deviceStore, &bridgeLogger{module: "WA"})
+	cli.AddEventHandler(handleWhatsAppEvent)
+
+	mu.Lock()
+	container = c
+	client = cli
+	mu.Unlock()
+	return cli, nil
+}
+
+func SetCallback(cb EventCallback) {
+	mu.Lock()
+	callback = cb
+	mu.Unlock()
+}
+
 func Start(dbPath string, cb EventCallback) error {
 	mu.Lock()
 	callback = cb
@@ -331,48 +415,37 @@ func Start(dbPath string, cb EventCallback) error {
 		connected := c.IsConnected()
 		mu.Unlock()
 		if !hasID {
+			emitProgress("pairing", 10, 0, "Ready to Pair: Tap Get Code")
 			emitStatus("awaiting_pairing")
 			return nil
 		}
 		if !connected {
+			emitProgress("connecting", 50, 5, "Reconnecting saved WhatsApp session...")
 			emitStatus("connecting")
 			return c.Connect()
 		}
+		emitProgress("connected", 100, 0, "WhatsApp Connected & Listening")
 		return nil
 	}
 	mu.Unlock()
 
-	store.DeviceProps.Os = proto.String("WaNexus Android")
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	dbLog := waLog.Noop
-	c, err := sqlstore.New(ctx, "sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)", dbLog)
+	emitProgress("connecting", 20, 6, "Opening encrypted session store...")
+	cli, err := initStoreAndClient(dbPath)
 	if err != nil {
-		return fmt.Errorf("sqlstore init failed: %w", err)
+		emitProgress("error", 0, 0, err.Error())
+		return err
 	}
-
-	deviceStore, err := c.GetFirstDevice(ctx)
-	if err != nil {
-		_ = c.Close()
-		return fmt.Errorf("device store failed: %w", err)
-	}
-
-	cli := whatsmeow.NewClient(deviceStore, waLog.Noop)
-	cli.AddEventHandler(handleWhatsAppEvent)
-
-	mu.Lock()
-	container = c
-	client = cli
-	mu.Unlock()
 
 	if cli.Store.ID == nil {
+		emitProgress("pairing", 10, 0, "Ready to Pair: Enter phone & tap Get Code")
 		emitStatus("awaiting_pairing")
 		return nil
 	}
 
+	emitProgress("connecting", 65, 4, "Connecting saved WhatsApp session...")
 	emitStatus("connecting")
 	if err := cli.Connect(); err != nil {
+		emitProgress("error", 0, 0, err.Error())
 		return fmt.Errorf("connect failed: %w", err)
 	}
 	return nil
@@ -382,17 +455,34 @@ func Stop() {
 	mu.Lock()
 	cli := client
 	c := container
+	pc := pairCancel
 	client = nil
 	container = nil
+	pairCancel = nil
 	mu.Unlock()
 
+	if pc != nil {
+		pc()
+	}
 	if cli != nil {
 		cli.Disconnect()
 	}
 	if c != nil {
 		_ = c.Close()
 	}
+	emitProgress("idle", 0, 0, "Service stopped")
 	emitStatus("disconnected")
+}
+
+func ResetSession(dbPath string) error {
+	Stop()
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Remove(dbPath + suffix)
+	}
+	emitLog("INFO", "Local WhatsApp session database wiped for fresh pairing.")
+	emitStatus("awaiting_pairing")
+	emitProgress("pairing", 10, 0, "Session reset! Tap Get Code for fresh pairing")
+	return nil
 }
 
 func Logout() error {
@@ -406,6 +496,7 @@ func Logout() error {
 	defer cancel()
 	err := cli.Logout(ctx)
 	emitStatus("logged_out")
+	emitProgress("idle", 0, 0, "Logged out from WhatsApp")
 	return err
 }
 
@@ -426,17 +517,7 @@ func GetSelfJID() string {
 	return cli.Store.ID.ToNonAD().String()
 }
 
-func RequestPairingCode(phone string) (string, error) {
-	mu.Lock()
-	cli := client
-	cb := callback
-	mu.Unlock()
-	if cli == nil {
-		return "", fmt.Errorf("client not started")
-	}
-	if cli.Store.ID != nil {
-		return "", fmt.Errorf("device already paired")
-	}
+func RequestPairingCode(dbPath string, phone string) (string, error) {
 	digits := extractDigits(phone)
 	if strings.HasPrefix(digits, "01") && len(digits) == 11 {
 		digits = "88" + digits
@@ -445,21 +526,146 @@ func RequestPairingCode(phone string) (string, error) {
 		return "", fmt.Errorf("invalid phone number")
 	}
 
-	if !cli.IsConnected() {
-		if err := cli.Connect(); err != nil {
-			return "", fmt.Errorf("connect failed: %w", err)
-		}
-		for i := 0; i < 20 && !cli.IsConnected(); i++ {
-			time.Sleep(250 * time.Millisecond)
+	emitProgress("pairing", 15, 10, "Preparing fresh WhatsApp handshake socket...")
+
+	mu.Lock()
+	cli := client
+	oldCancel := pairCancel
+	mu.Unlock()
+
+	if cli != nil && cli.Store != nil && cli.Store.ID != nil {
+		return "", fmt.Errorf("device already paired (tap Unlink or Fresh Session Reset first)")
+	}
+
+	// Reset any stale unpaired socket so GetQRChannel always binds cleanly before Connect()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if cli != nil {
+		cli.Disconnect()
+		mu.Lock()
+		c := container
+		client = nil
+		container = nil
+		pairCancel = nil
+		mu.Unlock()
+		if c != nil {
+			_ = c.Close()
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	code, err := cli.PairPhone(ctx, digits, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+	emitProgress("pairing", 30, 8, "Initializing device keystore...")
+	cli, err := initStoreAndClient(dbPath)
 	if err != nil {
+		emitProgress("error", 0, 0, err.Error())
+		return "", err
+	}
+	if cli.Store.ID != nil {
+		return "", fmt.Errorf("device already paired")
+	}
+
+	// Register GetQRChannel BEFORE Connect() (mandatory in whatsmeow)
+	qrCtx, cancelQR := context.WithCancel(context.Background())
+	mu.Lock()
+	pairCancel = cancelQR
+	mu.Unlock()
+
+	cleanupFailedPair := func() {
+		cancelQR()
+		mu.Lock()
+		c := container
+		curCli := client
+		client = nil
+		container = nil
+		pairCancel = nil
+		mu.Unlock()
+		if curCli != nil {
+			curCli.Disconnect()
+		}
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+
+	qrChan, err := cli.GetQRChannel(qrCtx)
+	if err != nil {
+		cleanupFailedPair()
+		emitProgress("error", 0, 0, "QR/Pairing channel error: "+err.Error())
+		return "", fmt.Errorf("qr channel failed: %w", err)
+	}
+
+	emitProgress("pairing", 50, 6, "Opening WebSocket & Noise handshake...")
+	if err := cli.Connect(); err != nil {
+		cleanupFailedPair()
+		emitProgress("error", 0, 0, "WebSocket connect failed: "+err.Error())
+		return "", fmt.Errorf("connect failed: %w", err)
+	}
+
+	// Wait for the first "code" event proving the Noise handshake & session challenge are live
+	handshakeTimer := time.NewTimer(20 * time.Second)
+	defer handshakeTimer.Stop()
+
+	handshakeReady := false
+	for !handshakeReady {
+		select {
+		case evt, ok := <-qrChan:
+			if !ok {
+				cleanupFailedPair()
+				emitProgress("error", 0, 0, "Pairing channel closed before handshake completed")
+				return "", fmt.Errorf("pairing channel closed early")
+			}
+			switch evt.Event {
+			case "code":
+				handshakeReady = true
+			case "success":
+				emitProgress("connected", 100, 0, "Already paired!")
+				return "", fmt.Errorf("device already paired")
+			case "timeout":
+				cleanupFailedPair()
+				return "", fmt.Errorf("handshake timed out")
+			case "err-client-outdated":
+				cleanupFailedPair()
+				return "", fmt.Errorf("whatsmeow client outdated")
+			}
+		case <-handshakeTimer.C:
+			cleanupFailedPair()
+			emitProgress("error", 0, 0, "Handshake timeout (check mobile data)")
+			return "", fmt.Errorf("handshake timeout waiting for WhatsApp server")
+		}
+	}
+
+	// Keep draining qrChan asynchronously so whatsmeow finishes PairSuccess -> Connected cleanly
+	go func() {
+		for evt := range qrChan {
+			switch evt.Event {
+			case "success":
+				emitProgress("pairing", 95, 2, "Code accepted! Syncing WhatsApp keys...")
+				emitLog("INFO", "WhatsApp pairing channel confirmed success!")
+			case "timeout":
+				emitProgress("error", 0, 0, "Pairing code expired (160s). Tap Get Code again.")
+				emitLog("WARN", "Pairing code expired after timeout.")
+			case "err-client-outdated":
+				emitProgress("error", 0, 0, "WhatsApp protocol update required.")
+				emitLog("ERROR", "QR channel reported client outdated.")
+			}
+		}
+	}()
+
+	emitProgress("pairing", 80, 3, "Generating 8-digit pairing code for +"+digits+"...")
+	pairCtx, cancelPairCall := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelPairCall()
+
+	code, err := cli.PairPhone(pairCtx, digits, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+	if err != nil {
+		cleanupFailedPair()
+		emitProgress("error", 0, 0, "PairPhone failed: "+err.Error())
 		return "", fmt.Errorf("pair phone failed: %w", err)
 	}
+
+	emitProgress("pairing_code", 100, 160, "Code ready! Enter in WhatsApp -> Linked Devices")
+	mu.Lock()
+	cb := callback
+	mu.Unlock()
 	if cb != nil {
 		cb.OnPairingCode(code)
 	}

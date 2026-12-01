@@ -24,6 +24,10 @@ data class ContactPolicy(
 data class BotSettings(
     val masterEnabled: Boolean = true,
     val phoneNumber: String = "",
+    val geminiKey1: String = "",
+    val geminiKey2: String = "",
+    val geminiKey3: String = "",
+    val geminiKey4: String = "",
     val geminiKeysRaw: String = "",
     val openRouterKey: String = "",
     val geminiModel: String = "gemini-2.5-flash",
@@ -49,7 +53,7 @@ data class BotSettings(
     val groupCooldownSec: Int = 6,
     val storyCooldownMin: Int = 15,
     val takeoverPauseMin: Int = 30,
-    val githubRepo: String = ""
+    val githubRepo: String = "ifxnoteedge81-spec/AURA-Assistant"
 )
 
 class BotConfigStore(context: Context) {
@@ -57,10 +61,29 @@ class BotConfigStore(context: Context) {
     private val lock = Any()
 
     fun loadSettings(): BotSettings = synchronized(lock) {
+        val rawLegacy = prefs.getString("geminiKeysRaw", "") ?: ""
+        var k1 = prefs.getString("geminiKey1", "") ?: ""
+        var k2 = prefs.getString("geminiKey2", "") ?: ""
+        var k3 = prefs.getString("geminiKey3", "") ?: ""
+        var k4 = prefs.getString("geminiKey4", "") ?: ""
+        if (k1.isBlank() && k2.isBlank() && k3.isBlank() && k4.isBlank() && rawLegacy.isNotBlank()) {
+            val split = rawLegacy.split(',', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }
+            k1 = split.getOrElse(0) { "" }
+            k2 = split.getOrElse(1) { "" }
+            k3 = split.getOrElse(2) { "" }
+            k4 = split.getOrElse(3) { "" }
+        }
+        val mergedRaw = listOf(k1, k2, k3, k4).filter { it.isNotBlank() }.joinToString(",")
+        val savedRepo = prefs.getString("githubRepo", "")?.trim().orEmpty()
+
         BotSettings(
             masterEnabled = prefs.getBoolean("masterEnabled", true),
             phoneNumber = prefs.getString("phoneNumber", "") ?: "",
-            geminiKeysRaw = prefs.getString("geminiKeysRaw", "") ?: "",
+            geminiKey1 = k1,
+            geminiKey2 = k2,
+            geminiKey3 = k3,
+            geminiKey4 = k4,
+            geminiKeysRaw = mergedRaw.ifEmpty { rawLegacy },
             openRouterKey = prefs.getString("openRouterKey", "") ?: "",
             geminiModel = prefs.getString("geminiModel", "gemini-2.5-flash") ?: "gemini-2.5-flash",
             assistantTone = prefs.getString("assistantTone", "witty_flirty") ?: "witty_flirty",
@@ -81,15 +104,24 @@ class BotConfigStore(context: Context) {
             groupCooldownSec = prefs.getInt("groupCooldownSec", 6).coerceIn(1, 300),
             storyCooldownMin = prefs.getInt("storyCooldownMin", 15).coerceIn(1, 1440),
             takeoverPauseMin = prefs.getInt("takeoverPauseMin", 30).coerceIn(0, 240),
-            githubRepo = prefs.getString("githubRepo", "") ?: ""
+            githubRepo = savedRepo.ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" }
         )
     }
 
     fun saveSettings(s: BotSettings) = synchronized(lock) {
+        val k1 = s.geminiKey1.trim()
+        val k2 = s.geminiKey2.trim()
+        val k3 = s.geminiKey3.trim()
+        val k4 = s.geminiKey4.trim()
+        val mergedRaw = listOf(k1, k2, k3, k4).filter { it.isNotEmpty() }.joinToString(",")
         prefs.edit()
             .putBoolean("masterEnabled", s.masterEnabled)
             .putString("phoneNumber", s.phoneNumber.trim())
-            .putString("geminiKeysRaw", s.geminiKeysRaw.trim())
+            .putString("geminiKey1", k1)
+            .putString("geminiKey2", k2)
+            .putString("geminiKey3", k3)
+            .putString("geminiKey4", k4)
+            .putString("geminiKeysRaw", mergedRaw)
             .putString("openRouterKey", s.openRouterKey.trim())
             .putString("geminiModel", s.geminiModel)
             .putString("assistantTone", s.assistantTone)
@@ -114,11 +146,12 @@ class BotConfigStore(context: Context) {
             .apply()
     }
 
-    fun getGeminiKeys(): List<String> =
-        loadSettings().geminiKeysRaw
-            .split(',', '\n', ';')
+    fun getGeminiKeys(): List<String> {
+        val s = loadSettings()
+        return listOf(s.geminiKey1, s.geminiKey2, s.geminiKey3, s.geminiKey4)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+    }
 
     private fun todayBdKey(): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)

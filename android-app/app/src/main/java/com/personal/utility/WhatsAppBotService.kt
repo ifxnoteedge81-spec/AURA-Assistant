@@ -32,6 +32,7 @@ class WhatsAppBotService : Service() {
         const val ACTION_STOP = "com.personal.utility.ACTION_STOP"
         const val ACTION_PAIR = "com.personal.utility.ACTION_PAIR"
         const val ACTION_LOGOUT = "com.personal.utility.ACTION_LOGOUT"
+        const val ACTION_RESET_SESSION = "com.personal.utility.ACTION_RESET_SESSION"
         const val EXTRA_PHONE = "extra_phone"
         private const val CHANNEL_ID = "wanexus_wa_channel"
         private const val NOTIF_ID = 1001
@@ -44,17 +45,44 @@ class WhatsAppBotService : Service() {
         var lastPairingCode: String = ""
             private set
 
+        @Volatile
+        var lastProgressTask: String = "idle"
+            private set
+
+        @Volatile
+        var lastProgressPercent: Int = 0
+            private set
+
+        @Volatile
+        var lastProgressEtaSec: Int = 0
+            private set
+
+        @Volatile
+        var lastProgressDetail: String = "Idle · Ready to connect"
+            private set
+
         private val recentLogs = Collections.synchronizedList(mutableListOf<String>())
         private val listeners = Collections.synchronizedSet(mutableSetOf<ServiceUiListener>())
 
         fun addUiListener(l: ServiceUiListener) {
             listeners.add(l)
             l.onStatusUpdate(currentStatus, lastPairingCode)
+            l.onProgressUpdate(lastProgressTask, lastProgressPercent, lastProgressEtaSec, lastProgressDetail)
             l.onLogsUpdated(getLogsSnapshot())
         }
 
         fun removeUiListener(l: ServiceUiListener) {
             listeners.remove(l)
+        }
+
+        fun emitProgress(task: String, percent: Int, etaSec: Int, detail: String) {
+            lastProgressTask = task
+            lastProgressPercent = percent.coerceIn(0, 100)
+            lastProgressEtaSec = etaSec.coerceAtLeast(0)
+            lastProgressDetail = detail
+            synchronized(listeners) {
+                for (l in listeners) l.onProgressUpdate(lastProgressTask, lastProgressPercent, lastProgressEtaSec, lastProgressDetail)
+            }
         }
 
         fun getLogsSnapshot(): String = synchronized(recentLogs) {
@@ -76,6 +104,7 @@ class WhatsAppBotService : Service() {
 
     interface ServiceUiListener {
         fun onStatusUpdate(status: String, pairingCode: String)
+        fun onProgressUpdate(task: String, percent: Int, etaSec: Int, detail: String)
         fun onLogsUpdated(logsText: String)
     }
 
@@ -91,10 +120,14 @@ class WhatsAppBotService : Service() {
         super.onCreate()
         store = BotConfigStore(this)
         createNotificationChannel()
+        AiBrainEngine.progressReporter = { pct, eta, detail ->
+            emitProgress("ai", pct, eta, detail)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureForeground("WaNexus WhatsApp running (mobile data)")
+        val dbFile = File(filesDir, "whatsmeow_session.db").absolutePath
 
         when (intent?.action) {
             ACTION_STOP -> {
@@ -108,6 +141,19 @@ class WhatsAppBotService : Service() {
                     stopSelf()
                 }
                 return START_NOT_STICKY
+            }
+            ACTION_RESET_SESSION -> {
+                workerExecutor.execute {
+                    try {
+                        lastPairingCode = ""
+                        Wabridge.setCallback(bridgeCallback)
+                        Wabridge.resetSession(dbFile)
+                        updateStatus("Ready to Pair (Session Reset)", "")
+                    } catch (e: Exception) {
+                        appendLog("Reset error: ${e.message}")
+                    }
+                }
+                return START_STICKY
             }
             ACTION_LOGOUT -> {
                 workerExecutor.execute {
@@ -124,13 +170,22 @@ class WhatsAppBotService : Service() {
             ACTION_PAIR -> {
                 val phone = intent.getStringExtra(EXTRA_PHONE)?.trim().orEmpty()
                 workerExecutor.execute {
-                    startBridgeIfNeeded()
+                    if (!hasInternetConnection()) {
+                        updateStatus("Waiting for Mobile Data", "")
+                        emitProgress("error", 0, 0, "No active internet connection")
+                        appendLog("No active internet/mobile data connection.")
+                        return@execute
+                    }
+                    lastPairingCode = ""
+                    Wabridge.setCallback(bridgeCallback)
                     try {
-                        appendLog("Requesting pairing code for $phone...")
-                        val code = Wabridge.requestPairingCode(phone)
-                        updateStatus("Awaiting Pairing", code)
-                        appendLog("Pairing Code generated: $code")
+                        appendLog("Starting WhatsApp pairing handshake for $phone...")
+                        val code = Wabridge.requestPairingCode(dbFile, phone)
+                        updateStatus("Enter Code in WhatsApp", code)
+                        appendLog("Pairing Code ready: $code (valid ~160s)")
                     } catch (e: Exception) {
+                        emitProgress("error", 0, 0, "Pairing failed: ${e.message}")
+                        updateStatus("Pairing Failed (Retry)", "")
                         appendLog("Pairing failed: ${e.message}")
                     }
                 }
@@ -148,6 +203,7 @@ class WhatsAppBotService : Service() {
     private fun startBridgeIfNeeded() {
         if (!hasInternetConnection()) {
             updateStatus("Waiting for Mobile Data", lastPairingCode)
+            emitProgress("error", 0, 0, "No active internet/mobile data")
             appendLog("No active internet/mobile data connection.")
             return
         }
@@ -156,6 +212,7 @@ class WhatsAppBotService : Service() {
             Wabridge.start(dbFile, bridgeCallback)
         } catch (e: Exception) {
             appendLog("WhatsApp start error: ${e.message}")
+            emitProgress("error", 0, 0, "Start error: ${e.message}")
             updateStatus("Error", lastPairingCode)
         }
     }
@@ -169,13 +226,17 @@ class WhatsAppBotService : Service() {
                 "logged_out" -> "Logged Out (Pair Again)"
                 else -> "Disconnected"
             }
-            val code = if (status == "connected") "" else lastPairingCode
+            val code = if (status == "connected" || status == "awaiting_pairing" || status == "logged_out") "" else lastPairingCode
             updateStatus(label, code)
             ensureForeground("WaNexus: $label")
         }
 
         override fun onPairingCode(code: String) {
             updateStatus("Enter Code in WhatsApp", code)
+        }
+
+        override fun onProgress(task: String, percent: Int, etaSeconds: Int, detail: String) {
+            emitProgress(task, percent, etaSeconds, detail)
         }
 
         override fun onLog(level: String, msg: String) {

@@ -12,6 +12,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -43,7 +44,48 @@ object AiBrainEngine {
         """((?:https?://|www\.)\S+|\b(?:t\.me|wa\.me|chat\.whatsapp\.com|youtube\.com|youtu\.be|fb\.watch|facebook\.com|instagram\.com|tiktok\.com|discord\.gg|bit\.ly|tinyurl\.com)\b\S*|\b[a-z0-9-]+\.(?:com|net|org|io|co|xyz|site|online|link|top)(?:/\S*)?)""",
         RegexOption.IGNORE_CASE
     )
-    private var keyIndex = 0
+    private val keyIndex = AtomicInteger(0)
+    @Volatile
+    var progressReporter: ((percent: Int, etaSec: Int, detail: String) -> Unit)? = null
+
+    private fun reportAiProgress(percent: Int, etaSec: Int, detail: String) {
+        progressReporter?.invoke(percent, etaSec, detail)
+    }
+
+    fun testApiKeys(
+        geminiKeys: List<String>,
+        openRouterKey: String,
+        model: String,
+        onProgress: (percent: Int, etaSec: Int, detail: String) -> Unit
+    ): String {
+        val total = geminiKeys.size + if (openRouterKey.isNotBlank()) 1 else 0
+        if (total == 0) {
+            onProgress(100, 0, "No API keys entered")
+            return "No API keys configured yet. Add at least 1 Gemini Key."
+        }
+        val results = mutableListOf<String>()
+        var done = 0
+        for ((idx, key) in geminiKeys.withIndex()) {
+            val pct = ((done * 90) / total).coerceIn(10, 95)
+            onProgress(pct, (total - done) * 2, "Testing Gemini Key #${idx + 1}...")
+            val t0 = System.currentTimeMillis()
+            val out = callGeminiRest(key, model, "Reply OK", "Say OK", expectJson = false)
+            val ms = System.currentTimeMillis() - t0
+            results.add(if (out.isNotBlank()) "Key#${idx + 1}: OK (${ms}ms)" else "Key#${idx + 1}: FAIL")
+            done += 1
+        }
+        if (openRouterKey.isNotBlank()) {
+            val pct = ((done * 90) / total).coerceIn(10, 95)
+            onProgress(pct, 2, "Testing OpenRouter Key...")
+            val t0 = System.currentTimeMillis()
+            val out = callOpenRouterRest(openRouterKey, "Reply OK", "Say OK")
+            val ms = System.currentTimeMillis() - t0
+            results.add(if (out.isNotBlank()) "OpenRouter: OK (${ms}ms)" else "OpenRouter: FAIL")
+        }
+        val summary = results.joinToString(" | ")
+        onProgress(100, 0, summary)
+        return summary
+    }
 
     fun containsLink(text: String): Boolean = text.isNotBlank() && LINK_REGEX.containsMatchIn(text)
 
@@ -320,17 +362,28 @@ object AiBrainEngine {
     ): Pair<String, String> {
         if (geminiKeys.isNotEmpty()) {
             val count = geminiKeys.size
-            val startIdx = (keyIndex++ % count)
+            val startIdx = (keyIndex.getAndIncrement() and 0x7fffffff) % count
             for (offset in 0 until count) {
-                val key = geminiKeys[(startIdx + offset) % count]
+                val slotNum = ((startIdx + offset) % count) + 1
+                val key = geminiKeys[slotNum - 1]
+                val pct = 35 + ((offset * 40) / count)
+                reportAiProgress(pct, 3, "AI processing via Gemini Key #$slotNum ($model)...")
                 val res = callGeminiRest(key, model, systemInstruction, userPrompt, expectJson)
-                if (res.isNotBlank()) return res to "gemini"
+                if (res.isNotBlank()) {
+                    reportAiProgress(95, 1, "AI response ready (Gemini Key #$slotNum)")
+                    return res to "gemini_k$slotNum"
+                }
             }
         }
         if (openRouterKey.isNotBlank()) {
+            reportAiProgress(78, 3, "Gemini busy -> Failover to OpenRouter...")
             val res = callOpenRouterRest(openRouterKey, systemInstruction, userPrompt)
-            if (res.isNotBlank()) return res to "openrouter"
+            if (res.isNotBlank()) {
+                reportAiProgress(95, 1, "AI response ready (OpenRouter)")
+                return res to "openrouter"
+            }
         }
+        reportAiProgress(90, 1, "Using local offline emotion fallback")
         return "" to "offline_emotion"
     }
 

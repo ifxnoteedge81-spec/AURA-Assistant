@@ -12,6 +12,7 @@ import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 data class UpdateCheckResult(
     val hasUpdate: Boolean,
@@ -106,7 +107,11 @@ object UpdateHelper {
         return UpdateCheckResult(hasUpdate, curCode, remoteCode, remoteName, apkUrl, msg)
     }
 
-    fun downloadAndPromptInstall(context: Context, apkUrl: String): String {
+    fun downloadAndPromptInstall(
+        context: Context,
+        apkUrl: String,
+        onProgress: ((percent: Int, etaSec: Int, detail: String) -> Unit)? = null
+    ): String {
         if (!context.packageManager.canRequestPackageInstalls()) {
             val permIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -122,22 +127,47 @@ object UpdateHelper {
 
         var conn: HttpURLConnection? = null
         try {
+            onProgress?.invoke(5, 15, "Connecting to GitHub Release...")
             conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 connectTimeout = 15000
                 readTimeout = 60000
             }
             if (conn.responseCode !in 200..299) {
+                onProgress?.invoke(0, 0, "Download failed (HTTP ${conn.responseCode})")
                 return "Download failed (HTTP ${conn.responseCode})."
             }
+            val totalBytes = conn.contentLengthLong
+            val startMs = System.currentTimeMillis()
+            var downloaded = 0L
+            val buf = ByteArray(16384)
+            var lastEmit = 0L
             conn.inputStream.use { input ->
                 FileOutputStream(tmpFile).use { out ->
-                    input.copyTo(out)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n == -1) break
+                        out.write(buf, 0, n)
+                        downloaded += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmit >= 250L) {
+                            lastEmit = now
+                            val mbDone = String.format(Locale.US, "%.1f", downloaded / (1024.0 * 1024.0))
+                            val pct = if (totalBytes > 0) ((downloaded * 95) / totalBytes).toInt().coerceIn(5, 95) else 50
+                            val elapsedSec = ((now - startMs) / 1000.0).coerceAtLeast(0.5)
+                            val rate = downloaded / elapsedSec
+                            val eta = if (totalBytes > downloaded && rate > 0) ((totalBytes - downloaded) / rate).toInt().coerceIn(1, 300) else 5
+                            val totalLabel = if (totalBytes > 0) " / ${String.format(Locale.US, "%.1f", totalBytes / (1024.0 * 1024.0))} MB" else ""
+                            onProgress?.invoke(pct, eta, "Downloading APK: $mbDone$totalLabel ($pct%)")
+                        }
+                    }
                 }
             }
             if (apkFile.exists()) apkFile.delete()
             tmpFile.renameTo(apkFile)
+            onProgress?.invoke(100, 0, "Download complete! Opening Android installer...")
         } catch (e: Exception) {
+            onProgress?.invoke(0, 0, "Download error: ${e.message}")
             return "Download error: ${e.message}"
         } finally {
             conn?.disconnect()
