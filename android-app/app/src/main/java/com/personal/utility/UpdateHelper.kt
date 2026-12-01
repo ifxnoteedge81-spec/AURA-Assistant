@@ -143,7 +143,7 @@ object UpdateHelper {
             conn?.disconnect()
         }
 
-        val contentUri = Uri.parse("content://com.personal.utility.apkprovider/app-debug.apk")
+        val contentUri = Uri.parse("content://${context.packageName}.apkprovider/app-debug.apk")
         val installIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(contentUri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

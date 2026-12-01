@@ -10,7 +10,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.personal.utility"
+        applicationId = "com.personal.wanexus"
         minSdk = 26
         targetSdk = 36
         versionCode = ciVersionCode
@@ -20,6 +20,12 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 

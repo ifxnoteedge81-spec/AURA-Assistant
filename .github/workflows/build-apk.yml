@@ -49,6 +49,7 @@ jobs:
         working-directory: android-app/wa-bridge
         env:
           GOTOOLCHAIN: auto
+          CGO_LDFLAGS: "-Wl,-z,max-page-size=16384"
         run: |
           mkdir -p ../app/libs
           go get go.mau.fi/whatsmeow@latest modernc.org/sqlite@latest golang.org/x/mobile/bind@latest google.golang.org/protobuf@latest
@@ -79,6 +80,9 @@ jobs:
       - name: Build debug APK
         working-directory: android-app
         run: gradle :app:assembleDebug -PappVersionCode=${{ github.run_number }} -PappVersionName=1.0.${{ github.run_number }} --no-daemon --stacktrace
+
+      - name: Verify APK signature and manifest
+        run: '"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs android-app/app/build/outputs/apk/debug/app-debug.apk'
 
       - name: Prepare Release Metadata
         run: |

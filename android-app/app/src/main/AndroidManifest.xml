@@ -34,7 +34,7 @@
 
         <provider
             android:name=".ApkContentProvider"
-            android:authorities="com.personal.utility.apkprovider"
+            android:authorities="${applicationId}.apkprovider"
             android:exported="false"
             android:grantUriPermissions="true" />
     </application>
