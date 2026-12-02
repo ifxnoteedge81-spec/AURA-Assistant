@@ -17,7 +17,29 @@ android {
         versionName = ciVersionName
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val customKs = (project.findProperty("debugKeystorePath") as String?)
+                ?.takeIf { it.isNotBlank() }
+            storeFile = if (customKs != null) {
+                file(customKs)
+            } else {
+                file("${System.getProperty("user.home")}/.android/debug.keystore")
+            }
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+    }
+
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = false
+        }
         release {
             isMinifyEnabled = false
         }
@@ -25,7 +47,7 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
     }
 

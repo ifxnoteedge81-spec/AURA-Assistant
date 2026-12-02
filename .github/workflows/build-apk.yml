@@ -56,6 +56,13 @@ jobs:
           go mod tidy
           gomobile bind -v -target=android/arm64,android/arm -androidapi 26 -o ../app/libs/whatsmeow.aar .
 
+      - name: Compute monotonic app version
+        run: |
+          APP_VER_CODE=$((1000 + ${{ github.run_number }}))
+          echo "APP_VER_CODE=$APP_VER_CODE" >> "$GITHUB_ENV"
+          echo "APP_VER_NAME=1.0.$APP_VER_CODE" >> "$GITHUB_ENV"
+          echo "DEBUG_KEYSTORE_PATH=$HOME/.android/debug.keystore" >> "$GITHUB_ENV"
+
       - name: Cache persistent debug keystore
         uses: actions/cache@v4
         with:
@@ -64,10 +71,10 @@ jobs:
 
       - name: Ensure consistent debug keystore exists
         run: |
-          mkdir -p ~/.android
-          if [ ! -f ~/.android/debug.keystore ]; then
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$DEBUG_KEYSTORE_PATH" ]; then
             keytool -genkeypair -v \
-              -keystore ~/.android/debug.keystore \
+              -keystore "$DEBUG_KEYSTORE_PATH" \
               -storepass android \
               -alias androiddebugkey \
               -keypass android \
@@ -79,14 +86,14 @@ jobs:
 
       - name: Build debug APK
         working-directory: android-app
-        run: gradle :app:assembleDebug -PappVersionCode=${{ github.run_number }} -PappVersionName=1.0.${{ github.run_number }} --no-daemon --stacktrace
+        run: gradle :app:assembleDebug -PappVersionCode="${{ env.APP_VER_CODE }}" -PappVersionName="${{ env.APP_VER_NAME }}" -PdebugKeystorePath="${{ env.DEBUG_KEYSTORE_PATH }}" --no-daemon --stacktrace
 
       - name: Verify APK signature and manifest
         run: '"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs android-app/app/build/outputs/apk/debug/app-debug.apk'
 
       - name: Prepare Release Metadata
         run: |
-          printf '{"versionCode":%s,"versionName":"1.0.%s","apkName":"app-debug.apk"}\n' "${{ github.run_number }}" "${{ github.run_number }}" > version.json
+          printf '{"versionCode":%s,"versionName":"%s","apkName":"app-debug.apk"}\n' "${{ env.APP_VER_CODE }}" "${{ env.APP_VER_NAME }}" > version.json
 
       - uses: actions/upload-artifact@v7
         with:
@@ -98,10 +105,10 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: latest
-          name: Latest WhatsApp Mobile Build (v1.0.${{ github.run_number }})
+          name: Latest WhatsApp Mobile Build (v${{ env.APP_VER_NAME }})
           body: |
             Automated WhatsApp-only Mobile APK build.
-            VERSION_CODE=${{ github.run_number }}
+            VERSION_CODE=${{ env.APP_VER_CODE }}
           files: |
             android-app/app/build/outputs/apk/debug/app-debug.apk
             version.json
