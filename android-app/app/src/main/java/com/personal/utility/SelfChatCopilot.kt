@@ -142,11 +142,25 @@ object SelfChatCopilot {
 
     private fun findMentionedSavedContact(text: String, store: BotConfigStore): SavedContact? {
         val lower = text.lowercase()
-        val contacts = store.getSavedContacts().sortedByDescending { it.name.length }
+        val contacts = store.getAllUnifiedContacts(includeWhatsAppStore = true)
+            .filter { it.name.trim().length >= 2 && !it.name.startsWith("+") && it.name != "Friend" }
+            .sortedByDescending { it.name.length }
         for (c in contacts) {
             val cname = c.name.trim()
-            if (cname.length < 2 || cname.startsWith("+") || cname == "Friend") continue
             if (lower.contains(cname.lowercase())) return c
+        }
+        // Bangla-to-English / Banglish phonetic matching on each candidate word
+        val words = lower.split(Regex("""[\s,.!?;:'"()\[\]{}]+""")).filter { it.length >= 2 && it !in NON_NAME_STOPWORDS }
+        for (w in words) {
+            val cleanWord = w.replace(Regex("""(?:ের|কে|র|তে|য়ে|য়ে)$"""), "").trim()
+            if (cleanWord.length < 2 || cleanWord in NON_NAME_STOPWORDS) continue
+            val wSkel = BotConfigStore.banglaToPhoneticSkeleton(cleanWord)
+            if (wSkel.length < 2) continue
+            val match = contacts.firstOrNull { c ->
+                val cSkel = BotConfigStore.banglaToPhoneticSkeleton(c.name)
+                cSkel.isNotEmpty() && (cSkel == wSkel || (wSkel.length >= 3 && cSkel.contains(wSkel)))
+            }
+            if (match != null) return match
         }
         return null
     }
@@ -172,6 +186,9 @@ object SelfChatCopilot {
             var name = m.groupValues[1].trim()
             name = name.replace(Regex("""(?:ের|কে)$"""), "").trim()
             if (name.length >= 2 && name.lowercase() !in NON_NAME_STOPWORDS) {
+                store.findContactByNameOrPhone(name)?.let { matched ->
+                    return matched.phoneKey to matched.name
+                }
                 return name.lowercase() to name
             }
         }
@@ -214,7 +231,7 @@ object SelfChatCopilot {
         ) {
             val daily = store.getDailyReplyCount()
             val policies = store.getContactPolicies()
-            val savedContacts = store.getSavedContacts()
+            val savedContacts = store.getAllUnifiedContacts(includeWhatsAppStore = true)
             val activeFocus = if (contextChatJid.endsWith("@g.us")) {
                 store.getGroupFocusRule(contextChatJid)
             } else {
@@ -223,7 +240,7 @@ object SelfChatCopilot {
             return buildString {
                 appendLine("📊 *WaNexus 24/7 Live Status*")
                 appendLine("• Connection: *$statusLabel*")
-                appendLine("• Master Bot: *${if (settings.masterEnabled) "ON" else "OFF"}*")
+                appendLine("• Master Bot: *${if (settings.masterEnabled) "ON" else "OFF"}* | Zero-Token: *${if (settings.zeroTokenMode) "ON (0 API Tokens)" else "OFF (AI API)"}*")
                 appendLine("• Auto-Reply (DM): *${if (settings.autoReplyEnabled) "ON" else "OFF"}* | Cooldown: *${settings.dmCooldownSec}s*")
                 appendLine("• Group AI: *${if (settings.groupAiEnabled) "ON" else "OFF"}* (${settings.groupAiMode})")
                 appendLine("• Reactions: *${if (settings.reactionsEnabled) "ON" else "OFF"}* | Story Auto: *${if (settings.storyAutoEnabled) "ON" else "OFF"}*")
@@ -237,8 +254,20 @@ object SelfChatCopilot {
                     appendLine("• Group Focus: *${activeFocus.targetName.ifBlank { activeFocus.targetKey }}* (Exclude Others: *${activeFocus.excludeOthers}*, Tone: *${activeFocus.preferredTone.ifBlank { "default" }}*)")
                 }
                 appendLine("• Group Rule: *${settings.groupCustomRule.take(90)}*")
+                appendLine("• Speech Engine: *${store.getSpeechConnectionSummary().take(120)}*")
                 appendLine("• Daily Replies: *$daily / ${settings.dailyLimit}*")
-                append("• Saved Contacts: *${savedContacts.size}* | Contact Rules: *${policies.size}* | Badwords: *${store.getBadWords().size}*")
+                append("• Known Contacts: *${savedContacts.size}* | Contact Rules: *${policies.size}* | Badwords: *${store.getBadWords().size}*")
+            }
+        }
+
+        // 3a0. Google Speech Services status from Self-Chat
+        if (Regex("""^(?:speech|stt|স্পিচ|ভয়েস\s*ইঞ্জিন|ডাউনলোড)$""", RegexOption.IGNORE_CASE).matches(lower)) {
+            return buildString {
+                appendLine("🎙️ *Google Speech Services & Offline STT Status*")
+                appendLine("• Status: *${store.getSpeechConnectionSummary()}*")
+                appendLine("• Voice Note Reader: *${if (settings.voiceReadEnabled) "ON" else "OFF"}*")
+                appendLine("• Whisper STT URL: *${settings.customSttUrl.ifBlank { "Not set (using Android Google Speech)" }}*")
+                append("💡 বাংলা অফলাইন ভয়েস প্যাক ডাউনলোড ও কানেক্ট করতে অ্যাপের *Download* ট্যাবে গিয়ে *Download Bangla (bn-BD)* চাপুন।")
             }
         }
 
@@ -349,15 +378,15 @@ object SelfChatCopilot {
             return if (ok) "✅ Added to SQLite Dialect Dictionary: *$term* ($district)." else "⚠️ Provide valid format: *adddict term | meaning | district | hint*"
         }
 
-        // 3b. Saved Contacts list
+        // 3b. Unified Saved + WhatsApp Contacts list
         if (Regex("""^(?:contacts?|saved|saved\s*contacts?|কন্টাক্ট|সেভড\s*নাম্বার|সেভ\s*লিস্ট)$""", RegexOption.IGNORE_CASE).matches(lower)) {
-            val saved = store.getSavedContacts()
+            val saved = store.getAllUnifiedContacts(includeWhatsAppStore = true)
             if (saved.isEmpty()) {
-                return "📇 এখনো কোনো কন্টাক্ট সেভ করা নেই। লিখুন: *01711223344 রাহুল নামে সেভ করো*"
+                return "📇 এখনো কোনো কন্টাক্ট পাওয়া যায়নি। লিখুন: *01711223344 রাহুল নামে সেভ করো*"
             }
             return buildString {
-                appendLine("📇 *Saved / Known Contacts (${saved.size}):*")
-                saved.takeLast(30).forEachIndexed { i, c ->
+                appendLine("📇 *Known WhatsApp & Saved Contacts (${saved.size}):*")
+                saved.takeLast(35).forEachIndexed { i, c ->
                     appendLine("${i + 1}. *${c.name}* (+${c.phoneKey})")
                 }
                 append("\nউদাহরণ: *রাহুল কে হাই লিখে ফ্লার্টিং শুরু করো* অথবা *সবাইকে একসাথে নক দে*")
@@ -579,7 +608,7 @@ object SelfChatCopilot {
             }
         }
 
-        // 9. Global Anti-Link & Anti-Sticker controls
+        // 9. Global Anti-Link, Anti-Sticker & Anti-Badword controls (clears per-group overrides so global rules apply everywhere)
         if (Regex("""^(?:antilink|anti-link|অ্যান্টি\s*লিংক|এন্টি\s*লিংক)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ||
             Regex("""(?:অ্যান্টি\s*লিংক|এন্টি\s*লিংক|antilink)\s*(?:delete|warn|kick|অন|অফ|চালু|বন্ধ|on|off)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
         ) {
@@ -589,12 +618,13 @@ object SelfChatCopilot {
             } else {
                 settings.copy(antiLinkEnabled = true, antiLinkAction = mode)
             }
+            store.clearGroupModerationOverrides("antilink")
             store.saveSettings(updated); onSettingsChanged(updated)
             return when (mode) {
-                "off" -> "🛑 *Global Anti-Link* turned OFF."
-                "warn" -> "⚠️ *Global Anti-Link WARN Mode* turned ON (warns link senders across groups)."
-                "kick" -> "💥 *Global Anti-Link KICK Mode* turned ON (deletes link + kicks sender)."
-                else -> "🛡️ *Global Anti-Link DELETE Mode* turned ON (silently deletes links, no SMS)."
+                "off" -> "🛑 *Global Anti-Link* turned OFF (applied to all groups)."
+                "warn" -> "⚠️ *Global Anti-Link WARN Mode* turned ON (warns link senders across all groups)."
+                "kick" -> "💥 *Global Anti-Link KICK Mode* turned ON (deletes link + kicks sender in all groups)."
+                else -> "🛡️ *Global Anti-Link DELETE Mode* turned ON (silently deletes links across all groups)."
             }
         }
 
@@ -607,12 +637,26 @@ object SelfChatCopilot {
             } else {
                 settings.copy(antiStickerEnabled = true, antiStickerAction = mode)
             }
+            store.clearGroupModerationOverrides("antisticker")
             store.saveSettings(updated); onSettingsChanged(updated)
             return when (mode) {
-                "off" -> "🛑 *Global Anti-Sticker* turned OFF."
-                "warn" -> "⚠️ *Global Anti-Sticker WARN Mode* turned ON (warns sticker senders across groups)."
-                "kick" -> "💥 *Global Anti-Sticker KICK Mode* turned ON (deletes sticker + kicks sender)."
-                else -> "🛡️ *Global Anti-Sticker DELETE Mode* turned ON (silently deletes stickers, no SMS)."
+                "off" -> "🛑 *Global Anti-Sticker* turned OFF (applied to all groups)."
+                "warn" -> "⚠️ *Global Anti-Sticker WARN Mode* turned ON (warns sticker senders across all groups)."
+                "kick" -> "💥 *Global Anti-Sticker KICK Mode* turned ON (deletes sticker + kicks sender in all groups)."
+                else -> "🛡️ *Global Anti-Sticker DELETE Mode* turned ON (silently deletes stickers across all groups)."
+            }
+        }
+
+        if (Regex("""^(?:antibad|anti-bad|অ্যান্টি\s*ব্যাড)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            val mode = parseModerationAction(lower)
+            if (groups.isEmpty()) return "⚠️ কোনো জয়েন করা গ্রুপ পাওয়া যায়নি।"
+            for ((gJid, _) in groups) {
+                store.setGroupAntiBadMode(gJid, mode)
+            }
+            return if (mode == "off") {
+                "🛑 *Anti-Badword* turned OFF across all *${groups.size}* groups."
+            } else {
+                "🛡️ *Anti-Badword ($mode)* enabled across all *${groups.size}* groups."
             }
         }
 
@@ -860,6 +904,16 @@ object SelfChatCopilot {
                 store.saveSettings(updated); onSettingsChanged(updated)
                 return "🛑 *Absorbed Skills Routing* turned OFF."
             }
+            Regex("""^(?:zerotoken|zero[\s-]?token|জিরো\s*টোকেন)\s*(?:on|enable|অন|চালু)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                val updated = settings.copy(zeroTokenMode = true)
+                store.saveSettings(updated); onSettingsChanged(updated)
+                return "⚡ *100% Zero-Token Mode ON!* এখন পুরো বট ০ API টোকেনে সম্পূর্ণ লোকাল অ্যালগরিদমে চলবে।"
+            }
+            Regex("""^(?:zerotoken|zero[\s-]?token|জিরো\s*টোকেন)\s*(?:off|disable|অফ|বন্ধ)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                val updated = settings.copy(zeroTokenMode = false)
+                store.saveSettings(updated); onSettingsChanged(updated)
+                return "🌐 *Zero-Token Mode OFF!* কনফিগার করা Gemini/OpenRouter API ব্যবহার করে চলবে।"
+            }
         }
 
         // Daily limit & DM Cooldown
@@ -884,17 +938,17 @@ object SelfChatCopilot {
                 policies.joinToString("\n") { "• ${it.name.ifBlank { "+${it.key}" }} (+${it.key}) -> *${it.mode}*${if (it.note.isNotBlank()) " (${it.note.take(40)})" else ""}" }
         }
 
-        // 12. Explicit Per-contact policies: mute / hold / engage / normal
+        // 12. Explicit Per-contact policies: mute / hold / engage / normal / unflirt
         val isMute = Regex("""(?:^mute\b|মিউট|অফ করে দাও|রিপ্লাই বন্ধ|stop reply)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
         val isHold = Regex("""(?:^hold\b|হোল্ডে রাখ|আটকে রাখ|হোল্ড কর)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
         val isLong = Regex("""(?:^engage\b|দীর্ঘক্ষণ|অনেকক্ষণ|এনগেজ|long\s*engage)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
-        val isNormal = Regex("""(?:^normal\b|নরমাল কর|আনব্লক|রিজিউম|হোল্ড ছাড়|হোল্ড ছাড়|resume)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        val isNormal = Regex("""(?:^normal\b|নরমাল কর|আনব্লক|রিজিউম|হোল্ড ছাড়|হোল্ড ছাড়|resume|ফ্লার্টিং\s*(?:অফ|বন্ধ)|ফ্লার্ট\s*(?:অফ|বন্ধ)|disable\s*flirt|stop\s*flirt)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
 
         if (isMute || isHold || isLong || isNormal) {
             val phones = extractPhones(cleanText)
             val savedContact = if (phones.isEmpty()) findMentionedSavedContact(cleanText, store) else null
             if (phones.isEmpty() && savedContact == null) {
-                return "নাম বা নাম্বার উল্লেখ করুন (যেমন: *mute 01711223344* বা *hold 01711223344*)."
+                return "⚠️ নাম বা নাম্বার পাওয়া যায়নি (যেমন: *mute 01711223344* বা *hold রাহুল*)"
             }
             val mode = when {
                 isNormal -> "normal"
@@ -904,30 +958,34 @@ object SelfChatCopilot {
             }
             if (phones.isNotEmpty()) {
                 for (p in phones) {
-                    store.upsertContactPolicy(p, "+$p", mode, "Self-Chat rule")
+                    val jid = BotConfigStore.resolveCanonicalJidSafe("$p@s.whatsapp.net")
+                    store.clearTakeoverFor(jid)
+                    store.upsertContactPolicy(jid, "+$p", mode, "Self-Chat rule")
                 }
                 return "✅ Contact policy set to *$mode* for ${phones.joinToString(", ") { "+$it" }}."
             } else if (savedContact != null) {
-                store.upsertContactPolicy(savedContact.jid, savedContact.name, mode, "Self-Chat rule")
+                val canonJid = BotConfigStore.resolveCanonicalJidSafe(savedContact.jid)
+                store.clearTakeoverFor(canonJid)
+                store.upsertContactPolicy(canonJid, savedContact.name, mode, "Self-Chat rule")
                 return "✅ Contact policy set to *$mode* for *${savedContact.name}*."
             }
         }
 
-        // 13. Universal Natural-Language Multi-Clause Engine (Bengali First, English Second, Works Offline + Online)
+        // 13. Universal Natural-Language Multi-Clause Engine (Bengali First, English Second, Works 100% Zero-Token)
         val universalResult = executeUniversalNaturalCommand(cleanText, store, groups, contextChatJid, contextGroupName, onSettingsChanged)
         if (universalResult != null) {
             return universalResult
         }
 
-        // 14. AI Command Planner Fallback (when Gemini/OpenRouter API keys are available for arbitrary unexpected prose)
-        if (cleanText.length >= 6) {
-            val currentSettings = store.loadSettings()
+        // 14. AI Command Planner Fallback (ONLY when Zero-Token Mode is OFF and API keys exist)
+        val currentSettings = store.loadSettings()
+        if (!currentSettings.zeroTokenMode && cleanText.length >= 6) {
             val geminiKeys = store.getGeminiKeys()
             if (geminiKeys.isNotEmpty() || currentSettings.openRouterKey.isNotBlank()) {
                 val groupsSummary = groupSummaries.take(20).mapIndexed { i, (jid, name, count) ->
                     "#${i + 1} $name ($count) [$jid]"
                 }.joinToString("; ").ifBlank { "none" }
-                val contactsSummary = store.getSavedContacts().takeLast(25).joinToString("; ") {
+                val contactsSummary = store.getAllUnifiedContacts(true).takeLast(25).joinToString("; ") {
                     "${it.name} (+${it.phoneKey})"
                 }.ifBlank { "none" }
                 val plan = AiBrainEngine.parseUniversalCommandWithAi(
@@ -945,15 +1003,21 @@ object SelfChatCopilot {
             }
         }
 
-        // 15. Polite fallback if user just typed a greeting or unrecognized command
+        // 15. Polite greeting or honest diagnostic when command was not recognized
         if (Regex("""^(?:hi+|hello+|hey+|হাই|হ্যালো|কেমন আছ|সালাম).*$""", RegexOption.IGNORE_CASE).matches(lower)) {
-            return "👋 হ্যালো! *WaNexus 24/7* প্রস্তুত আছে।\n" +
+            return "👋 হ্যালো! *WaNexus 24/7* প্রস্তুত আছে (${if (currentSettings.zeroTokenMode) "0-Token Mode" else "API Mode"})।\n" +
                 "• সব কমান্ড দেখতে লিখুন: *commands*\n" +
                 "• স্ট্যাটাস দেখতে: *status*\n" +
-                "• যেকোনো বাংলা নির্দেশ দিন, যেমন: _01711223344 নাম্বারে হাই লিখে ফ্লার্টিং শুরু করো_ বা _সবাইকে একসাথে নক দে_"
+                "• উদাহরণ: _01711223344 নাম্বারে হাই লিখে ফ্লার্টিং শুরু করো_ বা _রাহুল কে তুই করে বলো_"
         }
 
-        return buildFullEnglishCommandList(settings, store, statusLabel)
+        return "⚠️ আপনার নির্দেশটি স্পষ্টভাবে কমান্ড হিসেবে বোঝা যায়নি (কোনো অ্যাকশন চালানো হয়নি)।\n" +
+            "• কোন নির্দিষ্ট মানুষকে নির্দেশ দিতে সঠিক নাম্বার (যেমন *017XXXXXXXX*) বা সেভড নাম লিখুন।\n" +
+            "• উদাহরণ:\n" +
+            "  - _01711223344 রাহুল নামে সেভ করো তারপর ওকে নক করো_\n" +
+            "  - _রাহুল কে তুই বলো_ / _017... কে জান সোনা পাখি ময়না বলো_\n" +
+            "  - _অ্যান্টি লিংক চালু করো_ | _গ্রুপ #1 অ্যান্টি স্টিকার অন_\n" +
+            "• পুরো লিস্ট দেখতে লিখুন: *commands*"
     }
 
     private fun isTalkToEveryoneCommand(lower: String): Boolean {
@@ -994,12 +1058,13 @@ object SelfChatCopilot {
             val phones = extractPhones(clause)
             val mentionedContact = if (phones.isEmpty()) findMentionedSavedContact(clause, store) else null
             val targetPhone = phones.firstOrNull() ?: mentionedContact?.phoneKey ?: ctx.lastPhone
-            val targetJid = when {
+            val rawTargetJid = when {
                 phones.isNotEmpty() -> "${phones.first()}@s.whatsapp.net"
                 mentionedContact != null -> mentionedContact.jid
                 ctx.lastJid.isNotBlank() -> ctx.lastJid
                 else -> ""
             }
+            val targetJid = BotConfigStore.resolveCanonicalJidSafe(rawTargetJid)
             val targetName = when {
                 mentionedContact != null -> mentionedContact.name
                 phones.isNotEmpty() -> {
@@ -1012,11 +1077,11 @@ object SelfChatCopilot {
 
             if (phones.isNotEmpty()) {
                 ctx.lastPhone = phones.first()
-                ctx.lastJid = "${phones.first()}@s.whatsapp.net"
+                ctx.lastJid = targetJid
                 ctx.lastName = targetName
             } else if (mentionedContact != null) {
                 ctx.lastPhone = mentionedContact.phoneKey
-                ctx.lastJid = mentionedContact.jid
+                ctx.lastJid = targetJid
                 ctx.lastName = mentionedContact.name
             }
 
@@ -1029,6 +1094,10 @@ object SelfChatCopilot {
             // Case A: Knock Everyone ("সবাইকে একসাথে নক দে")
             if (isKnockAll) {
                 anyHandled = true
+                if (!Wabridge.isConnected()) {
+                    logs.add("⚠️ WhatsApp কানেক্টেড নেই—আগে অ্যাপ থেকে Connect করুন।")
+                    continue
+                }
                 val selfJid = try { Wabridge.getSelfJID() } catch (_: Exception) { "" }
                 val recipients = resolveBatchRecipients(store, contextChatJid, selfJid, cLower)
                 if (recipients.isEmpty()) {
@@ -1041,22 +1110,27 @@ object SelfChatCopilot {
                 var sent = 0
                 for ((jid, rName) in recipients.take(20)) {
                     try {
+                        val canonJid = BotConfigStore.resolveCanonicalJidSafe(jid)
+                        val prof = store.getContactProfile(canonJid, "")
                         val msgBody = literalMsg ?: AiBrainEngine.generateStarterMessage(
                             settings = settings,
                             geminiKeys = geminiKeys,
                             targetName = rName,
                             instructionText = clause,
                             desiredStyle = clauseStyle,
-                            starterHint = clauseStarter
+                            starterHint = clauseStarter,
+                            honorific = prof?.honorific.orEmpty(),
+                            customNickname = prof?.customNickname.orEmpty()
                         )
                         if (clauseStyle.isNotBlank()) {
-                            store.upsertContactPolicy(jid, rName, clauseStyle, clause.take(160))
+                            store.upsertContactPolicy(canonJid, rName, clauseStyle, clause.take(160))
                         }
-                        Wabridge.sendPresence(jid, true)
+                        store.clearTakeoverFor(canonJid)
+                        Wabridge.sendPresence(canonJid, true)
                         Thread.sleep(650L)
-                        Wabridge.sendText(jid, msgBody, "", "", "", "")
-                        Wabridge.sendPresence(jid, false)
-                        store.appendTurn(jid, "assistant", msgBody)
+                        Wabridge.sendText(canonJid, msgBody, "", "", "", "")
+                        Wabridge.sendPresence(canonJid, false)
+                        store.appendOwnerTurn(canonJid, msgBody)
                         store.incrementDailyReplyCount()
                         sent += 1
                     } catch (_: Exception) {
@@ -1094,28 +1168,36 @@ object SelfChatCopilot {
                 continue
             }
 
-            // Case C2: Manual Honorific / Relationship Category Command ("017... কে স্যার/ভাই/আপু/বোন বলে কথা বলো")
+            // Case C2: Manual Honorific / Relationship / Custom Pet-Name Lock
+            // Supports: "স্যার/ভাই/আপু/বোন/তুই/তুমি/আপনি বলো" + pet-names like "জান সোনা পাখি ময়না বলো"
+            val petChain = ConversationAlgorithmEngine.extractPetNameChain(clause)
             val requestedHonorific = when {
                 Regex("""(?:স্যার\s*বল|স্যার\s*ডাক|কে\s*স্যার|call\s*sir|অফিসিয়াল|অফিশিয়াল)""", RegexOption.IGNORE_CASE).containsMatchIn(cLower) -> "স্যার"
                 Regex("""(?:আপু\s*বল|আপু\s*ডাক|কে\s*আপু|call\s*apu)""", RegexOption.IGNORE_CASE).containsMatchIn(cLower) -> "আপু"
                 Regex("""(?:বোন\s*বল|বোন\s*ডাক|কে\s*বোন|call\s*bon|ছোট\s*বোন)""", RegexOption.IGNORE_CASE).containsMatchIn(cLower) -> "বোন"
                 Regex("""(?:ভাই\s*বল|ভাই\s*ডাক|কে\s*ভাই|call\s*bhai)""", RegexOption.IGNORE_CASE).containsMatchIn(cLower) -> "ভাই"
-                Regex("""(?:তুমি\s*বল|তুমি\s*করে)""", RegexOption.IGNORE_CASE).containsMatchIn(cLower) -> "তুমি"
+                Regex("""(?:তুই\s*বল|তুই\s*করে|তুই\s*ডাক|call\s*tui)""", RegexOption.IGNORE_CASE).containsMatchIn(cLower) -> "তুই"
+                Regex("""(?:আপনি\s*বল|আপনি\s*করে|আপনি\s*ডাক|call\s*apni)""", RegexOption.IGNORE_CASE).containsMatchIn(cLower) -> "আপনি"
+                Regex("""(?:তুমি\s*বল|তুমি\s*করে|তুমি\s*ডাক)""", RegexOption.IGNORE_CASE).containsMatchIn(cLower) || petChain.isNotBlank() -> "তুমি"
                 else -> ""
             }
-            if (requestedHonorific.isNotBlank() && targetJid.isNotBlank() && !isSendOrKnockAction) {
+            if ((requestedHonorific.isNotBlank() || petChain.isNotBlank()) && targetJid.isNotBlank() && !isSendOrKnockAction) {
                 anyHandled = true
                 val resolvedName = targetName.ifBlank { "+${targetJid.substringBefore('@')}" }
-                val cat = when (requestedHonorific) {
-                    "স্যার" -> "official"
-                    "আপু" -> "sister_apu"
-                    "বোন" -> "sister_bon"
-                    "তুমি" -> "flirt"
+                val finalHonorific = requestedHonorific.ifBlank { "তুমি" }
+                val cat = when {
+                    finalHonorific == "স্যার" -> "official"
+                    finalHonorific == "আপু" -> "sister_apu"
+                    finalHonorific == "বোন" -> "sister_bon"
+                    finalHonorific == "তুই" -> "peer_tui"
+                    finalHonorific == "তুমি" || petChain.isNotBlank() -> "flirt"
                     else -> "public_friendly"
                 }
+                store.clearTakeoverFor(targetJid)
                 store.saveOrUpdateContact(targetPhone.ifBlank { targetJid }, resolvedName, targetJid)
-                store.setManualHonorificAndCategory(targetJid, resolvedName, cat, requestedHonorific)
-                logs.add("✅ *$resolvedName*-এর প্রোফাইল লক হয়েছে: ক্যাটাগরি *$cat* | সম্বোধন *«$requestedHonorific»*")
+                store.setManualHonorificAndCategory(targetJid, resolvedName, cat, finalHonorific, petChain)
+                val nickNote = if (petChain.isNotBlank()) " | ডাকনাম *«$petChain»*" else ""
+                logs.add("✅ *$resolvedName*-এর প্রোফাইল লক হয়েছে: ক্যাটাগরি *$cat* | সম্বোধন *«$finalHonorific»*$nickNote")
                 continue
             }
 
@@ -1132,7 +1214,21 @@ object SelfChatCopilot {
                     anyHandled = true
                     val settings = store.loadSettings()
                     val resolvedName = targetName.ifBlank { "+${targetJid.substringBefore('@')}" }
+                    store.clearTakeoverFor(targetJid)
                     store.saveOrUpdateContact(targetPhone.ifBlank { targetJid }, resolvedName, targetJid)
+
+                    if (requestedHonorific.isNotBlank() || petChain.isNotBlank()) {
+                        val fh = requestedHonorific.ifBlank { if (clauseStyle == "flirt") "তুমি" else "আপনি" }
+                        val cat = when (fh) {
+                            "স্যার" -> "official"
+                            "আপু" -> "sister_apu"
+                            "বোন" -> "sister_bon"
+                            "তুই" -> "peer_tui"
+                            "তুমি" -> "flirt"
+                            else -> "public_friendly"
+                        }
+                        store.setManualHonorificAndCategory(targetJid, resolvedName, cat, fh, petChain)
+                    }
 
                     if (clauseStyle.isNotBlank()) {
                         store.upsertContactPolicy(targetJid, resolvedName, clauseStyle, cleanText.take(200))
@@ -1141,10 +1237,15 @@ object SelfChatCopilot {
 
                     val shouldSendNow = isSendOrKnockAction && (!ctx.alreadyMessagedTarget || clauseStarter.isNotBlank())
                     if (shouldSendNow) {
+                        if (!Wabridge.isConnected()) {
+                            logs.add("⚠️ WhatsApp কানেক্টেড নেই, তাই *$resolvedName*-কে মেসেজ পাঠানো যায়নি (পলিসি সেভ আছে)।")
+                            continue
+                        }
                         val explicitBody = if (Regex("""(?:^send\b|পাঠাও|পাঠিয়ে দাও|পাঠিয়ে দাও|মেসেজ দাও|বলে দাও|জানিয়ে দাও|জানিয়ে দাও)""", RegexOption.IGNORE_CASE).containsMatchIn(cLower) && clauseStyle.isBlank()) {
                             stripCommandRouting(clause, phones, resolvedName)
                         } else ""
 
+                        val prof = store.getContactProfile(targetJid, targetPhone)
                         val finalMsg = when {
                             explicitBody.length >= 2 -> explicitBody
                             clauseStarter.isNotBlank() && clauses.size > 1 -> clauseStarter
@@ -1154,7 +1255,9 @@ object SelfChatCopilot {
                                 targetName = resolvedName,
                                 instructionText = cleanText,
                                 desiredStyle = clauseStyle,
-                                starterHint = clauseStarter
+                                starterHint = clauseStarter,
+                                honorific = prof?.honorific.orEmpty(),
+                                customNickname = prof?.customNickname.orEmpty()
                             )
                         }
                         try {
@@ -1162,7 +1265,7 @@ object SelfChatCopilot {
                             Thread.sleep(600L)
                             Wabridge.sendText(targetJid, finalMsg, "", "", "", "")
                             Wabridge.sendPresence(targetJid, false)
-                            store.appendTurn(targetJid, "assistant", finalMsg)
+                            store.appendOwnerTurn(targetJid, finalMsg)
                             store.incrementDailyReplyCount()
                             ctx.alreadyMessagedTarget = true
                             logs.add("📩 *$resolvedName*-কে পাঠানো হয়েছে: \"$finalMsg\"")
@@ -1191,11 +1294,29 @@ object SelfChatCopilot {
         if (!turnOn && !turnOff) return false
         val s = store.loadSettings()
         return when {
-            Regex("""(?:মাস্টার\s*বট|পুরো\s*বট|বট)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+            Regex("""(?:জিরো\s*টোকেন|zero[\s-]?token)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+                val u = s.copy(zeroTokenMode = turnOn); store.saveSettings(u); onSettingsChanged(u)
+                logs.add("${if (turnOn) "⚡" else "🌐"} জিরো-টোকেন অফলাইন মোড ${if (turnOn) "চালু (০ টোকেন)" else "বন্ধ"} হয়েছে।"); true
+            }
+            Regex("""(?:অ্যান্টি\s*লিংক|এন্টি\s*লিংক|anti[\s-]?link)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+                val mode = if (turnOff) "off" else parseModerationAction(lower)
+                val u = if (mode == "off") s.copy(antiLinkEnabled = false) else s.copy(antiLinkEnabled = true, antiLinkAction = mode)
+                store.clearGroupModerationOverrides("antilink")
+                store.saveSettings(u); onSettingsChanged(u)
+                logs.add("${if (mode != "off") "🛡️" else "🛑"} গ্লোবাল অ্যান্টি-লিংক ${if (mode == "off") "বন্ধ" else "চালু ($mode)"} হয়েছে।"); true
+            }
+            Regex("""(?:অ্যান্টি\s*স্টিকার|এন্টি\s*স্টিকার|anti[\s-]?sticker)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+                val mode = if (turnOff) "off" else parseModerationAction(lower)
+                val u = if (mode == "off") s.copy(antiStickerEnabled = false) else s.copy(antiStickerEnabled = true, antiStickerAction = mode)
+                store.clearGroupModerationOverrides("antisticker")
+                store.saveSettings(u); onSettingsChanged(u)
+                logs.add("${if (mode != "off") "🛡️" else "🛑"} গ্লোবাল অ্যান্টি-স্টিকার ${if (mode == "off") "বন্ধ" else "চালু ($mode)"} হয়েছে।"); true
+            }
+            Regex("""(?:মাস্টার\s*বট|পুরো\s*বট)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
                 val u = s.copy(masterEnabled = turnOn); store.saveSettings(u); onSettingsChanged(u)
                 logs.add("${if (turnOn) "✅" else "🛑"} মাস্টার বট ${if (turnOn) "চালু" else "বন্ধ"} হয়েছে।"); true
             }
-            Regex("""(?:অটোরিপ্লাই|অটো\s*রিপ্লাই|ডিম|dm)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+            Regex("""(?:অটোরিপ্লাই|অটো\s*রিপ্লাই|ডিম|\bdm\b)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
                 val u = s.copy(autoReplyEnabled = turnOn); store.saveSettings(u); onSettingsChanged(u)
                 logs.add("${if (turnOn) "✅" else "🛑"} প্রাইভেট অটো-রিপ্লাই ${if (turnOn) "চালু" else "বন্ধ"} হয়েছে।"); true
             }
@@ -1214,6 +1335,14 @@ object SelfChatCopilot {
             Regex("""(?:টাইপিং|typing)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
                 val u = s.copy(humanTypingEnabled = turnOn); store.saveSettings(u); onSettingsChanged(u)
                 logs.add("${if (turnOn) "✅" else "🛑"} হিউম্যান টাইপিং ডিলে ${if (turnOn) "চালু" else "বন্ধ"} হয়েছে।"); true
+            }
+            Regex("""(?:ভয়েস\s*রিড|ভয়েস\s*রিড|voiceread)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+                val u = s.copy(voiceReadEnabled = turnOn); store.saveSettings(u); onSettingsChanged(u)
+                logs.add("${if (turnOn) "✅" else "🛑"} ভয়েস নোট রিডার ${if (turnOn) "চালু" else "বন্ধ"} হয়েছে।"); true
+            }
+            Regex("""(?:স্কিল|skills)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+                val u = s.copy(skillsEnabled = turnOn); store.saveSettings(u); onSettingsChanged(u)
+                logs.add("${if (turnOn) "✅" else "🛑"} স্কিল রাউটিং ${if (turnOn) "চালু" else "বন্ধ"} হয়েছে।"); true
             }
             else -> false
         }
@@ -1245,7 +1374,7 @@ object SelfChatCopilot {
         onSettingsChanged: (BotSettings) -> Unit
     ): String {
         val actions = plan.optJSONArray("actions") ?: return ""
-        if (actions.length() == 0) return plan.optString("confirmText", "")
+        if (actions.length() == 0) return ""
         val results = mutableListOf<String>()
         val settings = store.loadSettings()
         val geminiKeys = store.getGeminiKeys()
@@ -1258,6 +1387,8 @@ object SelfChatCopilot {
             val phone = normalizePhoneDigits(a.optString("phone", ""))
             val name = a.optString("name", "").trim()
             val style = a.optString("style", "").trim()
+            val honorific = a.optString("honorific", "").trim()
+            val nickname = a.optString("nickname", "").trim()
             val rule = a.optString("rule", "").trim()
             val starter = a.optString("starter", "").trim()
             val msg = a.optString("message", "").trim()
@@ -1276,28 +1407,44 @@ object SelfChatCopilot {
                 }
                 "send_dm" -> {
                     val savedMatch = if (phone.isBlank() && name.isNotBlank()) store.findContactByNameOrPhone(name) else null
-                    val jid = when {
+                    val rawJid = when {
                         phone.isNotBlank() -> "$phone@s.whatsapp.net"
                         savedMatch != null -> savedMatch.jid
                         else -> lastTargetJid
                     }
+                    val jid = BotConfigStore.resolveCanonicalJidSafe(rawJid)
                     val targetLabel = name.ifBlank { savedMatch?.name ?: lastTargetName.ifBlank { "+$phone" } }
                     if (jid.isNotBlank()) {
                         lastTargetJid = jid
                         lastTargetName = targetLabel
+                        store.clearTakeoverFor(jid)
                         store.saveOrUpdateContact(phone.ifBlank { jid }, targetLabel, jid)
                         if (style.isNotBlank() || rule.isNotBlank()) {
                             store.upsertContactPolicy(jid, targetLabel, style.ifBlank { "normal" }, rule)
                         }
+                        if (!Wabridge.isConnected()) {
+                            results.add("⚠️ WhatsApp কানেক্টেড নেই—*$targetLabel*-কে মেসেজ পাঠানো যায়নি।")
+                            continue
+                        }
+                        val prof = store.getContactProfile(jid, phone)
                         val outMsg = msg.ifBlank {
-                            AiBrainEngine.generateStarterMessage(settings, geminiKeys, targetLabel, rule.ifBlank { msg }, style, starter)
+                            AiBrainEngine.generateStarterMessage(
+                                settings = settings,
+                                geminiKeys = geminiKeys,
+                                targetName = targetLabel,
+                                instructionText = rule.ifBlank { msg },
+                                desiredStyle = style,
+                                starterHint = starter,
+                                honorific = honorific.ifBlank { prof?.honorific.orEmpty() },
+                                customNickname = nickname.ifBlank { prof?.customNickname.orEmpty() }
+                            )
                         }
                         try {
                             Wabridge.sendPresence(jid, true)
                             Thread.sleep(550L)
                             Wabridge.sendText(jid, outMsg, "", "", "", "")
                             Wabridge.sendPresence(jid, false)
-                            store.appendTurn(jid, "assistant", outMsg)
+                            store.appendOwnerTurn(jid, outMsg)
                             store.incrementDailyReplyCount()
                             results.add("📩 *$targetLabel*-কে পাঠানো হয়েছে: \"$outMsg\"")
                         } catch (e: Exception) {
@@ -1306,17 +1453,23 @@ object SelfChatCopilot {
                     }
                 }
                 "knock_all" -> {
+                    if (!Wabridge.isConnected()) {
+                        results.add("⚠️ WhatsApp কানেক্টেড নেই—নক পাঠানো যায়নি।")
+                        continue
+                    }
                     val selfJid = try { Wabridge.getSelfJID() } catch (_: Exception) { "" }
                     val list = store.getAllKnownRecipientJids(selfJid)
                     var sent = 0
-                    for ((jid, rName) in list.take(20)) {
+                    for ((rawJid, rName) in list.take(20)) {
+                        val jid = BotConfigStore.resolveCanonicalJidSafe(rawJid)
                         val outMsg = msg.ifBlank {
                             AiBrainEngine.generateStarterMessage(settings, geminiKeys, rName, rule, style, starter)
                         }
                         try {
                             if (style.isNotBlank()) store.upsertContactPolicy(jid, rName, style, rule)
+                            store.clearTakeoverFor(jid)
                             Wabridge.sendText(jid, outMsg, "", "", "", "")
-                            store.appendTurn(jid, "assistant", outMsg)
+                            store.appendOwnerTurn(jid, outMsg)
                             store.incrementDailyReplyCount()
                             sent += 1
                             Thread.sleep(500L)
@@ -1324,12 +1477,29 @@ object SelfChatCopilot {
                     }
                     results.add("✅ মোট *$sent* জনকে নক করা হয়েছে।")
                 }
-                "set_contact_rule" -> {
+                "set_contact_rule", "set_honorific" -> {
                     val savedMatch = if (phone.isBlank() && name.isNotBlank()) store.findContactByNameOrPhone(name) else null
-                    val key = phone.ifBlank { savedMatch?.jid ?: lastTargetJid }
-                    if (key.isNotBlank()) {
-                        store.upsertContactPolicy(key, name.ifBlank { savedMatch?.name ?: "+$phone" }, style.ifBlank { "normal" }, rule)
-                        results.add("🎭 কন্টাক্ট রুল সেট হয়েছে: *${style.ifBlank { "custom" }}*")
+                    val rawKey = phone.ifBlank { savedMatch?.jid ?: lastTargetJid }
+                    val canonKey = BotConfigStore.resolveCanonicalJidSafe(rawKey)
+                    val targetLabel = name.ifBlank { savedMatch?.name ?: "+$phone" }
+                    if (canonKey.isNotBlank()) {
+                        store.clearTakeoverFor(canonKey)
+                        if (style.isNotBlank() || rule.isNotBlank()) {
+                            store.upsertContactPolicy(canonKey, targetLabel, style.ifBlank { "normal" }, rule)
+                        }
+                        if (honorific.isNotBlank() || nickname.isNotBlank()) {
+                            val h = honorific.ifBlank { "তুমি" }
+                            val cat = when (h) {
+                                "স্যার" -> "official"
+                                "আপু" -> "sister_apu"
+                                "বোন" -> "sister_bon"
+                                "তুই" -> "peer_tui"
+                                "তুমি" -> "flirt"
+                                else -> "public_friendly"
+                            }
+                            store.setManualHonorificAndCategory(canonKey, targetLabel, cat, h, nickname)
+                        }
+                        results.add("🎭 *$targetLabel*: রুল/সম্বোধন আপডেট হয়েছে (*${honorific.ifBlank { style.ifBlank { "custom" } }}*)")
                     }
                 }
                 "set_group_focus" -> {
@@ -1351,6 +1521,65 @@ object SelfChatCopilot {
                     store.saveSettings(u); onSettingsChanged(u)
                     results.add("✅ গ্রুপ ফোকাস রিসেট—সবার সাথে একসাথে কথা বলা চালু!")
                 }
+                "set_group_rule" -> {
+                    val gTarget = a.optString("groupTarget", "")
+                    val resolvedGrp = resolveTargetGroup(gTarget.lowercase(), groups)?.first
+                        ?: contextChatJid.takeIf { it.endsWith("@g.us") }
+                    val newRule = rule.ifBlank { a.optString("value", "").trim() }
+                    if (newRule.isNotBlank()) {
+                        if (resolvedGrp != null) {
+                            store.setGroupCustomRule(resolvedGrp, newRule)
+                            results.add("✅ গ্রুপ রুল সেভ হয়েছে।")
+                        } else {
+                            val u = settings.copy(groupCustomRule = newRule)
+                            store.saveSettings(u); onSettingsChanged(u)
+                            results.add("✅ গ্লোবাল গ্রুপ রুল সেভ হয়েছে।")
+                        }
+                    }
+                }
+                "set_tone" -> {
+                    val valTone = a.optString("value", style).lowercase().trim()
+                    val mapped = when {
+                        valTone.contains("formal") -> "executive_formal"
+                        valTone.contains("polite") || valTone.contains("warm") -> "warm_polite"
+                        valTone.contains("sharp") || valTone.contains("shut") -> "sharp_shut_down"
+                        else -> "witty_flirty"
+                    }
+                    val u = settings.copy(assistantTone = mapped)
+                    store.saveSettings(u); onSettingsChanged(u)
+                    results.add("🎭 AI টোন পরিবর্তন হয়েছে: *$mapped*")
+                }
+                "set_model" -> {
+                    val valMod = a.optString("value", "").lowercase()
+                    val mapped = when {
+                        valMod.contains("pro") -> "gemini-2.5-pro"
+                        valMod.contains("2.0") -> "gemini-2.0-flash"
+                        else -> "gemini-2.5-flash"
+                    }
+                    val u = settings.copy(geminiModel = mapped)
+                    store.saveSettings(u); onSettingsChanged(u)
+                    results.add("🧠 মডেল পরিবর্তন হয়েছে: *$mapped*")
+                }
+                "set_limit" -> {
+                    val cap = a.optString("value", "").filter { it.isDigit() }.toIntOrNull()?.coerceIn(5, 2000)
+                    if (cap != null) {
+                        val u = settings.copy(dailyLimit = cap)
+                        store.saveSettings(u); onSettingsChanged(u)
+                        results.add("✅ Daily Limit -> *$cap*")
+                    }
+                }
+                "set_cooldown" -> {
+                    val sec = a.optString("value", "").filter { it.isDigit() }.toIntOrNull()?.coerceIn(0, 120)
+                    if (sec != null) {
+                        val u = settings.copy(dmCooldownSec = sec)
+                        store.saveSettings(u); onSettingsChanged(u)
+                        results.add("⏳ DM Cooldown -> *${sec}s*")
+                    }
+                }
+                "clear_pause" -> {
+                    val c = store.clearAllTakeovers()
+                    results.add("✅ টেকওভার পজ রিসেট হয়েছে ($c চ্যাট)।")
+                }
                 "toggle_feature" -> {
                     val feat = a.optString("feature", "").lowercase()
                     val on = a.optBoolean("enabled", true)
@@ -1362,11 +1591,24 @@ object SelfChatCopilot {
                         "groupai" -> cur.copy(groupAiEnabled = on)
                         "reactions" -> cur.copy(reactionsEnabled = on)
                         "story" -> cur.copy(storyAutoEnabled = on)
-                        "antilink" -> cur.copy(antiLinkEnabled = on, antiLinkAction = value)
-                        "antisticker" -> cur.copy(antiStickerEnabled = on, antiStickerAction = value)
+                        "antilink" -> {
+                            store.clearGroupModerationOverrides("antilink")
+                            cur.copy(antiLinkEnabled = on, antiLinkAction = value)
+                        }
+                        "antisticker" -> {
+                            store.clearGroupModerationOverrides("antisticker")
+                            cur.copy(antiStickerEnabled = on, antiStickerAction = value)
+                        }
+                        "antibad" -> {
+                            for ((gJid, _) in groups) store.setGroupAntiBadMode(gJid, if (on) value else "off")
+                            cur
+                        }
                         "typing" -> cur.copy(humanTypingEnabled = on)
                         "takeover" -> cur.copy(ownerTakeoverEnabled = on)
                         "strictadmin" -> cur.copy(strictAdminModeration = on)
+                        "skills" -> cur.copy(skillsEnabled = on)
+                        "voiceread" -> cur.copy(voiceReadEnabled = on)
+                        "zerotoken" -> cur.copy(zeroTokenMode = on)
                         else -> cur
                     }
                     store.saveSettings(updated); onSettingsChanged(updated)
@@ -1378,12 +1620,7 @@ object SelfChatCopilot {
                 }
             }
         }
-        val confirm = plan.optString("confirmText", "")
-        return when {
-            results.isNotEmpty() -> results.joinToString("\n")
-            confirm.isNotBlank() -> confirm
-            else -> ""
-        }
+        return if (results.isNotEmpty()) results.joinToString("\n") else ""
     }
 
     private fun fetchJoinedGroupsWithCount(): List<Triple<String, String, Int>> {
@@ -1405,6 +1642,7 @@ object SelfChatCopilot {
     fun buildFullEnglishCommandList(settings: BotSettings, store: BotConfigStore, statusLabel: String): String = """
 🤖 *WaNexus Complete Command List*
 Status: *$statusLabel* | Replies Today: *${store.getDailyReplyCount()}/${settings.dailyLimit}*
+Mode: *${if (settings.zeroTokenMode) "⚡ 100% Zero-Token Offline" else "🌐 API Mode"}*
 
 🌟 *0. UNIVERSAL NATURAL COMMANDS (বাংলা / English — যেকোনোভাবে লিখুন!)*
 • *01711223344 রাহুল নামে সেভ করো তারপর ওকে নক করো* -> কন্টাক্ট সেভ + সাথে সাথে নক
@@ -1412,14 +1650,15 @@ Status: *$statusLabel* | Replies Today: *${store.getDailyReplyCount()}/${setting
 • *গ্রুপের সবার সাথে বাদ দিয়ে রাহুল এর সাথে যুক্তিতর্ক দিয়ে কথা বলো* -> শুধু টার্গেটের সাথে যুক্তি-তর্ক, অন্যরা বাদ
 • *সবার সাথে একসাথে কথা বলো* -> গ্রুপ ফোকাস ক্লিয়ার ও সবার সাথে চালু
 • *সবাইকে একসাথে নক দে* -> সব পরিচিত/সেভড নাম্বারে একসাথে নক
-• *contacts* / *সেভড নাম্বার* -> সেভ করা কন্টাক্ট লিস্ট দেখুন
+• *contacts* / *সেভড নাম্বার* -> সব হোয়াটসঅ্যাপ ও সেভড কন্টাক্ট দেখুন
 
 📌 *1. SELF-CHAT COMMANDS (Use in Your Own Number Chat — with or without `.`)*
 • *help* / *commands* -> Show this full list
 • *status* -> Live bot, group rule, focus & moderation status
+• *zerotoken on* / *zerotoken off* -> 100% 0-Token Offline Mode ON/OFF
 • *ping* -> Check connection latency
 • *groups* -> List joined groups with #numbers
-• *ai <question>* -> Ask Gemini/OpenRouter directly
+• *ai <question>* -> Ask Offline Smart / API assistant
 • *bot on* / *bot off* -> Master Bot ON/OFF
 • *autoreply on* / *autoreply off* -> DM Auto-Reply ON/OFF
 • *groupai on* / *groupai off* -> Global Group AI ON/OFF
@@ -1469,22 +1708,21 @@ Status: *$statusLabel* | Replies Today: *${store.getDailyReplyCount()}/${setting
 • *.unmute* / *.open* -> Open group chat to all
 • *.lock* / *.unlock* -> Lock/unlock group info edits
 
-👤 *4. CONTACT POLICY COMMANDS (Self-Chat)*
-• *mute <phone>* -> Stop AI replies to number
-• *hold <phone>* -> Tell number owner is busy
-• *engage <phone>* -> Longer engaging AI replies
-• *normal <phone>* -> Reset contact to normal
+👤 *4. CONTACT POLICY & MIRROR COMMANDS (Self-Chat)*
+• *mute <phone>* / *hold <phone>* / *engage <phone>* / *normal <phone>*
+• *ফ্লার্টিং অফ করো <name/phone>* -> Flirt বন্ধ করে normal মোড
 • *policies* -> List active contact rules
-• *stats* / *profiles* -> SQLite DB & auto-classified contacts (Official/Flirt/Public/স্যার/ভাই/আপু/বোন)
+• *stats* / *profiles* -> SQLite DB & auto-classified contacts
 • *notes* / *clearnotes* -> View or clear urgent inbox notes
-• *017... কে স্যার/ভাই/আপু/বোন বলো* -> Lock contact honorific & relationship mode
+• *017... কে তুই/তুমি/আপনি/স্যার/ভাই/আপু/বোন বলো* -> Lock exact address tier
+• *017... কে জান সোনা পাখি ময়না বলো* -> Lock custom pet-name mirroring
 
 🧩 *5. STREAMING SKILLS & VOICE COMMANDS (Self-Chat)*
 • *skills* -> List all absorbed SQLite skills (0-token)
 • *skill on/off <name>* -> Enable or pause any skill
 • *import <owner/repo or github-url>* -> Stream & absorb GitHub skills/configs (0-token)
 • *imports* -> Show recent .zip / GitHub imports
-• *voice on/off* -> Auto-read incoming WhatsApp voice notes
+• *voice on/off* -> Auto-read incoming WhatsApp voice notes (0-token Android STT)
 • *voicereply on/off* -> Cloned voice note replies (requires Voice Clone API)
     """.trimIndent()
 }

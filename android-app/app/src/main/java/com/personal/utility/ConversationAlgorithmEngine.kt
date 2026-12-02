@@ -7,8 +7,8 @@ import kotlin.math.max
 
 data class ConversationAnalysis(
     val phoneKey: String,
-    val category: String, // official, client_business, flirt, sister_apu, sister_bon, debate_logic, public_friendly
-    val honorific: String, // স্যার, ভাই, আপু, বোন, তুমি, আপনি
+    val category: String, // official, client_business, flirt, sister_apu, sister_bon, debate_logic, public_friendly, peer_tui
+    val honorific: String, // তুই, তুমি, আপনি, স্যার, ভাই, আপু, বোন
     val recommendedTone: String, // executive_formal, flirt, debate, warm_polite, witty_flirty, sharp_shut_down
     val detectedDialect: String,
     val dialectHint: String,
@@ -16,23 +16,54 @@ data class ConversationAnalysis(
     val memorySummary: String,
     val recalledOlderTurns: List<ChatTurn>,
     val urgentNoteSummary: String,
-    val confidenceLabel: String
+    val confidenceLabel: String,
+    val customNickname: String = "",
+    val mirrorSource: String = "default_safe",
+    val intentTag: String = "general",
+    val topicHint: String = ""
 )
 
 object ConversationAlgorithmEngine {
 
-    private val OFFICIAL_REGEX = Regex(
-        """(?:\bsir\b|\bboss\b|\bmd\b|\bhr\b|\bmanager\b|\bclient\b|\bproject\b|\bmeeting\b|\binvoice\b|\bdeadline\b|\breport\b|\boffice\b|\bcompany\b|\bquotation\b|\border\b|\bdelivery\b|\bsalary\b|\bbudget\b|স্যার|বস|অফিস|মিটিং|প্রজেক্ট|ক্লায়েন্ট|ক্লায়েন্ট|ইনভয়েস|অর্ডার|ডেলিভারি|কোম্পানি|বেতন|চাকরি|দায়িত্ব|বাজেট|হিসাব|পেমেন্ট|টাকা\s*পাঠা|বিকাশ\s*কর)""",
+    // Strictly true authority/sir markers (never triggers on everyday money/work/order words)
+    private val TRUE_SIR_TITLE_REGEX = Regex(
+        """(?:\bsir\b|\bboss\b|\bmd\b|\bceo\b|\bdirector\b|\bprincipal\b|\bchairman\b|\bdean\b|\bprofessor\b|\bteacher\b|স্যার|বস|প্রিন্সিপাল|অধ্যক্ষ)""",
         RegexOption.IGNORE_CASE
     )
 
-    private val BUSINESS_CLIENT_REGEX = Regex(
-        """(?:\bprice\b|\brate\b|\bbuy\b|\bservice\b|\bdeal\b|\bpackage\b|\bwork\b|দাম\s*কত|সার্ভিস|কাজ\s*কর|ডিল|প্যাকেজ|রেট)""",
+    private val OFFICIAL_AUTHORITY_REGEX = Regex(
+        """(?:\bsir\b|\bboss\b|\bmanaging\s+director\b|\bhr\s+head\b|স্যার|বস|অধ্যক্ষ)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val BUSINESS_WORK_REGEX = Regex(
+        """(?:\bclient\b|\bproject\b|\bmeeting\b|\binvoice\b|\bdeadline\b|\breport\b|\boffice\b|\bcompany\b|\bquotation\b|\border\b|\bdelivery\b|\bsalary\b|\bbudget\b|\bprice\b|\brate\b|\bbuy\b|\bservice\b|\bdeal\b|\bpackage\b|\bwork\b|\bpayment\b|মিটিং|প্রজেক্ট|ক্লায়েন্ট|ক্লায়েন্ট|ইনভয়েস|অর্ডার|ডেলিভারি|কোম্পানি|বেতন|চাকরি|বাজেট|হিসাব|পেমেন্ট|টাকা\s*পাঠা|বিকাশ\s*কর|দাম\s*কত|সার্ভিস|কাজ\s*কর|ডিল|প্যাকেজ|রেট)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val TUI_PRONOUN_REGEX = Regex(
+        """(?:^|[\s,.!?।])(তুই|তোকে|তোর|তোরে|তোরাই|tui|toke|tor|tore|kire|কিরে|আছিস|করিস|বলিস|পাঠাস|আসিস|দেখিস|থাকিস|যাস|খাস|নিছিস|গেছিস|দিলি|নিবি|যাবি|করবি|বলবি|শালার|দোস্ত|মামা)(?=$|[\s,.!?।])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val TUMI_PRONOUN_REGEX = Regex(
+        """(?:^|[\s,.!?।])(তুমি|তোমাকে|তোমার|তোমায়|তোমাকেই|tumi|tomake|tomar|tomay|আছো|করছো|খেয়েছো|খাইছো|বলো|দাও|করো|যাও|এসো|নাও|শোনো|পাঠাও|পারো|থাকো)(?=$|[\s,.!?।])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val APNI_PRONOUN_REGEX = Regex(
+        """(?:^|[\s,.!?।])(আপনি|আপনাকে|আপনার|আপনাকেই|apni|apnake|apnar|আছেন|করছেন|বলুন|বলেন|দিন|দেন|করুন|করেন|যান|আসুন|আসেন|নিন|নেন|শুনুন|পাঠান|পারেন|থাকেন|জি|জ্বি)(?=$|[\s,.!?।])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Pet names like "জান সোনা পাখি ময়না", "জান", "সোনা", "পাখি", "ময়না", "কলিজা", "বাবু"
+    private val PET_NAME_SEQ_REGEX = Regex(
+        """(?:(?:জানু?|সোনা|সোনারে?|পাখি|ময়না|ময়না|কলিজা|বাবু|লক্ষ্মী|jaan|jaanu|shona|sona|pakhi|moyna|kolija|baby|babe|sweetheart)(?:\s+(?:জানু?|সোনা|পাখি|ময়না|ময়না|কলিজা|বাবু|লক্ষ্মী|jaan|shona|sona|pakhi|moyna|kolija|baby|babe|sweetheart)){0,4})""",
         RegexOption.IGNORE_CASE
     )
 
     private val FLIRT_REGEX = Regex(
-        """(?:\bflirt\b|\bjaan\b|\bbaby\b|\bsweetheart\b|\blove\b|\bmiss\s*you\b|\bcute\b|\bhandsome\b|\bbeautiful\b|\bgorgeous\b|\bcrush\b|\bdate\b|ফ্লার্ট|জান|সোনা|মিস\s*কর|ভালোবাস|ভালবাস|কিউট|সুন্দর|অভিমান|রাগ\s*করে|স্বপ্নে|পাগল\s*কর|খুনসুটি|মনে\s*পড়|তোমায়|তোমাকে\s*ভালো|😉|😘|😍|🥰|🤭|❤️|💖|💘|💋)""",
+        """(?:\bflirt\b|\bjaan\b|\bbaby\b|\bsweetheart\b|\blove\b|\bmiss\s*you\b|\bcute\b|\bhandsome\b|\bbeautiful\b|\bgorgeous\b|\bcrush\b|\bdate\b|ফ্লার্ট|জান|সোনা|পাখি|ময়না|ময়না|কলিজা|মিস\s*কর|ভালোবাস|ভালবাস|কিউট|সুন্দর|অভিমান|রাগ\s*করে|স্বপ্নে|পাগল\s*কর|খুনসুটি|মনে\s*পড়|তোমায়|তোমাকে\s*ভালো|😉|😘|😍|🥰|🤭|❤️|💖|💘|💋)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -71,6 +102,13 @@ object ConversationAlgorithmEngine {
         RegexOption.IGNORE_CASE
     )
 
+    fun extractPetNameChain(text: String): String {
+        if (text.isBlank()) return ""
+        val matches = PET_NAME_SEQ_REGEX.findAll(text).map { it.value.trim() }.toList()
+        if (matches.isEmpty()) return ""
+        return matches.maxByOrNull { it.length }?.replace(Regex("""\s+"""), " ")?.trim().orEmpty()
+    }
+
     fun analyzeAndPersist(
         store: BotConfigStore,
         settings: BotSettings,
@@ -82,127 +120,208 @@ object ConversationAlgorithmEngine {
         policy: ContactPolicy?,
         isGroup: Boolean
     ): ConversationAnalysis {
-        val phoneKey = BotConfigStore.normalizePhoneKey(senderPhone.ifBlank { senderJid.ifBlank { chatJid } })
-            .ifEmpty { senderJid.substringBefore('@').ifEmpty { chatJid.substringBefore('@') } }
+        val canonChat = BotConfigStore.resolveCanonicalJidSafe(chatJid)
+        val phoneKey = BotConfigStore.normalizePhoneKey(senderPhone.ifBlank { senderJid.ifBlank { canonChat } })
+            .ifEmpty { canonChat.substringBefore('@').ifEmpty { senderJid.substringBefore('@') } }
 
-        val historyTurns = store.getExtendedTurns(chatJid, limit = 60)
+        val historyTurns = store.getExtendedTurns(canonChat, limit = 60)
         val recentSlice = historyTurns.takeLast(14)
-        val existingProfile = store.getContactProfile(senderJid, senderPhone)
+        val existingProfile = store.getContactProfile(canonChat, senderPhone)
         val dictionary = store.getDialectEntries()
 
-        // 1. Decay existing historical weights softly so longitudinal memory persists without locking forever
         var offScore = (existingProfile?.officialScore ?: 0.0) * 0.85
         var flirtScore = (existingProfile?.flirtScore ?: 0.0) * 0.85
         var casualScore = (existingProfile?.casualScore ?: 0.0) * 0.85
         var apuScore = (existingProfile?.apuScore ?: 0.0) * 0.85
         var bonScore = (existingProfile?.bonScore ?: 0.0) * 0.85
+        var tuiScore = 0.0
+        var tumiScore = 0.0
+        var apniScore = 0.0
         var debateScore = 0.0
         var clientScore = 0.0
 
-        // 2. Contact name signals
+        // Contact name explicit clues
         val lowerName = contactName.lowercase()
-        if (Regex("""(?:\bsir\b|\bboss\b|\bmd\b|\bhr\b|\bclient\b|স্যার|বস)""").containsMatchIn(lowerName)) {
-            offScore += 4.5
-        }
-        if (Regex("""(?:\bapu\b|\bapa\b|\bdidi\b|আপু|আপা|দিদি)""").containsMatchIn(lowerName)) {
-            apuScore += 5.0
-        }
-        if (Regex("""(?:\bbon\b|\bsister\b|বোন|ছোট\s*বোন)""").containsMatchIn(lowerName)) {
-            bonScore += 5.0
-        }
-        if (Regex("""(?:\bbhai\b|\bbro\b|\bmama\b|ভাই)""").containsMatchIn(lowerName)) {
-            casualScore += 3.5
+        val nameHasSirTitle = TRUE_SIR_TITLE_REGEX.containsMatchIn(lowerName)
+        if (nameHasSirTitle) offScore += 5.5
+        if (APU_REGEX.containsMatchIn(lowerName)) apuScore += 5.5
+        if (BON_EXPLICIT_REGEX.containsMatchIn(lowerName)) bonScore += 5.5
+        if (BHAI_PEER_REGEX.containsMatchIn(lowerName)) casualScore += 4.0
+
+        // Separate OWNER's manual turns from incoming USER turns (ignore old "assistant" guesses!)
+        val ownerTurns = historyTurns.filter { it.role == "owner" }
+        val userTurns = historyTurns.filter { it.role == "user" }
+
+        var ownerTui = 0.0
+        var ownerTumi = 0.0
+        var ownerApni = 0.0
+        var ownerSir = 0.0
+        var ownerBhai = 0.0
+        var ownerApu = 0.0
+        var ownerBon = 0.0
+        var ownerPetName = ""
+
+        val ownerCount = ownerTurns.size
+        ownerTurns.forEachIndexed { idx, turn ->
+            val w = if (idx >= ownerCount - 5) 3.0 else 1.5
+            val t = turn.text
+            if (TUI_PRONOUN_REGEX.containsMatchIn(t)) ownerTui += w
+            if (TUMI_PRONOUN_REGEX.containsMatchIn(t)) ownerTumi += w
+            if (APNI_PRONOUN_REGEX.containsMatchIn(t)) ownerApni += w
+            if (OFFICIAL_AUTHORITY_REGEX.containsMatchIn(t)) ownerSir += w * 1.2
+            if (BHAI_PEER_REGEX.containsMatchIn(t)) ownerBhai += w * 0.8
+            if (APU_REGEX.containsMatchIn(t)) ownerApu += w
+            if (BON_EXPLICIT_REGEX.containsMatchIn(t)) ownerBon += w
+            val pet = extractPetNameChain(t)
+            if (pet.length > ownerPetName.length) ownerPetName = pet
         }
 
-        // 3. Scan past conversation turns + latest incoming message with recency weighting
-        val allTextSamples = ArrayList<Pair<String, Double>>(recentSlice.size + 2)
-        val totalTurns = historyTurns.size
-        historyTurns.forEachIndexed { idx, turn ->
-            val recencyWeight = when {
-                idx >= totalTurns - 4 -> 1.6
-                idx >= totalTurns - 15 -> 1.1
+        // Scan USER turns + latest incoming message (exclude bot's own old guesses)
+        var incomingPetName = extractPetNameChain(incomingText)
+        val userCount = userTurns.size
+        val userSamples = ArrayList<Pair<String, Double>>(userCount + 2)
+        userTurns.forEachIndexed { idx, turn ->
+            val w = when {
+                idx >= userCount - 4 -> 1.6
+                idx >= userCount - 15 -> 1.1
                 else -> 0.7
             }
-            allTextSamples.add(turn.text to recencyWeight)
+            userSamples.add(turn.text to w)
         }
-        allTextSamples.add(incomingText to 2.8)
+        userSamples.add(incomingText to 2.8)
 
         var callerSaidBhaiya = false
-        for ((txt, w) in allTextSamples) {
+        for ((txt, w) in userSamples) {
             if (txt.isBlank()) continue
-            if (OFFICIAL_REGEX.containsMatchIn(txt)) offScore += 1.8 * w
-            if (BUSINESS_CLIENT_REGEX.containsMatchIn(txt)) {
-                clientScore += 1.4 * w
-                offScore += 0.9 * w
-            }
+            if (TUI_PRONOUN_REGEX.containsMatchIn(txt)) tuiScore += 2.2 * w
+            if (TUMI_PRONOUN_REGEX.containsMatchIn(txt)) tumiScore += 1.6 * w
+            if (APNI_PRONOUN_REGEX.containsMatchIn(txt)) apniScore += 1.6 * w
+            if (OFFICIAL_AUTHORITY_REGEX.containsMatchIn(txt)) offScore += 1.1 * w
+            if (BUSINESS_WORK_REGEX.containsMatchIn(txt)) clientScore += 1.5 * w
             if (FLIRT_REGEX.containsMatchIn(txt)) flirtScore += 2.2 * w
-            if (APU_REGEX.containsMatchIn(txt)) apuScore += 2.5 * w
-            if (BON_EXPLICIT_REGEX.containsMatchIn(txt)) bonScore += 2.6 * w
+            if (APU_REGEX.containsMatchIn(txt)) apuScore += 2.3 * w
+            if (BON_EXPLICIT_REGEX.containsMatchIn(txt)) bonScore += 2.4 * w
             if (CALLER_SAYS_BHAIYA_REGEX.containsMatchIn(txt)) {
                 callerSaidBhaiya = true
-                bonScore += 1.5 * w
+                bonScore += 1.2 * w
             }
             if (BHAI_PEER_REGEX.containsMatchIn(txt)) casualScore += 1.9 * w
-            if (DEBATE_REGEX.containsMatchIn(txt)) debateScore += 1.7 * w
+            if (DEBATE_REGEX.containsMatchIn(txt)) debateScore += 1.8 * w
+            if (incomingPetName.isBlank()) {
+                val p = extractPetNameChain(txt)
+                if (p.isNotBlank()) incomingPetName = p
+            }
         }
 
-        // If owner manually locked honorific or category earlier, preserve it; policy also takes strict priority
+        val detectedPetName = when {
+            existingProfile?.manualLock == true && existingProfile.customNickname.isNotBlank() -> existingProfile.customNickname
+            ownerPetName.isNotBlank() -> ownerPetName
+            incomingPetName.isNotBlank() && tuiScore < 1.0 && offScore < 3.0 -> incomingPetName
+            !existingProfile?.customNickname.isNullOrBlank() -> existingProfile?.customNickname.orEmpty()
+            else -> ""
+        }
+
         val policyMode = policy?.mode.orEmpty()
         val isManualLocked = existingProfile?.manualLock == true
-
         val resolvedCategory: String
         val resolvedHonorific: String
+        val mirrorSource: String
 
         when {
-            policyMode == "flirt" -> {
-                resolvedCategory = "flirt"
-                resolvedHonorific = "তুমি"
-                flirtScore = max(flirtScore, 10.0)
-            }
             policyMode == "formal" -> {
                 resolvedCategory = "official"
                 resolvedHonorific = "স্যার"
                 offScore = max(offScore, 10.0)
+                mirrorSource = "policy_formal"
+            }
+            policyMode == "flirt" -> {
+                resolvedCategory = "flirt"
+                resolvedHonorific = if (ownerTui > ownerTumi && ownerTui >= 2.0) "তুই"
+                else if (isManualLocked && existingProfile?.honorific in setOf("তুই", "তুমি")) existingProfile!!.honorific
+                else "তুমি"
+                flirtScore = max(flirtScore, 10.0)
+                mirrorSource = "policy_flirt"
             }
             policyMode == "debate" -> {
                 resolvedCategory = "debate_logic"
-                resolvedHonorific = if (isManualLocked && existingProfile != null) existingProfile.honorific else pickNonFlirtHonorific(offScore, apuScore, bonScore, casualScore)
+                resolvedHonorific = when {
+                    isManualLocked && existingProfile != null -> existingProfile.honorific
+                    ownerTui >= 2.0 -> "তুই"
+                    ownerTumi >= 2.0 -> "তুমি"
+                    ownerApni >= 2.0 -> "আপনি"
+                    else -> pickBestNonSirFallback(tuiScore, tumiScore, apniScore, apuScore, bonScore, casualScore, offScore, nameHasSirTitle)
+                }
+                mirrorSource = "policy_debate"
             }
             policyMode == "polite" -> {
-                resolvedCategory = if (offScore >= 3.0) "official" else "public_friendly"
-                resolvedHonorific = if (isManualLocked && existingProfile != null) existingProfile.honorific else pickNonFlirtHonorific(offScore, apuScore, bonScore, casualScore).let { if (it == "তুমি") "আপনি" else it }
+                resolvedCategory = if (nameHasSirTitle || ownerSir >= 2.0) "official" else "public_friendly"
+                resolvedHonorific = when {
+                    isManualLocked && existingProfile != null -> existingProfile.honorific
+                    nameHasSirTitle || ownerSir >= 2.0 -> "স্যার"
+                    apuScore >= 3.0 -> "আপু"
+                    else -> "আপনি"
+                }
+                mirrorSource = "policy_polite"
             }
             isManualLocked && existingProfile != null -> {
                 resolvedCategory = existingProfile.category
                 resolvedHonorific = existingProfile.honorific
+                mirrorSource = "manual_lock"
+            }
+            // Owner's own manual chat history dictates how the bot mirrors that person!
+            maxOf(ownerTui, ownerTumi, ownerApni, ownerSir, ownerApu, ownerBon, ownerBhai) >= 1.5 -> {
+                val ownerBest = listOf(
+                    "স্যার" to ownerSir,
+                    "আপু" to ownerApu,
+                    "বোন" to ownerBon,
+                    "তুই" to ownerTui,
+                    "তুমি" to ownerTumi,
+                    "ভাই" to ownerBhai,
+                    "আপনি" to ownerApni
+                ).maxByOrNull { it.second }!!
+                resolvedHonorific = ownerBest.first
+                resolvedCategory = when (resolvedHonorific) {
+                    "স্যার" -> "official"
+                    "তুই" -> if (flirtScore >= 4.0) "flirt" else "peer_tui"
+                    "তুমি" -> if (flirtScore >= 2.5 || ownerPetName.isNotBlank()) "flirt" else "public_friendly"
+                    "আপু" -> "sister_apu"
+                    "বোন" -> "sister_bon"
+                    "ভাই" -> "public_friendly"
+                    else -> if (clientScore >= 2.0) "client_business" else "public_friendly"
+                }
+                mirrorSource = "owner_history"
             }
             else -> {
-                val scores = listOf(
-                    "flirt" to flirtScore,
-                    "official" to offScore,
-                    "sister_apu" to apuScore,
-                    "sister_bon" to (if (callerSaidBhaiya && flirtScore >= 3.0) 0.0 else bonScore),
-                    "public_friendly" to casualScore,
-                    "client_business" to clientScore,
-                    "debate_logic" to debateScore
-                )
-                val best = scores.maxByOrNull { it.second } ?: ("public_friendly" to 0.0)
-                resolvedCategory = if (best.second < 1.2) "public_friendly" else best.first
+                // Incoming / Contact Name mirror with STRICT anti-false-Sir guard
+                val genuineSir = (nameHasSirTitle || (offScore >= 4.5 && tuiScore == 0.0 && tumiScore == 0.0 && casualScore < 2.0))
+                val isFlirt = flirtScore >= 3.0 || (detectedPetName.isNotBlank() && tuiScore < 1.5 && !genuineSir)
 
-                resolvedHonorific = when (resolvedCategory) {
-                    "flirt" -> "তুমি"
-                    "official" -> "স্যার"
-                    "client_business" -> if (offScore >= 2.5) "স্যার" else "আপনি"
-                    "sister_apu" -> "আপু"
-                    "sister_bon" -> "বোন"
-                    "public_friendly" -> if (casualScore >= 1.5) "ভাই" else "আপনি"
-                    "debate_logic" -> pickNonFlirtHonorific(offScore, apuScore, bonScore, casualScore)
-                    else -> "আপনি"
+                resolvedHonorific = when {
+                    genuineSir -> "স্যার"
+                    apuScore >= 3.0 && !isFlirt -> "আপু"
+                    bonScore >= 3.0 && !(callerSaidBhaiya && isFlirt) -> "বোন"
+                    tuiScore >= 2.2 -> "তুই"
+                    isFlirt || tumiScore >= 2.5 -> "তুমি"
+                    casualScore >= 2.5 && apniScore < casualScore -> "ভাই"
+                    apniScore >= 1.5 || clientScore >= 1.5 -> "আপনি"
+                    nameHasSirTitle -> "স্যার"
+                    else -> "আপনি" // Safe polite default for unrecognized strangers (never random "স্যার" or "তুই")
                 }
+
+                resolvedCategory = when {
+                    genuineSir -> "official"
+                    isFlirt -> "flirt"
+                    debateScore >= 2.8 -> "debate_logic"
+                    resolvedHonorific == "আপু" -> "sister_apu"
+                    resolvedHonorific == "বোন" -> "sister_bon"
+                    resolvedHonorific == "তুই" -> "peer_tui"
+                    clientScore >= 2.0 -> "client_business"
+                    else -> "public_friendly"
+                }
+                mirrorSource = if (nameHasSirTitle) "contact_name" else "incoming_mirror"
             }
         }
 
-        // 4. Recommended AI conversational tone aligned with classified relationship
         val recommendedTone = when (policyMode) {
             "flirt" -> "flirt"
             "debate" -> "debate"
@@ -211,14 +330,15 @@ object ConversationAlgorithmEngine {
             "sharp" -> "sharp_shut_down"
             else -> when (resolvedCategory) {
                 "flirt" -> "flirt"
-                "official", "client_business" -> "executive_formal"
+                "official" -> "executive_formal"
+                "client_business" -> "warm_polite"
                 "sister_apu", "sister_bon" -> "warm_polite"
                 "debate_logic" -> "debate"
                 else -> settings.assistantTone
             }
         }
 
-        // 5. Dialect Detection via SQLite 64-district dictionary
+        // Dialect Detection via SQLite 64-district dictionary
         val combinedRecent = (recentSlice.takeLast(5).map { it.text } + incomingText).joinToString(" ").lowercase()
         var detectedDialect = existingProfile?.detectedDialect?.takeIf { it.isNotBlank() } ?: "Standard"
         var dialectHint = ""
@@ -231,14 +351,15 @@ object ConversationAlgorithmEngine {
             }
         }
 
-        // 6. Zero-Token Deterministic Mood Tags + Memory Summary
-        val moodTags = buildMoodTags(resolvedCategory, resolvedHonorific, detectedDialect, combinedRecent)
-        val archiveCount = store.getArchiveCount(chatJid) + 1
+        val (intentTag, topicHint) = classifyIntentAndTopic(incomingText, resolvedCategory, policyMode)
+        val moodTags = buildMoodTags(resolvedCategory, resolvedHonorific, detectedDialect, combinedRecent, detectedPetName)
+        val archiveCount = store.getArchiveCount(canonChat) + 1
         val summary = buildZeroTokenSummary(
             contactName = contactName,
             isGroup = isGroup,
             category = resolvedCategory,
             honorific = resolvedHonorific,
+            customNickname = detectedPetName,
             moodTags = moodTags,
             turns = historyTurns,
             incomingText = incomingText,
@@ -247,23 +368,20 @@ object ConversationAlgorithmEngine {
             existingSummary = existingProfile?.lastSummary.orEmpty()
         )
 
-        // 7. Recall relevant older conversation turns from unlimited SQLite archive
-        val recalledOlder = store.recallOlderTurns(chatJid, incomingText, recentSlice, maxResults = 4)
+        val recalledOlder = store.recallOlderTurns(canonChat, incomingText, recentSlice, maxResults = 4)
 
-        // 8. Urgent Inbox Note Extraction
         var urgentSummary = ""
         if (!isGroup && URGENT_NOTE_REGEX.containsMatchIn(incomingText) && incomingText.length >= 8) {
             val tsLabel = SimpleDateFormat("dd MMM HH:mm", Locale.US).format(Date())
             urgentSummary = "[$resolvedCategory/$resolvedHonorific · $tsLabel] ${incomingText.replace(Regex("""\s+"""), " ").take(180)}"
-            store.addInboxNote(chatJid, contactName, urgentSummary, "important")
+            store.addInboxNote(canonChat, contactName, urgentSummary, "important")
         }
 
-        // 9. Persist updated profile into SQLite contact_profiles table
         if (phoneKey.isNotBlank() && !isGroup) {
             store.upsertContactProfile(
                 ContactRelationshipProfile(
                     phoneKey = phoneKey,
-                    chatJid = chatJid,
+                    chatJid = canonChat,
                     contactName = contactName.ifBlank { existingProfile?.contactName ?: "+$phoneKey" },
                     category = resolvedCategory,
                     honorific = resolvedHonorific,
@@ -277,7 +395,8 @@ object ConversationAlgorithmEngine {
                     apuScore = apuScore,
                     bonScore = bonScore,
                     msgCount = (existingProfile?.msgCount ?: 0) + 1,
-                    updatedAtMs = System.currentTimeMillis()
+                    updatedAtMs = System.currentTimeMillis(),
+                    customNickname = detectedPetName
                 )
             )
         }
@@ -293,43 +412,104 @@ object ConversationAlgorithmEngine {
             memorySummary = summary,
             recalledOlderTurns = recalledOlder,
             urgentNoteSummary = urgentSummary,
-            confidenceLabel = "$resolvedCategory | $resolvedHonorific"
+            confidenceLabel = buildString {
+                append("$resolvedCategory | $resolvedHonorific")
+                if (detectedPetName.isNotBlank()) append(" ($detectedPetName)")
+            },
+            customNickname = detectedPetName,
+            mirrorSource = mirrorSource,
+            intentTag = intentTag,
+            topicHint = topicHint
         )
     }
 
-    fun inferGroupMemberHonorific(senderName: String, incomingText: String, turns: List<ChatTurn>): String {
+    fun inferGroupMemberHonorific(
+        senderName: String,
+        incomingText: String,
+        turns: List<ChatTurn>,
+        memberProfile: ContactRelationshipProfile? = null
+    ): String {
+        if (memberProfile != null && memberProfile.honorific.isNotBlank()) {
+            return memberProfile.honorific
+        }
         val sample = (turns.takeLast(6).map { it.text } + incomingText).joinToString(" ")
         return when {
-            OFFICIAL_REGEX.containsMatchIn(sample) -> "স্যার"
+            TUI_PRONOUN_REGEX.containsMatchIn(incomingText) -> "তুই"
             APU_REGEX.containsMatchIn(sample) || APU_REGEX.containsMatchIn(senderName) -> "আপু"
             BON_EXPLICIT_REGEX.containsMatchIn(sample) -> "বোন"
-            FLIRT_REGEX.containsMatchIn(sample) -> "তুমি"
+            TUMI_PRONOUN_REGEX.containsMatchIn(incomingText) || FLIRT_REGEX.containsMatchIn(incomingText) -> "তুমি"
+            APNI_PRONOUN_REGEX.containsMatchIn(incomingText) -> "আপনি"
             BHAI_PEER_REGEX.containsMatchIn(sample) || BHAI_PEER_REGEX.containsMatchIn(senderName) -> "ভাই"
             else -> "ভাই"
         }
     }
 
-    private fun pickNonFlirtHonorific(offScore: Double, apuScore: Double, bonScore: Double, casualScore: Double): String {
+    private fun pickBestNonSirFallback(
+        tuiScore: Double,
+        tumiScore: Double,
+        apniScore: Double,
+        apuScore: Double,
+        bonScore: Double,
+        casualScore: Double,
+        offScore: Double,
+        nameHasSirTitle: Boolean
+    ): String {
         return when {
-            offScore >= max(apuScore, max(bonScore, casualScore)) && offScore >= 1.5 -> "স্যার"
-            apuScore >= max(bonScore, casualScore) && apuScore >= 1.5 -> "আপু"
-            bonScore >= casualScore && bonScore >= 1.5 -> "বোন"
-            casualScore >= 1.2 -> "ভাই"
+            (nameHasSirTitle || offScore >= 4.5) && tuiScore == 0.0 -> "স্যার"
+            tuiScore >= 2.2 -> "তুই"
+            apuScore >= max(bonScore, casualScore) && apuScore >= 2.5 -> "আপু"
+            bonScore >= casualScore && bonScore >= 2.5 -> "বোন"
+            tumiScore >= 2.5 -> "তুমি"
+            casualScore >= 2.0 -> "ভাই"
+            apniScore >= 1.0 -> "আপনি"
             else -> "আপনি"
         }
     }
 
-    private fun buildMoodTags(category: String, honorific: String, dialect: String, joinedLower: String): String {
+    private fun classifyIntentAndTopic(incomingText: String, category: String, policyMode: String): Pair<String, String> {
+        val clean = incomingText.replace(Regex("""\[Voice Note \([^)]*\) Transcript:\s*"?([^"\]]+)"?\]"""), "$1").trim()
+        val lower = clean.lowercase()
+        val intent = when {
+            incomingText.contains("[Voice Note") && !incomingText.contains("Transcript:") -> "voice_meta"
+            Regex("""(টাকা|ধার|লোন|loan|tk|invest|বিনিয়োগ|ফ্ল্যাট|বাসা ভাড়া|রুম ভাড়া|মেস)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "boundary_money_flat"
+            Regex("""(assalamu|salam|সালাম|আসসালামু)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "salam"
+            Regex("""(মন খারাপ|কষ্ট|রাগ|অভিমান|sad|angry|upset|hurt|😭|😢)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "emotion_hurt"
+            policyMode == "debate" || category == "debate_logic" || DEBATE_REGEX.containsMatchIn(lower) -> "debate_logic"
+            FLIRT_REGEX.containsMatchIn(lower) -> "flirt_romantic"
+            Regex("""(কে তুমি|আপনি কে|বট নাকি|who are you|\bbot\b|\bai\b নাকি|নাম কি)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "identity"
+            Regex("""(কোথায়|kothay|কি কর|ki kor|ব্যস্ত|busy|call|কল|আসবে কখন|ফ্রি কখন)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "busy_location"
+            Regex("""(price|দাম|সার্ভিস|অর্ডার|order|পেমেন্ট|payment|প্রজেক্ট|project|মিটিং|meeting|ক্লায়েন্ট)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "business_inquiry"
+            Regex("""(thanks|ধন্যবাদ|থ্যাংকস|thank you|শুকরিয়া)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "thanks"
+            Regex("""(hi+|hello+|hey+|হাই|হ্যালো|নমস্কার|কেমন আছ|kemon ach|ki khobor|কি খবর|কি অবস্থা|কিরে)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "greeting"
+            clean.contains("?") || Regex("""(কেন|কিভাবে|কখন|কয়টা|কোন|হবে|পারব|please|প্লিজ|বলো তো|বলেন তো)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "question"
+            else -> "general"
+        }
+        val words = clean
+            .split(Regex("""[\s,.!?;:'"()\[\]{}]+"""))
+            .filter { it.length >= 2 }
+            .take(5)
+            .joinToString(" ")
+        return intent to words
+    }
+
+    private fun buildMoodTags(
+        category: String,
+        honorific: String,
+        dialect: String,
+        joinedLower: String,
+        customNickname: String
+    ): String {
         val tags = mutableListOf<String>()
         tags.add(
             when (category) {
-                "official" -> "Official/Formal"
+                "official" -> "Official/Sir"
                 "client_business" -> "Client/Business"
-                "flirt" -> "Flirty/Romantic"
+                "flirt" -> "Flirty/Close"
+                "peer_tui" -> "Close-Peer(তুই)"
                 "sister_apu" -> "Respectful-Apu"
                 "sister_bon" -> "Care-Bon"
                 "debate_logic" -> "Logical/Debate"
-                else -> "Public/Friendly"
+                else -> "Friendly/Polite"
             }
         )
         if (Regex("""(রাগ|অভিমান|মন খারাপ|কষ্ট|sad|angry|😭|😢)""").containsMatchIn(joinedLower)) {
@@ -339,7 +519,10 @@ object ConversationAlgorithmEngine {
             tags.add("Dialect:$dialect")
         }
         tags.add("সম্বোধন:$honorific")
-        return tags.distinct().take(4).joinToString(" · ")
+        if (customNickname.isNotBlank()) {
+            tags.add("ডাকনাম:$customNickname")
+        }
+        return tags.distinct().take(5).joinToString(" · ")
     }
 
     private fun buildZeroTokenSummary(
@@ -347,6 +530,7 @@ object ConversationAlgorithmEngine {
         isGroup: Boolean,
         category: String,
         honorific: String,
+        customNickname: String,
         moodTags: String,
         turns: List<ChatTurn>,
         incomingText: String,
@@ -357,7 +541,7 @@ object ConversationAlgorithmEngine {
         if (turns.isEmpty() && incomingText.isBlank()) return existingSummary
         val label = contactName.ifBlank { if (isGroup) "WhatsApp Group" else "Contact" }
         val userHighlights = mutableListOf<String>()
-        val assistantHighlights = mutableListOf<String>()
+        val ownerHighlights = mutableListOf<String>()
         val seen = HashSet<String>()
 
         for (t in turns.takeLast(14)) {
@@ -365,7 +549,7 @@ object ConversationAlgorithmEngine {
             if (clean.isEmpty() || NOISE_ONLY_REGEX.matches(clean)) continue
             val snippet = if (clean.length > 85) clean.take(84) + "…" else clean
             if (!seen.add(snippet.lowercase())) continue
-            if (t.role == "user") userHighlights.add(snippet) else assistantHighlights.add(snippet)
+            if (t.role == "user") userHighlights.add(snippet) else ownerHighlights.add(snippet)
         }
         val curClean = incomingText.replace(Regex("""\s+"""), " ").trim()
         if (curClean.isNotEmpty() && !NOISE_ONLY_REGEX.matches(curClean)) {
@@ -373,13 +557,14 @@ object ConversationAlgorithmEngine {
             if (seen.add(curSnippet.lowercase())) userHighlights.add(curSnippet)
         }
 
+        val nickTag = if (customNickname.isNotBlank()) " / \"$customNickname\"" else ""
         val parts = mutableListOf<String>()
-        parts.add("${if (isGroup) "Group" else "Contact"}: $label ($archiveCount msgs, Type: $category [$honorific], $moodTags)")
+        parts.add("${if (isGroup) "Group" else "Contact"}: $label ($archiveCount msgs, Type: $category [$honorific$nickTag], $moodTags)")
         if (userHighlights.isNotEmpty()) {
             parts.add("User Topics: ${userHighlights.takeLast(3).joinToString(" | ")}")
         }
-        if (assistantHighlights.isNotEmpty()) {
-            parts.add("$ownerName/Bot Stance: ${assistantHighlights.takeLast(2).joinToString(" | ")}")
+        if (ownerHighlights.isNotEmpty()) {
+            parts.add("$ownerName/Bot Stance: ${ownerHighlights.takeLast(2).joinToString(" | ")}")
         }
         return parts.joinToString(" • ").take(880)
     }

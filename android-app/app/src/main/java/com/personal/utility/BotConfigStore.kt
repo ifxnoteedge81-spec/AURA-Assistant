@@ -3,6 +3,7 @@ package com.personal.utility
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import wabridge.Wabridge
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -88,7 +89,8 @@ data class BotSettings(
     val voiceCloneApiKey: String = "",
     val voiceCloneVoiceId: String = "",
     val voiceSamplePath: String = "",
-    val voiceSampleName: String = ""
+    val voiceSampleName: String = "",
+    val zeroTokenMode: Boolean = true
 )
 
 class BotConfigStore(context: Context) {
@@ -243,7 +245,8 @@ class BotConfigStore(context: Context) {
             voiceCloneApiKey = prefs.getString("voiceCloneApiKey", "") ?: "",
             voiceCloneVoiceId = prefs.getString("voiceCloneVoiceId", "") ?: "",
             voiceSamplePath = prefs.getString("voiceSamplePath", "") ?: "",
-            voiceSampleName = prefs.getString("voiceSampleName", "") ?: ""
+            voiceSampleName = prefs.getString("voiceSampleName", "") ?: "",
+            zeroTokenMode = prefs.getBoolean("zeroTokenMode", true)
         )
     }
 
@@ -301,6 +304,7 @@ class BotConfigStore(context: Context) {
             .putString("voiceCloneVoiceId", s.voiceCloneVoiceId.trim())
             .putString("voiceSamplePath", s.voiceSamplePath.trim())
             .putString("voiceSampleName", s.voiceSampleName.trim())
+            .putBoolean("zeroTokenMode", s.zeroTokenMode)
             .apply()
     }
 
@@ -339,6 +343,10 @@ class BotConfigStore(context: Context) {
 
     fun appendTurn(chatJid: String, role: String, text: String) {
         db.insertArchiveTurn(chatJid, role, text, System.currentTimeMillis())
+    }
+
+    fun appendOwnerTurn(chatJid: String, text: String) {
+        db.insertArchiveTurn(chatJid, "owner", text, System.currentTimeMillis())
     }
 
     fun recallOlderTurns(
@@ -393,29 +401,39 @@ class BotConfigStore(context: Context) {
 
     fun getAllContactProfiles(limit: Int = 80): List<ContactRelationshipProfile> = db.getAllContactProfiles(limit)
 
-    fun setManualHonorificAndCategory(phoneOrJid: String, name: String, category: String, honorific: String) {
-        val normKey = normalizePhoneKey(phoneOrJid)
+    fun setManualHonorificAndCategory(
+        phoneOrJid: String,
+        name: String,
+        category: String,
+        honorific: String,
+        customNickname: String = ""
+    ) {
+        val canon = resolveCanonicalJidSafe(phoneOrJid)
+        val normKey = normalizePhoneKey(canon.ifBlank { phoneOrJid })
         if (normKey.isEmpty()) return
         val prev = db.getContactProfile(normKey)
-        val finalJid = if (phoneOrJid.contains("@")) phoneOrJid else (prev?.chatJid ?: "$normKey@s.whatsapp.net")
+        val finalJid = if (canon.contains("@")) canon else if (phoneOrJid.contains("@")) phoneOrJid else (prev?.chatJid ?: "$normKey@s.whatsapp.net")
+        val finalNick = customNickname.trim().ifBlank { prev?.customNickname ?: "" }
+        val finalHonorific = honorific.ifBlank { prev?.honorific ?: "আপনি" }
         db.upsertContactProfile(
             ContactRelationshipProfile(
                 phoneKey = normKey,
                 chatJid = finalJid,
                 contactName = name.ifBlank { prev?.contactName ?: "+$normKey" },
                 category = category.ifBlank { prev?.category ?: "public_friendly" },
-                honorific = honorific.ifBlank { prev?.honorific ?: "আপনি" },
+                honorific = finalHonorific,
                 manualLock = true,
                 detectedDialect = prev?.detectedDialect ?: "Standard",
-                moodTags = "Manual:$category | সম্বোধন:$honorific",
+                moodTags = "Manual:$category | সম্বোধন:$finalHonorific${if (finalNick.isNotBlank()) " | ডাকনাম:$finalNick" else ""}",
                 lastSummary = prev?.lastSummary ?: "",
                 officialScore = if (category == "official") 12.0 else (prev?.officialScore ?: 0.0),
                 flirtScore = if (category == "flirt") 12.0 else (prev?.flirtScore ?: 0.0),
                 casualScore = if (category == "public_friendly") 12.0 else (prev?.casualScore ?: 0.0),
-                apuScore = if (honorific == "আপু") 12.0 else (prev?.apuScore ?: 0.0),
-                bonScore = if (honorific == "বোন") 12.0 else (prev?.bonScore ?: 0.0),
+                apuScore = if (finalHonorific == "আপু") 12.0 else (prev?.apuScore ?: 0.0),
+                bonScore = if (finalHonorific == "বোন") 12.0 else (prev?.bonScore ?: 0.0),
                 msgCount = prev?.msgCount ?: 0,
-                updatedAtMs = System.currentTimeMillis()
+                updatedAtMs = System.currentTimeMillis(),
+                customNickname = finalNick
             )
         )
     }
@@ -512,11 +530,69 @@ class BotConfigStore(context: Context) {
 
     fun getSavedContacts(): List<SavedContact> = db.getSavedContacts()
 
+    fun getAllUnifiedContacts(includeWhatsAppStore: Boolean = true): List<SavedContact> {
+        val byKey = LinkedHashMap<String, SavedContact>()
+        fun mergeEntry(c: SavedContact) {
+            if (c.phoneKey.isBlank()) return
+            val prev = byKey[c.phoneKey]
+            if (prev == null) {
+                byKey[c.phoneKey] = c
+            } else {
+                val bestJid = when {
+                    c.jid.endsWith("@s.whatsapp.net") && !prev.jid.endsWith("@s.whatsapp.net") -> c.jid
+                    prev.jid.endsWith("@s.whatsapp.net") -> prev.jid
+                    else -> c.jid.ifBlank { prev.jid }
+                }
+                val bestName = when {
+                    c.name.isNotBlank() && !c.name.startsWith("+") && c.name != "Friend" && (prev.name.startsWith("+") || prev.name == "Friend" || prev.name.isBlank()) -> c.name
+                    else -> prev.name.ifBlank { c.name }
+                }
+                byKey[c.phoneKey] = SavedContact(
+                    phoneKey = c.phoneKey,
+                    jid = bestJid,
+                    name = bestName,
+                    lastSeenMs = maxOf(prev.lastSeenMs, c.lastSeenMs)
+                )
+            }
+        }
+
+        for (c in db.getSavedContacts()) mergeEntry(c)
+        for (p in db.getAllContactProfiles(200)) {
+            if (p.phoneKey.isNotBlank() && p.chatJid.isNotBlank()) {
+                mergeEntry(SavedContact(p.phoneKey, p.chatJid, p.contactName, p.updatedAtMs))
+            }
+        }
+        if (includeWhatsAppStore) {
+            try {
+                val rawJson = Wabridge.getAllContactsJSON()
+                if (rawJson.isNotBlank() && rawJson != "[]") {
+                    val arr = JSONArray(rawJson)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val jid = obj.optString("jid", "").trim()
+                        val phone = obj.optString("phone", "").trim()
+                        val name = obj.optString("name", "").trim().ifBlank { obj.optString("pushName", "").trim() }
+                        val key = normalizePhoneKey(phone.ifBlank { jid })
+                        if (key.isNotEmpty() && jid.isNotBlank()) {
+                            mergeEntry(SavedContact(key, jid, name.ifBlank { "+$key" }, 0L))
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return byKey.values.toList()
+    }
+
     fun saveOrUpdateContact(phoneOrJid: String, name: String, explicitJid: String = ""): SavedContact? {
-        val normKey = normalizePhoneKey(phoneOrJid.ifBlank { explicitJid })
+        val canonExplicit = resolveCanonicalJidSafe(explicitJid)
+        val canonTarget = resolveCanonicalJidSafe(phoneOrJid)
+        val normKey = normalizePhoneKey(canonTarget.ifBlank { phoneOrJid }.ifBlank { canonExplicit })
         if (normKey.isEmpty()) return null
         val prev = db.getSavedContacts().firstOrNull { it.phoneKey == normKey }
         val resolvedJid = when {
+            canonExplicit.contains("@") -> canonExplicit
+            canonTarget.contains("@") -> canonTarget
             explicitJid.contains("@") -> explicitJid
             phoneOrJid.contains("@") -> phoneOrJid
             prev != null && prev.jid.isNotBlank() -> prev.jid
@@ -564,18 +640,33 @@ class BotConfigStore(context: Context) {
         val clean = query.trim().lowercase()
         if (clean.isEmpty()) return null
         val norm = normalizePhoneKey(clean)
-        val list = db.getSavedContacts()
+        val list = getAllUnifiedContacts(includeWhatsAppStore = true)
         if (norm.isNotEmpty()) {
             list.firstOrNull { it.phoneKey == norm }?.let { return it }
         }
-        return list.firstOrNull { it.name.lowercase() == clean }
-            ?: list.firstOrNull { it.name.isNotBlank() && (it.name.lowercase().contains(clean) || clean.contains(it.name.lowercase())) }
+        list.firstOrNull { it.name.lowercase() == clean }?.let { return it }
+        list.firstOrNull { it.name.isNotBlank() && (it.name.lowercase().contains(clean) || clean.contains(it.name.lowercase())) }?.let { return it }
+
+        val qPhonetic = banglaToPhoneticSkeleton(clean)
+        if (qPhonetic.length >= 2) {
+            list.firstOrNull { c ->
+                c.name.isNotBlank() && !c.name.startsWith("+") && banglaToPhoneticSkeleton(c.name) == qPhonetic
+            }?.let { return it }
+            list.firstOrNull { c ->
+                if (c.name.isBlank() || c.name.startsWith("+")) false
+                else {
+                    val cPhon = banglaToPhoneticSkeleton(c.name)
+                    cPhon.length >= 2 && (cPhon.contains(qPhonetic) || qPhonetic.contains(cPhon))
+                }
+            }?.let { return it }
+        }
+        return null
     }
 
     fun getAllKnownRecipientJids(excludeSelfJid: String = ""): List<Pair<String, String>> {
         val selfKey = normalizePhoneKey(excludeSelfJid)
         val byKey = LinkedHashMap<String, Pair<String, String>>()
-        for (c in db.getSavedContacts()) {
+        for (c in getAllUnifiedContacts(includeWhatsAppStore = true)) {
             if (c.phoneKey.isEmpty() || c.phoneKey == selfKey) continue
             if (c.jid.endsWith("@s.whatsapp.net") || c.jid.endsWith("@lid")) {
                 byKey[c.phoneKey] = c.jid to c.name
@@ -589,9 +680,10 @@ class BotConfigStore(context: Context) {
             }
         }
         for (jid in db.getDistinctChatJidsFromArchive()) {
-            val pk = normalizePhoneKey(jid)
+            val canon = resolveCanonicalJidSafe(jid)
+            val pk = normalizePhoneKey(canon)
             if (pk.isNotEmpty() && pk != selfKey && !byKey.containsKey(pk)) {
-                byKey[pk] = jid to "+${jid.substringBefore('@')}"
+                byKey[pk] = canon to "+${canon.substringBefore('@')}"
             }
         }
         return byKey.values.toList()
@@ -624,11 +716,36 @@ class BotConfigStore(context: Context) {
     fun clearAllGroupFocusRules(): Int = db.clearAllGroupFocusRules()
 
     fun getTakeoverUntil(chatJid: String): Long = synchronized(lock) {
-        prefs.getLong("takeover_$chatJid", 0L)
+        val t1 = prefs.getLong("takeover_$chatJid", 0L)
+        val canon = resolveCanonicalJidSafe(chatJid)
+        val t2 = if (canon.isNotBlank() && canon != chatJid) prefs.getLong("takeover_$canon", 0L) else 0L
+        maxOf(t1, t2)
     }
 
     fun setTakeoverUntil(chatJid: String, untilMs: Long) = synchronized(lock) {
-        prefs.edit().putLong("takeover_$chatJid", untilMs).apply()
+        val edit = prefs.edit().putLong("takeover_$chatJid", untilMs)
+        val canon = resolveCanonicalJidSafe(chatJid)
+        if (canon.isNotBlank() && canon != chatJid) {
+            edit.putLong("takeover_$canon", untilMs)
+        }
+        edit.apply()
+    }
+
+    fun clearTakeoverFor(chatJid: String) = synchronized(lock) {
+        val edit = prefs.edit().remove("takeover_$chatJid")
+        val canon = resolveCanonicalJidSafe(chatJid)
+        if (canon.isNotBlank() && canon != chatJid) {
+            edit.remove("takeover_$canon")
+        }
+        val normKey = normalizePhoneKey(canon.ifBlank { chatJid })
+        if (normKey.isNotBlank()) {
+            for (k in prefs.all.keys) {
+                if (k.startsWith("takeover_") && normalizePhoneKey(k.removePrefix("takeover_")) == normKey) {
+                    edit.remove(k)
+                }
+            }
+        }
+        edit.apply()
     }
 
     fun clearAllTakeovers(): Int = synchronized(lock) {
@@ -637,6 +754,23 @@ class BotConfigStore(context: Context) {
         for (k in keys) edit.remove(k)
         edit.apply()
         keys.size
+    }
+
+    fun clearGroupModerationOverrides(kind: String): Int = synchronized(lock) {
+        val prefixes = when (kind.lowercase()) {
+            "antilink" -> listOf("antilink_mode_", "antilink_")
+            "antisticker" -> listOf("antisticker_mode_")
+            "antibad" -> listOf("antibad_mode_")
+            else -> emptyList()
+        }
+        if (prefixes.isEmpty()) return@synchronized 0
+        val matching = prefs.all.keys.filter { k -> prefixes.any { p -> k.startsWith(p) } }
+        if (matching.isNotEmpty()) {
+            val edit = prefs.edit()
+            for (k in matching) edit.remove(k)
+            edit.apply()
+        }
+        matching.size
     }
 
     fun isGroupAntilinkEnabled(groupJid: String, globalDefault: Boolean): Boolean = synchronized(lock) {
@@ -726,6 +860,22 @@ class BotConfigStore(context: Context) {
         removed
     }
 
+    fun getSpeechConnectionSummary(): String = synchronized(lock) {
+        prefs.getString("speech_conn_summary", "Not checked yet — tap Check & Connect in Download tab") ?: ""
+    }
+
+    fun getSpeechConnectionPkg(): String = synchronized(lock) {
+        prefs.getString("speech_conn_pkg", "") ?: ""
+    }
+
+    fun saveSpeechConnectionStatus(pkg: String, summary: String) = synchronized(lock) {
+        prefs.edit()
+            .putString("speech_conn_pkg", pkg.trim())
+            .putString("speech_conn_summary", summary.trim())
+            .putLong("speech_checked_ms", System.currentTimeMillis())
+            .apply()
+    }
+
     fun getGroupWarning(groupJid: String, userKey: String): Int = synchronized(lock) {
         val k = normalizePhoneKey(userKey).ifEmpty { userKey.substringBefore('@') }
         prefs.getInt("warn_${groupJid}_$k", 0)
@@ -800,6 +950,60 @@ class BotConfigStore(context: Context) {
             val digits = raw.substringBefore('@').substringBefore(':').filter { it.isDigit() }
             if (digits.isEmpty()) return ""
             return if (digits.length >= 10) digits.takeLast(10) else digits
+        }
+
+        fun resolveCanonicalJidSafe(rawJid: String): String {
+            val clean = rawJid.trim()
+            if (clean.isEmpty() || !clean.contains("@")) return clean
+            if (clean.endsWith("@s.whatsapp.net") || clean.endsWith("@g.us")) return clean
+            return try {
+                Wabridge.resolveCanonicalJID(clean).ifBlank { clean }
+            } catch (_: Exception) {
+                clean
+            }
+        }
+
+        fun banglaToPhoneticSkeleton(raw: String): String {
+            val map = mapOf(
+                'অ' to "o", 'আ' to "a", 'ই' to "i", 'ঈ' to "i", 'উ' to "u", 'ঊ' to "u",
+                'ঋ' to "ri", 'এ' to "e", 'ঐ' to "oi", 'ও' to "o", 'ঔ' to "ou",
+                'া' to "a", 'ি' to "i", 'ী' to "i", 'ু' to "u", 'ূ' to "u", 'ৃ' to "ri",
+                'ে' to "e", 'ৈ' to "oi", 'ো' to "o", 'ৌ' to "ou", '্' to "",
+                'ক' to "k", 'খ' to "kh", 'গ' to "g", 'ঘ' to "gh", 'ঙ' to "ng",
+                'চ' to "ch", 'ছ' to "ch", 'জ' to "j", 'ঝ' to "jh", 'ঞ' to "n",
+                'ট' to "t", 'ঠ' to "th", 'ড' to "d", 'ঢ' to "dh", 'ণ' to "n",
+                'ত' to "t", 'থ' to "th", 'দ' to "d", 'ধ' to "dh", 'ন' to "n",
+                'প' to "p", 'ফ' to "f", 'ব' to "b", 'ভ' to "bh", 'ম' to "m",
+                'য' to "j", 'র' to "r", 'ল' to "l", 'শ' to "sh", 'ষ' to "sh", 'স' to "s",
+                'হ' to "h", 'ড়' to "r", 'ড়' to "r", 'ঢ়' to "rh", 'ঢ়' to "rh", 'য়' to "y", 'য়' to "y",
+                'ৎ' to "t", 'ং' to "ng", 'ঃ' to "h", 'ঁ' to ""
+            )
+            val sb = StringBuilder(raw.length * 2)
+            for (ch in raw.lowercase()) {
+                val mapped = map[ch]
+                if (mapped != null) {
+                    sb.append(mapped)
+                } else if (ch in 'a'..'z' || ch in '0'..'9') {
+                    sb.append(ch)
+                }
+            }
+            // Collapse consonant/vowel quirks so "rahul" == "rahul", "jahid" ~ "zahid", "shakil" ~ "sakil", "tanim" ~ "tanim"
+            return sb.toString()
+                .replace("ph", "f")
+                .replace("bh", "v")
+                .replace("sh", "s")
+                .replace("ch", "c")
+                .replace("kh", "k")
+                .replace("gh", "g")
+                .replace("th", "t")
+                .replace("dh", "d")
+                .replace("jh", "z")
+                .replace("z", "j")
+                .replace("v", "b")
+                .replace("w", "o")
+                .replace("y", "i")
+                .replace(Regex("""([a-z])\1+"""), "$1")
+                .replace(Regex("""[aeiou]"""), "")
         }
     }
 }

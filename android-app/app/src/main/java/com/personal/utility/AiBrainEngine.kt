@@ -188,16 +188,28 @@ object AiBrainEngine {
         targetName: String,
         instructionText: String,
         desiredStyle: String,
-        starterHint: String
+        starterHint: String,
+        honorific: String = "",
+        customNickname: String = ""
     ): String {
-        val cleanName = targetName.takeIf { it.isNotBlank() && !it.startsWith("+") }.orEmpty()
+        val cleanName = targetName.takeIf { it.isNotBlank() && !it.startsWith("+") && it != "Friend" }.orEmpty()
         val greetingLead = starterHint.trim().ifBlank { "হাই" }
         val styleNote = toneInstruction(desiredStyle.ifBlank { settings.assistantTone })
+        val effHonorific = honorific.ifBlank {
+            when (desiredStyle) {
+                "flirt" -> "তুমি"
+                "formal" -> "স্যার"
+                "polite" -> "আপনি"
+                else -> "তুমি"
+            }
+        }
+        val nick = customNickname.trim()
 
-        if (geminiKeys.isNotEmpty() || settings.openRouterKey.isNotBlank()) {
+        if (!settings.zeroTokenMode && (geminiKeys.isNotEmpty() || settings.openRouterKey.isNotBlank())) {
             val sys = listOf(
                 "You are messaging $targetName on WhatsApp acting directly as a charming human (${settings.ownerName}).",
                 "Tone: $styleNote",
+                "MANDATORY ADDRESS: Use \"$effHonorific\"${if (nick.isNotBlank()) " and affectionately call them \"$nick\"" else ""}. NEVER call peers \"স্যার\".",
                 "Owner's exact command: $instructionText",
                 if (starterHint.isNotBlank()) "MUST open with or include: \"$starterHint\"" else "",
                 "Write ONLY 1 natural, human WhatsApp opening message in Bangla/Banglish (1-2 lines). No markdown, no quotes, no explanation."
@@ -210,13 +222,28 @@ object AiBrainEngine {
             if (cleaned.isNotBlank() && cleaned.length <= 320) return cleaned
         }
 
-        val namePrefix = if (cleanName.isNotEmpty()) " $cleanName" else ""
+        val callName = when {
+            nick.isNotBlank() -> " $nick"
+            cleanName.isNotEmpty() -> " $cleanName"
+            else -> ""
+        }
         return when (desiredStyle) {
-            "flirt" -> "$greetingLead$namePrefix! 😉 হঠাৎ তোমার কথা মনে পড়লো—কেমন আছো আজকে? ব্যস্ত না থাকলে একটু গল্প করি? ✨"
-            "debate" -> "$greetingLead$namePrefix! কেমন আছো? একটা সিরিয়াস বিষয়ে তোমার যুক্তি শুনতে চাচ্ছিলাম—সময় হবে একটু? 🤔"
-            "polite" -> "$greetingLead$namePrefix, কেমন আছেন? আশা করি ভালো আছেন! একটু কথা বলা যাবে? 😊"
-            "formal" -> "$greetingLead$namePrefix, আসসালামু আলাইকুম। একটি প্রয়োজনীয় বিষয়ে আপনার সাথে সংক্ষেপে কথা বলতে চাচ্ছিলাম।"
-            else -> if (starterHint.isNotBlank()) "$greetingLead$namePrefix! কেমন আছো? ✨" else "হাই$namePrefix! কেমন আছো? অনেকদিন পর নক দিলাম 😊"
+            "flirt" -> when (effHonorific) {
+                "তুই" -> "$greetingLead$callName! 😉 হঠাৎ তোর কথা মনে পড়ে গেল—কেমন আছিস আজকে? ব্যস্ত না থাকলে একটু গল্প কর ✨"
+                else -> "$greetingLead$callName! 😉 হঠাৎ তোমার কথা মনে পড়লো—কেমন আছো আজকে? ব্যস্ত না থাকলে একটু গল্প করি? ✨"
+            }
+            "debate" -> when (effHonorific) {
+                "তুই" -> "$greetingLead$callName! কেমন আছিস? একটা সিরিয়াস বিষয়ে তোর যুক্তি শুনতে চাচ্ছিলাম—সময় হবে একটু? 🤔"
+                "আপনি", "স্যার" -> "$greetingLead$callName! কেমন আছেন? একটি বিষয় নিয়ে আপনার যৌক্তিক মতামত জানতে চাচ্ছিলাম—সময় হবে কি? 🤔"
+                else -> "$greetingLead$callName! কেমন আছো? একটা সিরিয়াস বিষয়ে তোমার যুক্তি শুনতে চাচ্ছিলাম—সময় হবে একটু? 🤔"
+            }
+            "polite" -> "$greetingLead$callName, কেমন আছেন? আশা করি ভালো আছেন! একটু কথা বলা যাবে? 😊"
+            "formal" -> "$greetingLead$callName, আসসালামু আলাইকুম। একটি প্রয়োজনীয় বিষয়ে আপনার সাথে সংক্ষেপে কথা বলতে চাচ্ছিলাম।"
+            else -> when (effHonorific) {
+                "তুই" -> if (starterHint.isNotBlank()) "$greetingLead$callName! কেমন আছিস? ✨" else "কিরে$callName! কেমন আছিস? অনেকদিন পর নক দিলাম 😊"
+                "আপনি", "স্যার", "আপু" -> if (starterHint.isNotBlank()) "$greetingLead$callName! কেমন আছেন? ✨" else "হ্যালো$callName, কেমন আছেন? আশা করি ভালো আছেন 😊"
+                else -> if (starterHint.isNotBlank()) "$greetingLead$callName! কেমন আছো? ✨" else "হাই$callName! কেমন আছো? অনেকদিন পর নক দিলাম 😊"
+            }
         }
     }
 
@@ -228,6 +255,7 @@ object AiBrainEngine {
         savedContactsSummary: String,
         contextGroupJid: String = ""
     ): JSONObject? {
+        if (settings.zeroTokenMode) return null
         if (geminiKeys.isEmpty() && settings.openRouterKey.isBlank()) return null
         val sys = """
 You are the Universal Command Planner for WaNexus WhatsApp Bot. The owner writes commands primarily in Bengali (1st priority) or English (2nd priority).
@@ -235,15 +263,17 @@ Translate the owner's natural instruction into a STRICT JSON object with:
 {
   "actions": [
     {
-      "type": "save_contact|send_dm|knock_all|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|toggle_feature|set_tone|set_model|set_limit|set_cooldown|clear_pause|reply_only",
+      "type": "save_contact|send_dm|knock_all|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|set_tone|set_model|set_limit|set_cooldown|clear_pause|reply_only",
       "phone": "digits if any",
       "name": "person/contact name if any",
       "message": "exact text to send if send_dm or knock_all",
       "style": "flirt|debate|polite|formal|sharp|long_engage|hold_wait|mute_ai|normal",
+      "honorific": "তুই|তুমি|আপনি|স্যার|ভাই|আপু|বোন",
+      "nickname": "optional pet name e.g. জান সোনা পাখি ময়না",
       "rule": "ongoing behavioral rule or instruction",
       "groupTarget": "group JID or #number or name or 'ALL'",
       "excludeOthers": true or false,
-      "feature": "master|autoreply|groupai|reactions|story|antilink|antisticker|antibad|typing|takeover|strictadmin",
+      "feature": "master|autoreply|groupai|reactions|story|antilink|antisticker|antibad|typing|takeover|strictadmin|skills|voiceread|zerotoken",
       "enabled": true or false,
       "value": "optional string/number (e.g. delete/warn/kick/smart_blend/active_chat/mention_only/minutes/seconds)",
       "starter": "opening word e.g. হাই"
@@ -271,9 +301,18 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
         analysis: ConversationAnalysis? = null,
         matchedSkills: List<SkillRecord> = emptyList()
     ): DmAiResult {
-        val prevAssistant = turns.filter { it.role == "assistant" }.takeLast(5).map { it.text }
+        val prevAssistant = turns.filter { it.role == "assistant" || it.role == "owner" }.takeLast(5).map { it.text }
         val timeLapse = buildTimeLapse(turns)
         val hasMemory = turns.isNotEmpty()
+
+        // 100% Zero-Token Mode short-circuit: zero external AI API calls
+        if (settings.zeroTokenMode || (geminiKeys.isEmpty() && settings.openRouterKey.isBlank())) {
+            return DmAiResult(
+                replyText = offlineDmFallback(contactName, incomingText, settings, timeLapse, prevAssistant, policy, isStoryReply, analysis, matchedSkills),
+                reactionEmoji = pickOfflineReaction(incomingText, settings.reactionsEnabled),
+                providerUsed = "zero_token_algo"
+            )
+        }
 
         val identityRule = if (hasMemory) {
             "IDENTITY & MEMORY VERIFICATION: You ALREADY KNOW \"$contactName\" from the recent messages below. Reply with full continuity."
@@ -291,8 +330,9 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
         }
         val honorificDirective = if (analysis != null) {
             listOf(
-                "ALGORITHM CONTEXT CLASSIFICATION: Category=\"${analysis.category}\" | Mandatory Address/Honorific=\"${analysis.honorific}\" | Mood=\"${analysis.moodTags}\"",
-                "HONORIFIC RULE (STRICT): Always address $contactName naturally using \"${analysis.honorific}\" (e.g., if 'স্যার' keep formal/respectful sir style; if 'ভাই' speak like friendly peer brother; if 'আপু' address respectfully as Apu; if 'বোন' show caring brotherly respect as Bon; if 'তুমি' keep warm/playful closeness).",
+                "ALGORITHM CONTEXT CLASSIFICATION: Category=\"${analysis.category}\" | Mandatory Address/Honorific=\"${analysis.honorific}\" | MirrorSource=\"${analysis.mirrorSource}\" | Mood=\"${analysis.moodTags}\"",
+                "HONORIFIC & MIRRORING RULE (STRICT): Always mirror the exact pronoun/address tier \"${analysis.honorific}\" (if 'তুই' use তুই/তোর/আছিস; if 'তুমি' use তুমি/তোমার/আছো; if 'আপনি' use আপনি/আপনার/আছেন; if 'স্যার' keep formal respect; if 'ভাই' use friendly ভাই; if 'আপু' address respectfully as আপু; if 'বোন' care as বোন). NEVER use 'স্যার' unless mandatory address IS 'স্যার'.",
+                if (analysis.customNickname.isNotBlank()) "OWNER CUSTOM PET-NAME (MUST MIRROR NATURALLY): Call them \"${analysis.customNickname}\" affectionately!" else "",
                 if (analysis.dialectHint.isNotBlank()) "REGIONAL DIALECT HINT: ${analysis.dialectHint}" else "",
                 if (analysis.memorySummary.isNotBlank()) "LONGITUDINAL MEMORY SUMMARY: ${analysis.memorySummary}" else ""
             ).filter { it.isNotBlank() }.joinToString("\n")
@@ -302,7 +342,7 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
                 val who = if (it.role == "user") contactName else settings.ownerName
                 "$who: ${it.text}"
             }
-        } else "" 
+        } else ""
 
         val policyDirective = when (policy?.mode) {
             "long_engage" -> "SPECIAL DIRECTIVE (LONG ENGAGE): Keep $contactName engaged in an enjoyable, longer chat${if (policy.note.isNotBlank()) " (Instruction: ${policy.note})" else ""}. Ask 1 inviting follow-up question."
@@ -363,9 +403,9 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
         }
 
         return DmAiResult(
-            replyText = offlineDmFallback(contactName, incomingText, settings, timeLapse, prevAssistant, policy, isStoryReply, analysis),
+            replyText = offlineDmFallback(contactName, incomingText, settings, timeLapse, prevAssistant, policy, isStoryReply, analysis, matchedSkills),
             reactionEmoji = pickOfflineReaction(incomingText, settings.reactionsEnabled),
-            providerUsed = "offline_smart"
+            providerUsed = "zero_token_algo"
         )
     }
 
@@ -403,8 +443,24 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
             )
         }
 
-        val prevReplies = turns.filter { it.role == "assistant" }.takeLast(6).map { it.text }
+        val prevReplies = turns.filter { it.role == "assistant" || it.role == "owner" }.takeLast(6).map { it.text }
         val timeLapse = buildTimeLapse(turns)
+
+        if (settings.zeroTokenMode || (geminiKeys.isEmpty() && settings.openRouterKey.isBlank())) {
+            if (isDirectlyAddressed || (canTextReply && mode != "mention_only")) {
+                val smartReply = offlineGroupFallback(senderName, incomingText, prevReplies, effectiveGroupRule, timeLapse, preferredTone, memberHonorific, matchedSkills)
+                val react = pickOfflineReaction(incomingText, settings.reactionsEnabled)
+                return GroupAiResult(
+                    action = if (react.isNotEmpty()) "reply_and_react" else "reply",
+                    replyText = smartReply,
+                    reactionEmoji = react,
+                    shouldQuote = true,
+                    providerUsed = "zero_token_algo"
+                )
+            }
+            return GroupAiResult("silent", "", "", false, "zero_token_algo")
+        }
+
         val ownerLabel = if (settings.ownerName.equals("Sir", true)) "আমি" else settings.ownerName
         val effectiveTone = preferredTone.ifBlank { settings.assistantTone }
         val groupSkillsDirective = if (matchedSkills.isNotEmpty()) {
@@ -458,23 +514,40 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
         }
 
         if (isDirectlyAddressed || (canTextReply && mode != "mention_only")) {
-            val smartReply = offlineGroupFallback(senderName, incomingText, prevReplies, effectiveGroupRule, timeLapse, preferredTone, memberHonorific)
+            val smartReply = offlineGroupFallback(senderName, incomingText, prevReplies, effectiveGroupRule, timeLapse, preferredTone, memberHonorific, matchedSkills)
             val react = pickOfflineReaction(incomingText, settings.reactionsEnabled)
             return GroupAiResult(
                 action = if (react.isNotEmpty()) "reply_and_react" else "reply",
                 replyText = smartReply,
                 reactionEmoji = react,
                 shouldQuote = true,
-                providerUsed = "offline_smart"
+                providerUsed = "zero_token_algo"
             )
         }
-        return GroupAiResult("silent", "", "", false, "offline_smart")
+        return GroupAiResult("silent", "", "", false, "zero_token_algo")
     }
 
     fun askDirectAi(settings: BotSettings, geminiKeys: List<String>, prompt: String): String {
-        val sys = "You are a concise, helpful assistant inside WhatsApp. Answer clearly in the user's language in short WhatsApp-friendly paragraphs."
-        val (raw, _) = callAiWithFailover(geminiKeys, settings.openRouterKey, settings.geminiModel, sys, prompt, expectJson = false)
-        return raw.ifBlank { "AI API Key কাজ করেনি বা কনফিগার করা নেই (Live Log দেখুন)। Offline Smart উত্তর:\n" + offlineDmFallback("Sir", prompt, settings, buildTimeLapse(emptyList()), emptyList(), null, false) }
+        if (!settings.zeroTokenMode && (geminiKeys.isNotEmpty() || settings.openRouterKey.isNotBlank())) {
+            val sys = "You are a concise, helpful assistant inside WhatsApp. Answer clearly in the user's language in short WhatsApp-friendly paragraphs."
+            val (raw, _) = callAiWithFailover(geminiKeys, settings.openRouterKey, settings.geminiModel, sys, prompt, expectJson = false)
+            if (raw.isNotBlank()) return raw
+        }
+        val modeNote = if (settings.zeroTokenMode) "⚡ *0-Token Offline Engine* (API খরচ: ০):" else "ℹ️ AI API পাওয়া যায়নি — *Offline Smart Engine*:"
+        val pseudoAnalysis = ConversationAnalysis(
+            phoneKey = "",
+            category = "public_friendly",
+            honorific = "আপনি",
+            recommendedTone = "warm_polite",
+            detectedDialect = "Standard",
+            dialectHint = "",
+            moodTags = "0-Token",
+            memorySummary = "",
+            recalledOlderTurns = emptyList(),
+            urgentNoteSummary = "",
+            confidenceLabel = "public_friendly | আপনি"
+        )
+        return "$modeNote\n" + offlineDmFallback("", prompt, settings, buildTimeLapse(emptyList()), emptyList(), null, false, pseudoAnalysis)
     }
 
     fun transcribeAudioWithGemini(
@@ -740,151 +813,480 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
         prevReplies: List<String>,
         policy: ContactPolicy?,
         isStoryReply: Boolean,
-        analysis: ConversationAnalysis? = null
+        analysis: ConversationAnalysis? = null,
+        matchedSkills: List<SkillRecord> = emptyList()
     ): String {
         val lower = incomingText.lowercase()
         val prevLower = prevReplies.map { it.lowercase().trim() }.toSet()
-        val who = if (contactName.isNotBlank() && !contactName.startsWith("+") && contactName != "Friend") "$contactName, " else ""
         fun pick(list: List<String>): String? = list.firstOrNull { it.lowercase().trim() !in prevLower }
 
+        val cleanContact = contactName.takeIf { it.isNotBlank() && !it.startsWith("+") && it != "Friend" }.orEmpty()
+        val honorific = analysis?.honorific?.ifBlank { "আপনি" } ?: "আপনি"
+        val category = analysis?.category.orEmpty()
+        val petName = analysis?.customNickname?.trim().orEmpty()
+        val intent = analysis?.intentTag.orEmpty()
+        val ownerLabel = if (settings.ownerName.equals("Sir", true)) "উনি" else settings.ownerName
+
+        // Exact form of address: custom pet-name (e.g. "জান সোনা পাখি ময়না") > contact name + relational tag > plain honorific
+        val addressTag = when {
+            petName.isNotBlank() -> petName
+            honorific == "স্যার" -> "স্যার"
+            honorific == "আপু" -> if (cleanContact.isNotEmpty() && !cleanContact.contains("আপু")) "$cleanContact আপু" else "আপু"
+            honorific == "বোন" -> if (cleanContact.isNotEmpty() && !cleanContact.contains("বোন")) "$cleanContact বোন" else "বোন"
+            honorific == "ভাই" -> if (cleanContact.isNotEmpty() && !cleanContact.contains("ভাই")) "$cleanContact ভাই" else "ভাই"
+            else -> cleanContact
+        }
+        val callPrefix = if (addressTag.isNotEmpty()) "$addressTag, " else ""
+        val callSuffix = if (addressTag.isNotEmpty()) " $addressTag" else ""
+
+        // Extract memory & dialect touches (zero-token contextual awareness)
+        val recallSnippet = analysis?.recalledOlderTurns?.lastOrNull()?.text
+            ?.replace(Regex("""\s+"""), " ")?.trim()?.take(42).orEmpty()
+        val dialectHint = analysis?.dialectHint.orEmpty()
+        val skillHint = matchedSkills.firstOrNull { it.skillKey != "builtin_bangla_64_dialect_skill" }
+            ?.description?.trim()?.take(65).orEmpty()
+
+        val cleanMediaBody = incomingText
+            .replace(Regex("""\[Replying to "[^"]+"\]\s*"""), "")
+            .trim()
+        val quotedTarget = Regex("""\[Replying to "([^"]+)"\]""").find(incomingText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val mediaCaption = Regex("""Caption:\s*"([^"]+)"""").find(incomingText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val videoSpoken = Regex("""Spoken Audio:\s*"([^"]+)"""").find(incomingText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val visionDesc = Regex("""Vision:\s*([^\]]+?)(?:\s*Caption:|])""").find(incomingText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+
+        // Strict Pronoun Grammar Helpers:
+        // Tier 1: তুই (Peer/Tui)
+        // Tier 2: তুমি (Flirt / Close Tumi)
+        // Tier 3: আপনি / স্যার / আপু / ভাই / বোন (Respectful / Official / Client)
+        val isTui = honorific == "তুই"
+        val isTumi = honorific == "তুমি" || honorific == "বোন"
+        val isSir = honorific == "স্যার" || category == "official"
+
         if (isStoryReply) {
-            pick(listOf(
-                "${who}স্ট্যাটাসটা দারুণ হয়েছে তো! ✨👀",
-                "${who}বাহ, বেশ সুন্দর পোস্ট দিয়েছেন তো! 😌✨",
-                "স্ট্যাটাস দেখে ভালো লাগলো ${who.trimEnd(',', ' ')} 🔥"
-            ))?.let { return it }
+            val isPhotoStory = incomingText.contains("[Story Photo")
+            val isVideoStory = incomingText.contains("[Story Video")
+            val isAudioStory = incomingText.contains("[Story (Voice Note")
+            val storySnippet = when {
+                videoSpoken.isNotBlank() -> videoSpoken.take(45)
+                visionDesc.isNotBlank() -> visionDesc.take(45)
+                mediaCaption.isNotBlank() -> mediaCaption.take(45)
+                else -> ""
+            }
+            val storyTag = if (storySnippet.isNotBlank()) " (\"$storySnippet\")" else ""
+            when (honorific) {
+                "তুই" -> {
+                    val pool = when {
+                        isVideoStory -> listOf(
+                            "${callPrefix}তোর ভিডিও স্ট্যাটাসটা জব্বর হইছে রে$storyTag! 🔥🎬",
+                            "আরে$callSuffix, চমৎকার ভিডিও স্টোরি দিছিস তো$storyTag! 😎✨"
+                        )
+                        isPhotoStory -> listOf(
+                            "${callPrefix}তোর ছবির স্ট্যাটাসটা দারুণ লাগল রে$storyTag! 📸🔥",
+                            "ওহ$callSuffix, ছবিটা চমৎকার আসছে তো স্টোরিতে$storyTag! 😎"
+                        )
+                        isAudioStory -> listOf(
+                            "${callPrefix}তোর স্টোরির ভয়েসটা দারুণ হইছে রে$storyTag! 🎧🔥",
+                            "আরে$callSuffix, অডিও স্টোরিটা জমে গেছে তো!"
+                        )
+                        else -> listOf(
+                            "${callPrefix}তোর স্ট্যাটাসটা জব্বর হইছে রে$storyTag! 🔥👀",
+                            "আরে$callSuffix, দারুণ স্টোরি দিছিস তো! 😎✨"
+                        )
+                    }
+                    pick(pool)?.let { return it }
+                }
+                "তুমি" -> {
+                    val pool = when {
+                        isVideoStory -> listOf(
+                            "${callPrefix}তোমার ভিডিও স্ট্যাটাসটা খুব সুন্দর হয়েছে$storyTag! 🎬✨",
+                            "স্টোরির ভিডিওটা দেখে মনটা ভালো হয়ে গেল$callSuffix 😉✨"
+                        )
+                        isPhotoStory -> listOf(
+                            "${callPrefix}তোমার স্টোরির ছবিটা অসাধারণ হয়েছে$storyTag! 📸✨",
+                            "বাহ$callSuffix, ছবিটা ভীষণ সুন্দর লাগছে তো স্ট্যাটাসে 😌✨"
+                        )
+                        else -> listOf(
+                            "${callPrefix}তোমার স্ট্যাটাসটা খুব সুন্দর হয়েছে$storyTag! ✨😌",
+                            "স্ট্যাটাসটা দেখে মনটা ভালো হয়ে গেল$callSuffix 😉✨"
+                        )
+                    }
+                    pick(pool)?.let { return it }
+                }
+                else -> {
+                    val pool = when {
+                        isVideoStory -> listOf(
+                            "${callPrefix}আপনার ভিডিও স্ট্যাটাসটি বেশ সুন্দর হয়েছে$storyTag! 🎬✨",
+                            "${callPrefix}চমৎকার ভিডিও স্টোরি দিয়েছেন তো! 😌✨"
+                        )
+                        isPhotoStory -> listOf(
+                            "${callPrefix}আপনার স্টোরির ছবিটি বেশ সুন্দর হয়েছে$storyTag! 📸✨",
+                            "${callPrefix}বাহ, দারুণ ছবি পোস্ট করেছেন স্ট্যাটাসে! ✨👀"
+                        )
+                        else -> listOf(
+                            "${callPrefix}স্ট্যাটাসটা দারুণ হয়েছে তো$storyTag! ✨👀",
+                            "${callPrefix}বাহ, বেশ সুন্দর পোস্ট দিয়েছেন তো! 😌✨"
+                        )
+                    }
+                    pick(pool)?.let { return it }
+                }
+            }
         }
 
-        val honorific = analysis?.honorific.orEmpty()
-        val category = analysis?.category.orEmpty()
-
-        if (policy?.mode == "flirt" || (policy?.mode.isNullOrBlank() && category == "flirt")) {
-            if (Regex("(কেমন আছ|কি কর|hi+|hello+|হাই|হ্যালো|ভালো)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-                pick(listOf(
-                    "তোমার মেসেজ আসার পর থেকেই তো দিনটা আরও সুন্দর লাগছে 😉 তুমি কেমন আছো আজকে? ✨",
-                    "হুম, তুমি নক দিয়েছো মানেই এখন গল্পটা জমবে 😌 কী করছো বলো তো?",
-                    "ভালোই আছি, তবে তোমার সাথে একটু কথা বললে আরও ফ্রেশ লাগবে 🤭✨"
+        // 1. Voice Note metadata guidance if audio STT unavailable
+        if (intent == "voice_meta" || (incomingText.contains("[Voice Note") && !incomingText.contains("Transcript:"))) {
+            when {
+                isTui -> pick(listOf(
+                    "${callPrefix}তোর ভয়েস নোটটা পাইছি, তবে এখন শোনা যাচ্ছে না—কথাটা একটু টেক্সট করে দে না? 🎧",
+                    "আরে$callSuffix, অডিও প্লে করতে পারছি না রে—দরকারি কথাটা একটু লিখে পাঠা তো!"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "${callPrefix}তোমার ভয়েস নোটটা পেলাম, তবে এখন শোনা যাচ্ছে না—মূল কথাটা একটু টেক্সট করে দেবে? 🎧✨",
+                    "${callPrefix}এই মুহূর্তে ভয়েস শুনতে পারছি না গো, জরুরি হলে ছোট্ট করে লিখে পাঠাও না 😊"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "${callPrefix}আপনার ভয়েস নোটটি পেয়েছি, তবে এই মুহূর্তে অডিও শোনা সম্ভব হচ্ছে না—মূল বিষয়টি একটু টেক্সট করে দিলে সুবিধা হয়।",
+                    "${callPrefix}ভয়েস নোট এসেছে দেখলাম; এখন শুনতে পারছি না বলে দুঃখিত—দয়া করে সংক্ষেপে লিখে জানাবেন।"
                 ))?.let { return it }
             }
-            pick(listOf(
-                "ইশ, কথাটা এত মিষ্টি করে বললে যে না হেসে পারা গেল না 😉✨ আর বলো, আমাকে মিস করছো নাকি?",
-                "${who}তোমার এই দুষ্টুমি ভরা কথাগুলো কিন্তু বেশ লাগে আমার 😌 তারপর কী খবর বলো?",
-                "আচ্ছা সত্যি করে বলো তো, সবার সাথেই এত সুন্দর করে কথা বলো নাকি স্পেশাল কেউ আছে? 🤭✨"
-            ))?.let { return it }
         }
 
+        // 1b. Incoming Photo / Video / Document Reader Fallback (when no text question/rule overrides)
+        if (cleanMediaBody.startsWith("[Photo ") || cleanMediaBody.startsWith("[Video ") || cleanMediaBody.startsWith("[GIF ") || cleanMediaBody.startsWith("[Document:")) {
+            val isScreenshot = cleanMediaBody.contains("screenshot_or_document")
+            val isVideo = cleanMediaBody.startsWith("[Video ") || cleanMediaBody.startsWith("[GIF ")
+            val isDoc = cleanMediaBody.startsWith("[Document:")
+            val docName = Regex("""\[Document:\s*"([^"]+)"""").find(cleanMediaBody)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val detailHit = when {
+                videoSpoken.isNotBlank() -> " (ভিডিওতে বলা কথা: \"$videoSpoken\")"
+                visionDesc.isNotBlank() -> " ($visionDesc)"
+                mediaCaption.isNotBlank() -> " (\"$mediaCaption\")"
+                else -> ""
+            }
+            when {
+                isTui -> {
+                    val pool = when {
+                        isDoc -> listOf("${callPrefix}\"$docName\" ফাইলটা পাইছি রে—$ownerLabel দেখে নিচ্ছে 👍")
+                        isScreenshot -> listOf("${callPrefix}তোর স্ক্রিনশট/ডকুমেন্ট ছবিটা দেখলাম$detailHit—বিষয়টা কী নিয়ে একটু লিখে দে তো?")
+                        isVideo -> listOf("${callPrefix}তোর ভিডিওটা পাইছি$detailHit—$ownerLabel কাজ সেরে দেখে নেবে 🎬👍")
+                        else -> listOf("${callPrefix}তোর পাঠানো ছবিটা দেখলাম$detailHit 📸—কিছু বলার থাকলে লিখে দে রে!")
+                    }
+                    pick(pool)?.let { return it }
+                }
+                isTumi -> {
+                    val pool = when {
+                        isDoc -> listOf("${callPrefix}\"$docName\" ডকুমেন্টটা পেলাম—$ownerLabel দেখে আপডেট দেবেন 👍")
+                        isScreenshot -> listOf("${callPrefix}তোমার পাঠানো স্ক্রিনশট/ছবিটা পেলাম$detailHit—মূল বিষয়টা একটু লিখে দেবে? 😊")
+                        isVideo -> listOf("${callPrefix}তোমার ভিডিওটা পেলাম$detailHit 🎬—ফ্রি হয়েই দেখে রিপ্লাই দিচ্ছি।")
+                        else -> listOf("${callPrefix}তোমার পাঠানো ছবিটা দেখলাম$detailHit 📸✨ কিছু বলার থাকলে বলো?")
+                    }
+                    pick(pool)?.let { return it }
+                }
+                else -> {
+                    val pool = when {
+                        isDoc -> listOf("${callPrefix}\"$docName\" ডকুমেন্টটি পেয়েছি। $ownerLabel বিষয়টি দেখে শীঘ্রই আপডেট দেবেন 👍")
+                        isScreenshot -> listOf("${callPrefix}আপনার পাঠানো স্ক্রিনশট/ছবিটি পেয়েছি$detailHit। কোনো নির্দিষ্ট প্রশ্ন বা বিষয় থাকলে সংক্ষেপে লিখে রাখুন—$ownerLabel দেখে উত্তর দেবেন।")
+                        isVideo -> listOf("${callPrefix}আপনার ভিডিওটি পেয়েছি$detailHit 🎬। $ownerLabel কাজ শেষে দেখে রেসপন্স করবেন 👍")
+                        else -> listOf("${callPrefix}আপনার পাঠানো ছবিটি পেয়েছি$detailHit 📸। এর বিষয়ে কিছু জানার থাকলে লিখে রাখুন, $ownerLabel দেখে জানাবেন।")
+                    }
+                    pick(pool)?.let { return it }
+                }
+            }
+        }
+
+        // Keep quote reference visible for general text replies if user quoted a specific earlier message
+        val quotedNote = if (quotedTarget.isNotBlank() && !quotedTarget.startsWith("[Quoted")) {
+            " (\"${quotedTarget.take(28)}\" প্রসঙ্গে)"
+        } else ""
+
+        // 2. Owner Hard Boundaries (টাকা ধার / বিনিয়োগ / ফ্ল্যাট)
+        if (intent == "boundary_money_flat" || Regex("""(টাকা|ধার|লোন|loan|tk|invest|বিনিয়োগ|ফ্ল্যাট|বাসা ভাড়া|রুম ভাড়া|মেস)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            when {
+                isTui -> pick(listOf(
+                    "${callPrefix}দোস্ত, টাকা ধার বা বাসা-ফ্ল্যাটের ব্যাপারে আমি/উনি কোনো কাজ করি না রে—অন্য কোথাও দেখে নে 👍",
+                    "সরি$callSuffix, এই আর্থিক বা ফ্ল্যাট সংক্রান্ত ঝামেলায় যাওয়া সম্ভব না।"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "${callPrefix}সরি, টাকা ধার বা বাসা-ফ্ল্যাটের ব্যাপারে $ownerLabel কোনো কাজ করেন না—কিছু মনে কোরো না প্লিজ।",
+                    "আসলে আমাদের পলিসি অনুযায়ী এই ধরনের আর্থিক বা রুম/ফ্ল্যাট সংক্রান্ত অনুরোধ নেওয়া হয় না$callSuffix।"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "${callPrefix}দুঃখিত, $ownerLabel টাকা ধার, অজানা বিনিয়োগ বা বাসা/রুম ভাড়ার বিষয়ে কোনো কাজ করেন না। এ ব্যাপারে সরাসরি ওনাকে জানালেও একই উত্তর পাবেন।",
+                    "আসলে $ownerLabel-এর পলিসি অনুযায়ী এই ধরনের আর্থিক বা বাসা-ভাড়া সংক্রান্ত অনুরোধ নেওয়া হয় না। আশা করি বিষয়টি বুঝবেন।"
+                ))?.let { return it }
+            }
+        }
+
+        // 3. Flirt / Romantic Mode (explicit policy OR detected close flirt + তুমি/তুই + petName)
+        if (policy?.mode == "flirt" || (policy?.mode.isNullOrBlank() && category == "flirt")) {
+            val isGreetOrHowAreYou = intent == "greeting" || intent == "salam" ||
+                Regex("""(কেমন আছ|কি কর|hi+|hello+|হাই|হ্যালো|ভালো|সালাম)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+            if (isTui) {
+                if (isGreetOrHowAreYou) {
+                    pick(listOf(
+                        "আরে$callSuffix! তোর মেসেজ পাওয়ার পর থেকেই মেজাজটা ফুরফুরে হয়ে গেল 😉 তুই কেমন আছিস আজকে? ✨",
+                        "কিরে$callSuffix, নক দিলি মানেই তো আজকে গল্প জমবে 😌 কী করিস এখন?"
+                    ))?.let { return it }
+                }
+                pick(listOf(
+                    "ইশ$callSuffix, তুই এত দুষ্টু মিষ্টি কথা কই থেকে শিখিস বল তো? 😉✨",
+                    "${callPrefix}তোর কথাগুলো শুনলে না হেসে থাকা যায় না 😌 আর বল, আমায় মিস করছিস নাকি?"
+                ))?.let { return it }
+            } else {
+                if (isGreetOrHowAreYou) {
+                    pick(listOf(
+                        "${callPrefix}তোমার মেসেজ আসার পর থেকেই তো দিনটা আরও সুন্দর লাগছে 😉 তুমি কেমন আছো আজকে? ✨",
+                        "হুম$callSuffix, তুমি নক দিয়েছো মানেই এখন গল্পটা জমবে 😌 কী করছো বলো তো?",
+                        "${callPrefix}ভালোই আছি, তবে তোমার সাথে একটু কথা বললে আরও ফ্রেশ লাগবে 🤭✨"
+                    ))?.let { return it }
+                }
+                if (intent == "emotion_hurt") {
+                    pick(listOf(
+                        "${callPrefix}একদম মন খারাপ বা অভিমান কোরো না তো প্লিজ 🫂 তোমার মন ভালো করার দায়িত্ব আমার, কী হয়েছে বলো?",
+                        "ইশ$callSuffix, তুমি মন খারাপ করে থাকলে ভালো লাগে নাকি? 😌 একটু হাসো দেখি, আমি তো আছি!"
+                    ))?.let { return it }
+                }
+                pick(listOf(
+                    "ইশ$callSuffix, কথাটা এত মিষ্টি করে বললে যে না হেসে পারা গেল না 😉✨ আর বলো, আমাকে মিস করছো নাকি?",
+                    "${callPrefix}তোমার এই দুষ্টুমি ভরা কথাগুলো কিন্তু বেশ লাগে আমার 😌 তারপর কী খবর বলো?",
+                    "আচ্ছা সত্যি করে বলো তো$callSuffix, এত সুন্দর করে কথা বলো কীভাবে তুমি? 🤭✨"
+                ))?.let { return it }
+            }
+        }
+
+        // 4. Debate / Logical Mode
         if (policy?.mode == "debate" || (policy?.mode.isNullOrBlank() && category == "debate_logic")) {
-            pick(listOf(
-                "${who}তোমার কথাটার একদিক ঠিক মানছি, কিন্তু মূল যুক্তিটা দেখো—বাস্তব প্রমাণ ছাড়া শুধু ধারণায় তো সিদ্ধান্ত হয় না! তোমার আসল পয়েন্ট কী? 🤔",
-                "আচ্ছা ${who.trimEnd(',', ' ')}, বিষয়টা এভাবে না দেখে উল্টো দিক থেকে ভাবো তো—যদি তাই হতো, তাহলে এত সমস্যা থাকতো না। এর উত্তর কী দেবে? 😎",
-                "ভালো লজিক দিয়েছো, কিন্তু ডেটা আর বাস্তব পরিস্থিতি কিন্তু ভিন্ন কথা বলছে। যুক্তি দিয়ে বোঝাও দেখি!"
-            ))?.let { return it }
+            when {
+                isTui -> pick(listOf(
+                    "${callPrefix}তোর কথাটার একদিক মানছি, কিন্তু মূল লজিক দেখ—বাস্তব প্রমাণ ছাড়া শুধু আন্দাজে তো কথা টিকে না! তোর আসল পয়েন্ট কী বল? 🤔",
+                    "আচ্ছা$callSuffix, বিষয়টা উল্টো দিক থেকে ভেবে দেখ তো—যদি তোর কথা ঠিক হতো, তাহলে হিসাবটা মিলতো কীভাবে? 😎",
+                    "লজিকটা ভালো দিছিস, কিন্তু বাস্তব পরিস্থিতি তো উল্টোটা বলে রে! প্রমাণ দিয়ে বোঝা দেখি।"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "${callPrefix}তোমার কথাটার একদিক ঠিক মানছি, কিন্তু মূল যুক্তিটা দেখো—বাস্তব প্রমাণ ছাড়া শুধু ধারণায় তো সিদ্ধান্ত হয় না! তোমার আসল পয়েন্ট কী? 🤔",
+                    "আচ্ছা$callSuffix, বিষয়টা এভাবে না দেখে উল্টো দিক থেকে ভাবো তো—যদি তাই হতো, তাহলে সমীকরণ মিলতো কীভাবে? 😎"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "${callPrefix}আপনার কথাটার একটি দিক ঠিক মানছি, কিন্তু মূল যুক্তিটা দেখুন—বাস্তব প্রমাণ ছাড়া শুধু ধারণায় তো সিদ্ধান্ত হয় না! আপনার মূল পয়েন্ট কী? 🤔",
+                    "${callPrefix}বিষয়টি উল্টো দিক থেকে ভেবে দেখলে কিন্তু হিসাবটা অন্যরকম দাঁড়ায়—আপনার ব্যাখ্যা কী শুনতে চাই 😎"
+                ))?.let { return it }
+            }
         }
 
-        if (honorific == "স্যার" || category == "official" || category == "client_business") {
-            pick(listOf(
-                "জি স্যার, আপনার বার্তাটি গুরুত্বসহকারে নোট করেছি। ${settings.ownerName} কাজটি দেখা মাত্রই আপনাকে অফিশিয়াল আপডেট দেবেন।",
-                "আসসালামু আলাইকুম স্যার। ${settings.ownerName} এই মুহূর্তে একটি প্রজেক্ট নিয়ে ব্যস্ত আছেন—জরুরি বিষয়টি এখানে লিখে রাখলে আমি এখনই পৌঁছে দিচ্ছি।"
-            ))?.let { return it }
+        // 5. True Sir / Formal Official Only (NEVER triggers on random peers)
+        if (isSir || policy?.mode == "formal") {
+            when (intent) {
+                "salam" -> pick(listOf(
+                    "ওয়ালাইকুম আসসালাম স্যার। জি বলুন, কীভাবে সহায়তা করতে পারি? $ownerLabel ব্যস্ত থাকলে কাজের বিষয়টি নোট করে রাখছি।",
+                    "ওয়ালাইকুম আসসালাম স্যার। আপনার বার্তাটি গুরুত্বসহকারে দেখছি—প্রয়োজনীয় বিষয়টি বলুন, আমি $ownerLabel-কে পৌঁছে দিচ্ছি।"
+                ))?.let { return it }
+                "greeting" -> pick(listOf(
+                    "আসসালামু আলাইকুম স্যার। জি ভালো আছি, আপনি কেমন আছেন? $ownerLabel একটু কাজে আছেন—কোনো জরুরি বার্তা থাকলে বলুন।",
+                    "হ্যালো স্যার, আশা করি ভালো আছেন! কাজের বিষয়টি সংক্ষেপে জানালে আমি $ownerLabel-কে এখনই আপডেট দিচ্ছি।"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "জি স্যার, আপনার বার্তাটি গুরুত্বসহকারে নোট করেছি। $ownerLabel কাজটি দেখা মাত্রই আপনাকে অফিশিয়াল আপডেট দেবেন।",
+                    "আসসালামু আলাইকুম স্যার। $ownerLabel এই মুহূর্তে একটি কাজে ব্যস্ত আছেন—জরুরি বিষয়টি এখানে লিখে রাখলে আমি পৌঁছে দিচ্ছি।"
+                ))?.let { return it }
+            }
         }
 
-        if (honorific == "আপু") {
-            pick(listOf(
-                "জি আপু, আপনার মেসেজটি পেয়েছি! ${settings.ownerName} এখন একটু ব্যস্ত আছেন—উনি ফ্রি হয়েই আপনার সাথে কথা বলবেন 😊",
-                "হ্যালো আপু, ভালো আছেন? আপনার কথাটা নোট করে রাখলাম, ${settings.ownerName} দেখা মাত্রই রিপ্লাই দেবেন।"
-            ))?.let { return it }
-        }
-
-        if (honorific == "বোন") {
-            pick(listOf(
-                "হ্যাঁ বোন, কেমন আছো? ভাইয়া এখন একটু কাজের মাঝে আছে—দরকারি কথা থাকলে লিখে রাখো, ফ্রি হয়েই দেখবে 😊",
-                "আরে বোন, বলো কী খবর? কোন দরকার থাকলে বলে রাখো, ${settings.ownerName} একটু পরেই নক দেবে!"
-            ))?.let { return it }
-        }
-
-        if (honorific == "ভাই" && category == "public_friendly") {
-            pick(listOf(
-                "হ্যাঁ ভাই, কেমন আছো? ${settings.ownerName} একটু কাজের চাপে আছে, জরুরি কথা থাকলে বলে রাখো—ফ্রি হলেই নক দেবে 👍",
-                "আরে ভাই! মেসেজ দেখলাম, কাজের কথাটা বলে রাখো—${settings.ownerName} সময়মতো রিপ্লাই দেবে।"
-            ))?.let { return it }
-        }
-
+        // 6. Long-Engage Mode
         if (policy?.mode == "long_engage") {
+            when {
+                isTui -> pick(listOf(
+                    "${callPrefix}শুনতে বেশ ইন্টারেস্টিং লাগছে রে! 😌 পুরা ঘটনাটা খুলে বল তো—তোর আসল মতামত কী?",
+                    "বাহ দারুণ! আমি মন দিয়েই শুনছি$callSuffix—তারপর কী হইলো বল দেখি? ✨"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "${callPrefix}শুনতে বেশ ইন্টারেস্টিং লাগছে তো! 😌 এই ব্যাপারটা নিয়ে আরেকটু বিস্তারিত বলো না—তোমার আসল মতামত শুনতে চাই।",
+                    "${callPrefix}বাহ দারুণ! আমি মন দিয়েই শুনছি—তারপর কী হলো বলো দেখি? ✨"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "${callPrefix}শুনতে বেশ ইন্টারেস্টিং লাগছে তো! 😌 এই ব্যাপারটা নিয়ে আরেকটু বিস্তারিত বলুন না—আপনার আসল মতামত শুনতে চাই।",
+                    "${callPrefix}বাহ দারুণ! আমি মন দিয়েই শুনছি—তারপর কী হলো বলুন দেখি? ✨"
+                ))?.let { return it }
+            }
+        }
+
+        // 7. Salam Intent
+        if (intent == "salam" || Regex("""(assalamu|salam|সালাম|আসসালামু)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            when {
+                isTui -> pick(listOf(
+                    "ওয়ালাইকুম আসসালাম$callSuffix! কিরে, কী অবস্থা তোর? 😊",
+                    "ওয়ালাইকুম আসসালাম রে! বল কী খবর, হঠাৎ নক দিলি? ✨"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "ওয়ালাইকুম আসসালাম$callSuffix! কেমন আছো? বলো কী খবর 😊",
+                    "ওয়ালাইকুম আসসালাম! সব ঠিকঠাক তো$callSuffix? ব্যস্ত না থাকলে কথা বলো ✨"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "ওয়ালাইকুম আসসালাম ${if (addressTag.isNotEmpty()) "$addressTag! " else ""}কেমন আছেন? বলুন, কীভাবে সাহায্য করতে পারি? 😊",
+                    "ওয়ালাইকুম আসসালাম! জি বলুন, $ownerLabel একটু ব্যস্ত আছেন—কাজের কথাটা এখানে বলে রাখতে পারেন।"
+                ))?.let { return it }
+            }
+        }
+
+        // 8. Greeting Intent (কিরে, হাই, কেমন আছো/আছিস/আছেন)
+        if (intent == "greeting" || Regex("""(hi+|hello+|hey+|হাই|হ্যালো|নমস্কার|কেমন আছ|kemon ach|ki khobor|কি খবর|কি অবস্থা|কিরে)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            when {
+                isTui -> pick(listOf(
+                    "আরে$callSuffix! আলহামদুলিল্লাহ ভালো আছি রে, তোর কী খবর? কই আছিস এখন? 😎",
+                    "কিরে$callSuffix, চলছে বেশ! তোর দিনকাল কেমন যাচ্ছে বল?",
+                    "হাই রে! সব ঠিকঠাক—বল কোনো কাজ ছিল নাকি আড্ডা দেওয়ার জন্য নক দিলি? 😄"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "হ্যালো ${callPrefix}আলহামদুলিল্লাহ ভালো আছি! তুমি কেমন আছো? আজকের দিনটা কেমন যাচ্ছে? ✨",
+                    "এইতো ${callPrefix}চলছে বেশ! তুমি কেমন আছো, আর হঠাৎ কী মনে করে নক দিলে? 😌",
+                    "হাই ${callPrefix}সব ঠিকঠাক! বলো কী নিয়ে কথা বলতে চাইছিলে?"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "হ্যালো ${callPrefix}আলহামদুলিল্লাহ ভালো আছি! আপনি কেমন আছেন? আজকের দিনটা কেমন যাচ্ছে? ✨",
+                    "এইতো ${callPrefix}চলছে বেশ! আপনি কেমন আছেন, আর কোনো দরকার ছিল নাকি বলুন? 😌",
+                    "হাই ${callPrefix}সব ঠিকঠাক! বলুন কী নিয়ে কথা বলতে চাইছিলেন?"
+                ))?.let { return it }
+            }
+        }
+
+        // 9. Identity Inquiry
+        if (intent == "identity" || Regex("""(কে তুমি|আপনি কে|বট নাকি|who are you|\bbot\b|\bai\b নাকি|নাম কি)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            when {
+                isTui -> pick(listOf(
+                    "আরে আমি $ownerLabel-এর কাছ থেকেই বলছি রে—উনি একটু কাজে আছে, জরুরি কিছু হলে বলে রাখ পৌঁছে দেব 👍",
+                    "আমি $ownerLabel-এর পার্সোনাল সিস্টেম/অ্যাসিস্ট্যান্ট—তোর জরুরি কথা থাকলে বলে দে, দেখামাত্রই জানাচ্ছি।"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "আমি $ownerLabel-এর পার্সোনাল অ্যাসিস্ট্যান্ট বলছি। উনি কাজের ব্যস্ততায় থাকলে আমিই জরুরি কথাগুলো গুছিয়ে ওনাকে পৌঁছে দিই ✨",
+                    "আমি $ownerLabel-এর পক্ষ থেকেই কথা বলছি—তোমার জরুরি কোনো বার্তা থাকলে বলো, জানিয়ে দিচ্ছি।"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "আমি $ownerLabel-এর পার্সোনাল অ্যাসিস্ট্যান্ট বলছি। উনি কাজের ব্যস্ততায় থাকলে আমিই জরুরি মেসেজগুলো সামলাই আর ওনাকে পৌঁছে দিই ✨",
+                    "আমি $ownerLabel-এর পক্ষ থেকে কথা বলছি। আপনার জরুরি কোনো বার্তা থাকলে বলুন, ওনাকে জানিয়ে দেব।"
+                ))?.let { return it }
+            }
+        }
+
+        // 10. Busy / Location / Call
+        if (intent == "busy_location" || Regex("""(কোথায়|kothay|কি কর|ki kor|ব্যস্ত|busy|call|কল)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            when {
+                isTui -> pick(listOf(
+                    "$ownerLabel এখন একটু কাজের চাপে আছে রে—কথা শেষ হলেই তোকে কল/নক দেবে 👍",
+                    "এখন একটু ব্যস্ত আছি/আছে রে দোস্ত, জরুরি কথা থাকলে লিখে রাখ!"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "$ownerLabel এই মুহূর্তে একটু কাজের মাঝে আছেন—ফ্রি হওয়ামাত্রই তোমাকে কল/রিপ্লাই দেবেন 👍",
+                    "এখন একটু ব্যস্ত আছি গো, আসল কথাটা লিখে রাখো—দেখেই কথা বলবো।"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "$ownerLabel এই মুহূর্তে একটি জরুরি কাজে ব্যস্ত আছেন। ফ্রি হলেই উনি নিজে আপনাকে কল/রিপ্লাই দেবেন 👍",
+                    "এখন একটু কাজের চাপে আছেন, তাই সাথে সাথে কথা বলা যাচ্ছে না। আসল বিষয়টা লিখে রাখুন—ফ্রি হয়েই দেখবেন।"
+                ))?.let { return it }
+            }
+        }
+
+        // 11. Emotional / Sad / Hurt
+        if (intent == "emotion_hurt" || Regex("""(miss|ভালোবাস|love|jaan|cute|sweet|মন খারাপ|কষ্ট|রাগ|অভিমান)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            when {
+                isTui -> pick(listOf(
+                    "আরে$callSuffix, মন খারাপ করিস না তো! কী হইছে খুলে বল আমাকে 🫂",
+                    "${callPrefix}রাগ করে থাকিস না রে—সব ঠিক হয়ে যাবে, কী ঝামেলা হইছে বল?"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "ইশ! তোমার মেসেজের অনুভূতিটা সত্যিই ছুঁয়ে গেল 😉✨ আমি $ownerLabel-কে তোমার কথাটা গুরুত্ব দিয়ে পৌঁছে দিচ্ছি!",
+                    "${callPrefix}মন খারাপ বা রাগ করে থেকো না প্লিজ 😌 ফ্রি হওয়ামাত্রই তোমার সাথে মন খুলে কথা হবে।"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "${callPrefix}মন খারাপ বা চিন্তিত হবেন না প্লিজ 😌 আপনার কথাটি গুরুত্ব দিয়ে নোট করেছি, $ownerLabel ফ্রি হলেই কথা বলবেন।",
+                    "আপনার অনুভূতিটা বুঝতে পারছি$callSuffix—বিষয়টি আমি যত্ন করে পৌঁছে দিচ্ছি।"
+                ))?.let { return it }
+            }
+        }
+
+        // 12. Business / Client Work Inquiry (uses আপনি, NOT স্যার)
+        if (intent == "business_inquiry" || category == "client_business") {
             pick(listOf(
-                "${who}শুনতে বেশ ইন্টারেস্টিং লাগছে তো! 😌 এই ব্যাপারটা নিয়ে আরেকটু বিস্তারিত বলুন না—আপনার আসল মতামত শুনতে চাই।",
-                "${who}বাহ দারুণ! আমি মন দিয়েই শুনছি—তারপর কী হলো বলুন দেখি? ✨"
+                "${callPrefix}আপনার কাজের/সার্ভিস সংক্রান্ত বার্তাটি নোট করেছি। $ownerLabel এই মুহূর্তে ব্যস্ত আছেন—ফ্রি হওয়ামাত্র বিস্তারিত আপডেট দেবেন 👍",
+                "${callPrefix}ধন্যবাদ মেসেজ করার জন্য! কাজের বিষয়টি এখানে সংক্ষেপে দিয়ে রাখুন, $ownerLabel দেখে শীঘ্রই রেসপন্স করবেন।"
             ))?.let { return it }
         }
 
-        if (Regex("(টাকা|ধার|লোন|loan|tk|invest|বিনিয়োগ|ফ্ল্যাট|বাসা ভাড়া|রুম ভাড়া|মেস)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-            pick(listOf(
-                "${who}দুঃখিত, ${settings.ownerName} টাকা ধার, অজানা বিনিয়োগ বা বাসা/রুম ভাড়ার বিষয়ে কোনো কাজ করেন না। এ ব্যাপারে সরাসরি ওনাকে জানালেও একই উত্তর পাবেন।",
-                "আসলে ${settings.ownerName}-এর পলিসি অনুযায়ী এই ধরনের আর্থিক বা বাসা-ভাড়া সংক্রান্ত অনুরোধ নেওয়া হয় না। আশা করি বিষয়টি বুঝবেন।"
-            ))?.let { return it }
+        // 13. Thanks
+        if (intent == "thanks" || Regex("""(thanks|ধন্যবাদ|থ্যাংকস|thank you)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            when {
+                isTui -> pick(listOf(
+                    "আরে ধন্যবাদের কী আছে$callSuffix! যেকোনো সময় নক দিবি 😎",
+                    "ওয়েলকাম রে$callSuffix! ভালো থাকিস 👍"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "তোমাকেও অনেক ধন্যবাদ$callSuffix! কোনো কিছু লাগলে নিঃসংকোচে নক দিও ✨",
+                    "আরে এতে ধন্যবাদের কিছু নেই$callSuffix 😊 ভালো থেকো!"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "স্বাগতম$callSuffix! কোনো কিছু লাগলে নিঃসংকোচে নক দেবেন ✨",
+                    "অনেক ধন্যবাদ আপনাকেও! ভালো থাকবেন 😊"
+                ))?.let { return it }
+            }
         }
 
-        if (Regex("(assalamu|salam|সালাম|আসসালামু)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-            pick(listOf(
-                "ওয়ালাইকুম আসসালাম $who কেমন আছেন? বলুন, কীভাবে সাহায্য করতে পারি? 😊",
-                "ওয়ালাইকুম আসসালাম! জি বলুন, ${settings.ownerName} একটু ব্যস্ত আছেন—কাজের কথাটা এখানে বলে রাখতে পারেন।"
-            ))?.let { return it }
+        // 14. Questions (using memory/skill context cleanly if relevant)
+        if (intent == "question" || incomingText.contains("?") || Regex("""(কেন|কিভাবে|কখন|কয়টা|কোন|হবে|পারব|please|প্লিজ)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            val memoryNote = if (recallSnippet.isNotBlank()) " (আগের কথা \"$recallSnippet\" মাথায় আছে)" else ""
+            val dialectTouch = if (dialectHint.isNotBlank()) " [$dialectHint]" else ""
+            val skillTouch = if (skillHint.isNotBlank()) " — $skillHint" else ""
+            when {
+                isTui -> pick(listOf(
+                    "${callPrefix}তোর প্রশ্নটা নোট করলাম$memoryNote। $ownerLabel কাজটা শেষ করেই তোকে আসল উত্তরটা দেবে 👍",
+                    "ব্যাপারটা বুঝছি$callSuffix$skillTouch—আরেকটু ক্লিয়ার করে লিখে রাখ তো, দেখামাত্র সমাধান দিচ্ছি।"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "${callPrefix}তোমার প্রশ্নটি নোট করে নিলাম$memoryNote। $ownerLabel এখন কাজের মাঝে আছেন—দেখেই একদম সঠিক উত্তরটা দেবেন 👍",
+                    "বিষয়টা বুঝলাম$callSuffix$skillTouch—আরেকটু বিস্তারিত লিখে রাখো তো, যেন দেখামাত্র সরাসরি সমাধান দেওয়া যায়।"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "${callPrefix}আপনার প্রশ্ন/বিষয়টি নোট করে নিলাম$memoryNote। $ownerLabel এখন কাজের মাঝে আছেন—দেখেই একদম সঠিক ও যুক্তিযুক্ত উত্তরটা দেবেন 👍",
+                    "বিষয়টি বুঝলাম$callSuffix${if (dialectTouch.isNotBlank()) "" else skillTouch}। আরেকটু বিস্তারিত লিখে রাখুন তো, যাতে $ownerLabel দেখামাত্র সরাসরি সমাধান দিতে পারেন।"
+                ))?.let { return it }
+            }
         }
 
-        if (Regex("(hi+|hello+|hey+|হাই|হ্যালো|নমস্কার|কেমন আছ|kemon acho|ki khobor|কি খবর|কি অবস্থা)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-            pick(listOf(
-                "হ্যালো ${who}আলহামদুলিল্লাহ ভালো আছি! আপনি কেমন আছেন? আজকের দিনটা কেমন যাচ্ছে? ✨",
-                "এইতো ${who}চলছে বেশ! আপনি কেমন আছেন, আর হঠাৎ কোনো দরকার ছিল নাকি? 😌",
-                "হাই ${who}সব ঠিকঠাক! বলুন কী নিয়ে কথা বলতে চাইছিলেন?"
-            ))?.let { return it }
-        }
-
-        if (Regex("(কে তুমি|আপনি কে|বট নাকি|who are you|bot|ai নাকি|নাম কি)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-            pick(listOf(
-                "আমি ${settings.ownerName}-এর পার্সোনাল অ্যাসিস্ট্যান্ট বলছি। উনি কাজের ব্যস্ততায় থাকলে আমিই জরুরি মেসেজগুলো সামলাই আর ওনাকে পৌঁছে দিই ✨",
-                "আমি ${settings.ownerName}-এর পক্ষ থেকে কথা বলছি। আপনার জরুরি কোনো বার্তা থাকলে বলুন, ওনাকে জানিয়ে দেব।"
-            ))?.let { return it }
-        }
-
-        if (Regex("(কোথায়|kothay|কি কর|ki kor|ব্যস্ত|busy|call|কল)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-            pick(listOf(
-                "${settings.ownerName} এই মুহূর্তে একটি জরুরি কাজে ব্যস্ত আছেন। কল ধরার সময় হলে উনি নিজেই আপনাকে কল ব্যাক করবেন 👍",
-                "এখন একটু কাজের চাপে আছেন, তাই সাথে সাথে কথা বলা যাচ্ছে না। আসল বিষয়টা লিখে রাখুন—ফ্রি হয়েই দেখবেন।"
-            ))?.let { return it }
-        }
-
-        if (Regex("(miss|ভালোবাস|love|jaan|cute|sweet|মন খারাপ|কষ্ট|রাগ)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-            pick(listOf(
-                "ইশ! আপনার মেসেজের অনুভূতিটা সত্যিই ছুঁয়ে গেল 😉✨ আমি ${settings.ownerName}-কে আপনার কথাটা গুরুত্ব দিয়ে পৌঁছে দিচ্ছি!",
-                "${who}মন খারাপ বা রাগ করে থাকবেন না প্লিজ 😌 ${settings.ownerName} ফ্রি হওয়ামাত্রই আপনার সাথে মন খুলে কথা বলবেন।"
-            ))?.let { return it }
-        }
-
-        if (Regex("(thanks|ধন্যবাদ|থ্যাংকস|thank you)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-            pick(listOf(
-                "স্বাগতম ${who.trimEnd(',', ' ')}! কোনো কিছু লাগলে নিঃসংকোচে নক দেবেন ✨",
-                "অনেক ধন্যবাদ আপনাকেও! ভালো থাকবেন 😊"
-            ))?.let { return it }
-        }
-
-        if (incomingText.contains("?") || Regex("(কেন|কিভাবে|কখন|কয়টা|কোন|হবে|পারব|please|প্লিজ)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-            pick(listOf(
-                "${who}আপনার প্রশ্ন/বিষয়টি নোট করে নিলাম। ${settings.ownerName} এখন কাজের মাঝে আছেন—দেখেই একদম সঠিক ও যুক্তিযুক্ত উত্তরটা দেবেন 👍",
-                "বিষয়টা বুঝলাম ${who.trimEnd(',', ' ')}। আরেকটু বিস্তারিত লিখে রাখুন তো, যাতে ${settings.ownerName} দেখামাত্র সরাসরি সমাধান দিতে পারেন।"
-            ))?.let { return it }
-        }
-
+        // 15. Late Night
         if (timeLapse.isLateNight) {
-            pick(listOf(
-                "এত গভীর রাতেও জেগে আছেন দেখছি! 🌙✨ ${settings.ownerName} বিশ্রামে আছেন, জরুরি কথা থাকলে লিখে রাখুন—সকালেই দেখে নেবেন।",
-                "রাত অনেক হয়ে গেছে কিন্তু 😉 কথাটা নোট করে রাখলাম, সময়মতো রিপ্লাই পাবেন।"
-            ))?.let { return it }
+            when {
+                isTui -> pick(listOf(
+                    "এত রাতেও ঘুমাস নাই দেখছি$callSuffix! 🌙😂 জরুরি কিছু হলে লিখে রাখ, সকালেই দেখবো।",
+                    "রাত অনেক হইছে রে$callSuffix, কথাটা রাখলাম—সময়মতো রিপ্লাই পাবি 👍"
+                ))?.let { return it }
+                isTumi -> pick(listOf(
+                    "এত গভীর রাতেও জেগে আছো দেখছি$callSuffix! 🌙✨ জরুরি কথা থাকলে লিখে রাখো, সকালেই দেখবো।",
+                    "রাত অনেক হয়ে গেছে কিন্তু$callSuffix 😉 কথাটা নোট করে রাখলাম, সময়মতো রিপ্লাই পাবে।"
+                ))?.let { return it }
+                else -> pick(listOf(
+                    "এত গভীর রাতেও জেগে আছেন দেখছি! 🌙✨ $ownerLabel বিশ্রামে আছেন, জরুরি কথা থাকলে লিখে রাখুন—সকালেই দেখে নেবেন।",
+                    "রাত অনেক হয়ে গেছে কিন্তু 😉 কথাটা নোট করে রাখলাম, সময়মতো রিপ্লাই পাবেন।"
+                ))?.let { return it }
+            }
         }
 
-        return pick(listOf(
-            "${who}${settings.ownerName} এখন কাজে ব্যস্ত আছেন, তবে আপনার মেসেজটি যত্ন করে নোট করে রাখলাম ✨ ফ্রি হওয়ামাত্রই রিপ্লাই দেবেন।",
-            "জি বুঝেছি! ${settings.ownerName} অনলাইনে ফিরলেই আপনার বার্তা দেখে নক করবেন 😌",
-            "${who}আপনার কথাটি পৌঁছে দেওয়া হবে। জরুরি কিছু হলে সংক্ষেপে লিখে রাখতে পারেন 👍"
-        )) ?: "আপনার মেসেজটি নোট করা হয়েছে—${settings.ownerName} ফ্রি হলেই যোগাযোগ করবেন ✨"
+        // 16. General natural fallback strictly adhering to honorific tier + memory + quote
+        val recallSuffix = when {
+            quotedNote.isNotBlank() -> quotedNote
+            recallSnippet.isNotBlank() -> " (আগের \"$recallSnippet\" প্রসঙ্গটাও নোট আছে)"
+            else -> ""
+        }
+        return when {
+            isTui -> pick(listOf(
+                "${callPrefix}তোর মেসেজ দেখছি রে$recallSuffix—$ownerLabel কাজ সেরে ফ্রি হলেই তোকে নক দেবে 👍",
+                "বুঝছি রে$callSuffix! কাজের কথাটা গুছিয়ে রাখ, একটু পরেই রিপ্লাই পাচ্ছিস 😊"
+            )) ?: "তোর মেসেজ পাইছি রে—ফ্রি হয়েই নক দেব 👍"
+            isTumi -> pick(listOf(
+                "${callPrefix}তোমার মেসেজটি যত্ন করে নোট করে রাখলাম$recallSuffix ✨ ফ্রি হওয়ামাত্রই রিপ্লাই দেবো।",
+                "বুঝেছি$callSuffix! অনলাইনে ফিরলেই তোমার বার্তা দেখে নক করবো 😌"
+            )) ?: "তোমার মেসেজটি নোট করা হয়েছে—ফ্রি হলেই কথা বলবো ✨"
+            else -> pick(listOf(
+                "${callPrefix}$ownerLabel এখন কাজে ব্যস্ত আছেন, তবে আপনার মেসেজটি যত্ন করে নোট করে রাখলাম$recallSuffix ✨ ফ্রি হওয়ামাত্রই রিপ্লাই দেবেন।",
+                "জি বুঝেছি! $ownerLabel অনলাইনে ফিরলেই আপনার বার্তা দেখে নক করবেন 😌",
+                "${callPrefix}আপনার কথাটি পৌঁছে দেওয়া হবে। জরুরি কিছু হলে সংক্ষেপে লিখে রাখতে পারেন 👍"
+            )) ?: "আপনার মেসেজটি নোট করা হয়েছে—$ownerLabel ফ্রি হলেই যোগাযোগ করবেন ✨"
+        }
     }
 
     private fun offlineGroupFallback(
@@ -894,17 +1296,20 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
         effectiveGroupRule: String,
         timeLapse: TimeLapseInfo,
         preferredTone: String = "",
-        memberHonorific: String = ""
+        memberHonorific: String = "",
+        matchedSkills: List<SkillRecord> = emptyList()
     ): String {
         val lower = incomingText.lowercase()
         val prevLower = prevReplies.map { it.lowercase().trim() }.toSet()
         fun pick(list: List<String>): String? = list.firstOrNull { it.lowercase().trim() !in prevLower }
-        val rawName = senderName.ifBlank { "বন্ধু" }
-        val cleanName = if (memberHonorific.isNotBlank() && memberHonorific != "তুমি" && !rawName.contains(memberHonorific)) {
-            "$rawName $memberHonorific"
-        } else {
-            rawName
+        val rawName = senderName.takeIf { it.isNotBlank() && !it.startsWith("+") && it != "Friend" } ?: "বন্ধু"
+        val cleanName = when {
+            memberHonorific == "তুই" || memberHonorific == "তুমি" || memberHonorific.isBlank() -> rawName
+            rawName.contains(memberHonorific) -> rawName
+            else -> "$rawName $memberHonorific"
         }
+        val isTui = memberHonorific == "তুই"
+        val isApni = memberHonorific == "আপনি" || memberHonorific == "স্যার" || memberHonorific == "আপু"
         val isDebate = preferredTone == "debate" ||
             effectiveGroupRule.contains("যুক্তি") ||
             effectiveGroupRule.contains("debate", ignoreCase = true)
@@ -913,55 +1318,70 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
             effectiveGroupRule.contains("flirt", ignoreCase = true)
 
         if (isDebate) {
-            pick(listOf(
-                "$cleanName, তোমার পয়েন্টটা শুনলাম—কিন্তু যুক্তির জায়গা থেকে দেখলে ওটা পুরোপুরি খাটে না! বাস্তব কারণটা কী বলো তো? 🤔",
-                "$cleanName, কথাটা শুনতে ভালো লাগলেও প্রমাণ আর লজিক কিন্তু উল্টোটা বলছে! তুমি কীভাবে ব্যাখ্যা করবে? 😎",
-                "ঠিক আছে $cleanName, ধরে নিলাম তোমার কথা সত্যি—তাহলে বাকি সমীকরণ মিলবে কীভাবে? যুক্তি দিয়ে প্রমাণ করো দেখি!"
-            ))?.let { return it }
+            if (isTui) {
+                pick(listOf(
+                    "$cleanName, তোর পয়েন্টটা শুনলাম—কিন্তু লজিকের দিক থেকে দেখলে ওটা পুরাপুরি খাটে না রে! আসল কারণটা কী বল তো? 🤔",
+                    "$cleanName, কথাটা শুনতে ভালো লাগলেও প্রমাণ কিন্তু উল্টো কথা বলে! কীভাবে ব্যাখ্যা করবি? 😎"
+                ))?.let { return it }
+            } else if (isApni) {
+                pick(listOf(
+                    "$cleanName, আপনার পয়েন্টটা শুনলাম—কিন্তু যুক্তির দিক থেকে দেখলে ওটা পুরোপুরি খাটে না! বাস্তব কারণটা কী বলুন তো? 🤔",
+                    "$cleanName, কথাটা শুনতে ভালো লাগলেও প্রমাণ ও লজিক কিন্তু ভিন্ন কথা বলছে! কীভাবে ব্যাখ্যা করবেন? 😎"
+                ))?.let { return it }
+            } else {
+                pick(listOf(
+                    "$cleanName, তোমার পয়েন্টটা শুনলাম—কিন্তু যুক্তির জায়গা থেকে দেখলে ওটা পুরোপুরি খাটে না! বাস্তব কারণটা কী বলো তো? 🤔",
+                    "$cleanName, কথাটা শুনতে ভালো লাগলেও প্রমাণ আর লজিক কিন্তু উল্টোটা বলছে! তুমি কীভাবে ব্যাখ্যা করবে? 😎",
+                    "ঠিক আছে $cleanName, ধরে নিলাম তোমার কথা সত্যি—তাহলে বাকি সমীকরণ মিলবে কীভাবে? যুক্তি দিয়ে প্রমাণ করো দেখি!"
+                ))?.let { return it }
+            }
         }
 
         if (isFlirt) {
             pick(listOf(
-                "$cleanName, গ্রুপের মাঝেও তোমার কথাগুলো আলাদা নজর কাড়ে কিন্তু 😉✨",
-                "হাহা $cleanName, তোমার স্টাইলটাই অন্যরকম! 😌"
+                "$cleanName, গ্রুপের মাঝেও ${if (isTui) "তোর" else "তোমার"} কথাগুলো আলাদা নজর কাড়ে কিন্তু 😉✨",
+                "হাহা $cleanName, ${if (isTui) "তোর" else "তোমার"} স্টাইলটাই অন্যরকম! 😌"
             ))?.let { return it }
         }
 
         if (Regex("(assalamu|salam|সালাম)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
             pick(listOf(
-                "ওয়ালাইকুম আসসালাম $cleanName ভাই! কী অবস্থা সবার?",
-                "ওয়ালাইকুম আসসালাম $cleanName! গ্রুপে এসে ভালো করেছো ✨"
+                "ওয়ালাইকুম আসসালাম $cleanName! কী অবস্থা সবার?",
+                "ওয়ালাইকুম আসসালাম $cleanName! গ্রুপে এসে ভালো ${if (isTui) "করছিস" else if (isApni) "করেছেন" else "করেছো"} ✨"
             ))?.let { return it }
         }
         if (Regex("(কেমন আছ|কি খবর|hi+|hello+|হাই|হ্যালো)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
             pick(listOf(
-                "এইতো $cleanName, আলহামদুলিল্লাহ ভালো! তোমার কী অবস্থা বলো?",
+                "এইতো $cleanName, আলহামদুলিল্লাহ ভালো! ${if (isTui) "তোর কী অবস্থা বল?" else if (isApni) "আপনার কী অবস্থা বলুন?" else "তোমার কী অবস্থা বলো?"}",
                 "হ্যালো $cleanName! আজকের আড্ডায় কী নিয়ে আলোচনা চলছে? 😎"
             ))?.let { return it }
         }
         if (incomingText.contains("?") || Regex("(কেন|কিভাবে|কখন|সত্যি|আসল|ব্যাপার|যুক্তি|ভুল|ঠিক)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            val skillNote = matchedSkills.firstOrNull { it.skillKey != "builtin_bangla_64_dialect_skill" }
+                ?.description?.trim()?.take(48).orEmpty()
+            val extra = if (skillNote.isNotBlank()) " ($skillNote)" else ""
             pick(listOf(
-                "$cleanName, তোমার কথাটার পেছনে কিন্তু যুক্তি আছে—তবে আরেকটু ভেবে দেখো, দুই দিক থেকেই ব্যাপারটা আলাদা হতে পারে 🤔",
-                "ভালো প্রশ্ন তুলেছো $cleanName! পুরো বিষয়টা পরিষ্কার করে বলো তো, সবাই মিলে লজিক ধরে দেখি।",
+                "$cleanName, ${if (isTui) "তোর" else if (isApni) "আপনার" else "তোমার"} কথাটার পেছনে কিন্তু যুক্তি আছে—তবে দুই দিক থেকেই ব্যাপারটা আলাদা হতে পারে 🤔$extra",
+                "ভালো প্রশ্ন তুলে${if (isTui) "ছিস" else if (isApni) "ছেন" else "ছো"} $cleanName! পুরো বিষয়টা পরিষ্কার করে ${if (isTui) "বল তো" else if (isApni) "বলুন তো" else "বলো তো"}, সবাই মিলে লজিক ধরে দেখি।",
                 "$cleanName, কথাটা একদিক থেকে ঠিক মনে হলেও বাস্তব দিকটাও মাথায় রাখতে হবে কিন্তু 😌"
             ))?.let { return it }
         }
         if (Regex("(haha|হাহা|😂|🤣|lol|মজা)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
             pick(listOf(
-                "হাহা $cleanName, তুমি পারোও বটে! 😂",
-                "$cleanName আজকে পুরো মুডে আছে দেখছি 🤣🔥"
+                "হাহা $cleanName, ${if (isTui) "তুই পারিসও বটে" else if (isApni) "আপনি পারেনও বটে" else "তুমি পারোও বটে"}! 😂",
+                "$cleanName আজকে পুরো মুডে ${if (isTui) "আছিস দেখছি" else if (isApni) "আছেন দেখছি" else "আছে দেখছি"} 🤣🔥"
             ))?.let { return it }
         }
         if (timeLapse.isLateNight) {
             pick(listOf(
-                "$cleanName এত রাতেও গ্রুপে পাহারা দিচ্ছ নাকি? 🌙😂",
+                "$cleanName এত রাতেও গ্রুপে পাহারা দি${if (isTui) "চ্ছিস" else if (isApni) "চ্ছেন" else "চ্ছো"} নাকি? 🌙😂",
                 "রাত অনেক হলো $cleanName, কালকে আবার বড় আলোচনা হবে! ✨"
             ))?.let { return it }
         }
         return pick(listOf(
-            "$cleanName, তোমার পয়েন্টটা ইন্টারেস্টিং—আরেকটু গুছিয়ে বলো তো শুনি! 😎",
-            "আরে $cleanName, এটা বেশ কাজের কথা বলেছো! বাকিদের মতামত কী? 👀",
-            "$cleanName, ঠিক ধরেছো—বিষয়টা নিয়ে একটু গভীরে ভাবলেই আসল উত্তর পাওয়া যাবে ✨"
-        )) ?: "$cleanName, তোমার কথাটা বেশ জমলো! বাকি কথা শুনি 😌"
+            "$cleanName, ${if (isTui) "তোর" else if (isApni) "আপনার" else "তোমার"} পয়েন্টটা ইন্টারেস্টিং—আরেকটু গুছিয়ে ${if (isTui) "বল তো" else if (isApni) "বলুন তো" else "বলো তো"} শুনি! 😎",
+            "আরে $cleanName, এটা বেশ কাজের কথা বলে${if (isTui) "ছিস" else if (isApni) "ছেন" else "ছো"}! বাকিদের মতামত কী? 👀",
+            "$cleanName, ঠিক ধরে${if (isTui) "ছিস" else if (isApni) "ছেন" else "ছো"}—বিষয়টা নিয়ে একটু গভীরে ভাবলেই আসল উত্তর পাওয়া যাবে ✨"
+        )) ?: "$cleanName, ${if (isTui) "তোর" else if (isApni) "আপনার" else "তোমার"} কথাটা বেশ জমলো! বাকি কথা শুনি 😌"
     }
 }

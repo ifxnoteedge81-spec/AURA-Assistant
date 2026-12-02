@@ -1,0 +1,500 @@
+package com.personal.utility
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.media.MediaMetadataRetriever
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import kotlin.math.abs
+import kotlin.math.max
+
+data class MediaAnalysisResult(
+    val summaryTag: String,
+    val visualClass: String,
+    val spokenTranscript: String,
+    val visionNote: String,
+    val effectivePromptText: String,
+    val matchedSkills: List<SkillRecord>,
+    val method: String
+)
+
+private data class BitmapVisualMetrics(
+    val width: Int,
+    val height: Int,
+    val visualClass: String,
+    val toneDesc: String,
+    val summaryDesc: String
+)
+
+object MediaAnalyzerEngine {
+
+    private const val MAX_GEMINI_VISION_BYTES = 4 * 1024 * 1024
+
+    fun analyzeIncomingMedia(
+        context: Context,
+        store: BotConfigStore,
+        settings: BotSettings,
+        geminiKeys: List<String>,
+        mediaKind: String,
+        mediaPath: String,
+        mediaMime: String,
+        mediaWidth: Int,
+        mediaHeight: Int,
+        mediaDurationSec: Int,
+        fileName: String,
+        caption: String,
+        senderName: String,
+        isStory: Boolean
+    ): MediaAnalysisResult {
+        return when (mediaKind) {
+            "image" -> analyzeImage(
+                context, store, settings, geminiKeys,
+                mediaPath, mediaMime, mediaWidth, mediaHeight,
+                caption, senderName, isStory
+            )
+            "video", "gif" -> analyzeVideo(
+                context, store, settings, geminiKeys,
+                mediaKind, mediaPath, mediaMime, mediaWidth, mediaHeight, mediaDurationSec,
+                caption, senderName, isStory
+            )
+            "document" -> analyzeDocument(
+                store, settings, mediaPath, mediaMime, fileName, caption, senderName
+            )
+            "audio" -> {
+                val vr = VoiceEngine.readIncomingVoiceNote(
+                    context, store, settings, geminiKeys, mediaPath, mediaMime, mediaDurationSec, senderName
+                )
+                val prompt = if (isStory) {
+                    if (vr.transcript.isNotBlank()) {
+                        "[Story (Voice Note ${mediaDurationSec}s) Transcript: \"${vr.transcript}\"]"
+                    } else {
+                        "[Story (Voice Note ${mediaDurationSec}s from $senderName · ${vr.acousticNote})]"
+                    }
+                } else {
+                    vr.effectivePromptText
+                }
+                MediaAnalysisResult(
+                    summaryTag = "audio:${vr.method}",
+                    visualClass = "voice_note",
+                    spokenTranscript = vr.transcript,
+                    visionNote = vr.acousticNote,
+                    effectivePromptText = prompt,
+                    matchedSkills = vr.matchedSkills,
+                    method = vr.method
+                )
+            }
+            else -> {
+                val prompt = when {
+                    isStory && caption.isNotBlank() -> "[Story ($mediaKind): $caption]"
+                    isStory -> "[Story ($mediaKind) from $senderName]"
+                    caption.isNotBlank() -> "[$mediaKind: $caption]"
+                    else -> "[$mediaKind message from $senderName]"
+                }
+                MediaAnalysisResult("text_meta", mediaKind, "", "", prompt, emptyList(), "meta")
+            }
+        }
+    }
+
+    private fun analyzeImage(
+        context: Context,
+        store: BotConfigStore,
+        settings: BotSettings,
+        geminiKeys: List<String>,
+        mediaPath: String,
+        mediaMime: String,
+        mediaWidth: Int,
+        mediaHeight: Int,
+        caption: String,
+        senderName: String,
+        isStory: Boolean
+    ): MediaAnalysisResult {
+        val file = mediaPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        val metrics = if (file != null && file.exists() && file.length() > 0) {
+            inspectBitmapFile(file, mediaWidth, mediaHeight)
+        } else {
+            val w = mediaWidth.coerceAtLeast(0)
+            val h = mediaHeight.coerceAtLeast(0)
+            val fallbackClass = if (h > w && h > 0) "portrait_photo" else "photo"
+            BitmapVisualMetrics(w, h, fallbackClass, "photo", "${w}x${h} photo")
+        }
+
+        var visionNote = ""
+        var method = "0token_bitmap_algo"
+        if (!settings.zeroTokenMode && geminiKeys.isNotEmpty() && file != null && file.exists() && file.length() in 1..MAX_GEMINI_VISION_BYTES) {
+            val (vOut, vMethod) = describeImageWithGeminiVision(
+                geminiKeys = geminiKeys,
+                model = settings.geminiModel,
+                imageFile = file,
+                mimeType = mediaMime.ifBlank { "image/jpeg" },
+                caption = caption,
+                isStory = isStory
+            )
+            if (vOut.isNotBlank()) {
+                visionNote = vOut
+                method = vMethod
+            }
+        }
+
+        val cleanCap = caption.trim()
+        val detailParts = mutableListOf<String>()
+        detailParts.add(metrics.visualClass)
+        if (metrics.width > 0 && metrics.height > 0) detailParts.add("${metrics.width}x${metrics.height}")
+        detailParts.add(metrics.toneDesc)
+        if (visionNote.isNotBlank()) detailParts.add("Vision: $visionNote")
+        val prefix = if (isStory) "Story Photo" else "Photo"
+        val prompt = buildString {
+            append("[$prefix (${detailParts.joinToString(" · ")})")
+            if (cleanCap.isNotBlank()) append(" Caption: \"$cleanCap\"")
+            append("]")
+        }
+        val skills = if (settings.skillsEnabled) {
+            store.matchRelevantSkills(
+                incomingText = listOf(cleanCap, metrics.visualClass, visionNote, senderName).filter { it.isNotBlank() }.joinToString(" "),
+                isVoiceNote = false,
+                category = "",
+                maxSkills = 2
+            )
+        } else emptyList()
+
+        return MediaAnalysisResult(
+            summaryTag = "$prefix:${metrics.visualClass}",
+            visualClass = metrics.visualClass,
+            spokenTranscript = "",
+            visionNote = visionNote.ifBlank { metrics.summaryDesc },
+            effectivePromptText = prompt,
+            matchedSkills = skills,
+            method = method
+        )
+    }
+
+    private fun analyzeVideo(
+        context: Context,
+        store: BotConfigStore,
+        settings: BotSettings,
+        geminiKeys: List<String>,
+        mediaKind: String,
+        mediaPath: String,
+        mediaMime: String,
+        mediaWidth: Int,
+        mediaHeight: Int,
+        mediaDurationSec: Int,
+        caption: String,
+        senderName: String,
+        isStory: Boolean
+    ): MediaAnalysisResult {
+        val file = mediaPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        var width = mediaWidth
+        var height = mediaHeight
+        var durationSec = mediaDurationSec
+        var hasAudio = false
+        var frameMetrics: BitmapVisualMetrics? = null
+
+        if (file != null && file.exists() && file.length() > 0) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.absolutePath)
+                if (durationSec <= 0) {
+                    val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    durationSec = (durMs / 1000L).toInt()
+                }
+                val vw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                val vh = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                if (vw > 0) width = vw
+                if (vh > 0) height = vh
+                hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
+
+                val probeUs = ((durationSec.coerceAtLeast(2) * 250_000L)).coerceAtLeast(300_000L)
+                val frame = retriever.getFrameAtTime(probeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (frame != null) {
+                    frameMetrics = inspectBitmap(frame, width, height)
+                    try { frame.recycle() } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { retriever.release() } catch (_: Exception) {}
+            }
+        }
+
+        // Extract spoken audio track inside video (0-token on-device STT or Whisper)
+        var spoken = ""
+        var method = "0token_video_algo"
+        var audioSkills: List<SkillRecord> = emptyList()
+        if (mediaKind == "video" && hasAudio && settings.voiceReadEnabled && file != null && file.exists()) {
+            val vr = VoiceEngine.readIncomingVoiceNote(
+                context = context,
+                store = store,
+                settings = settings,
+                geminiKeys = geminiKeys,
+                audioPath = file.absolutePath,
+                audioMime = mediaMime.ifBlank { "video/mp4" },
+                audioSeconds = durationSec,
+                senderName = senderName
+            )
+            if (vr.transcript.isNotBlank()) {
+                spoken = vr.transcript
+                method = "video_${vr.method}"
+            }
+            audioSkills = vr.matchedSkills
+        }
+
+        val vClass = when {
+            mediaKind == "gif" -> "animated_gif"
+            frameMetrics?.visualClass == "screenshot_or_document" -> "screen_recording_or_tutorial"
+            height > width && height > 0 -> "vertical_reel_clip"
+            width > height && width > 0 -> "landscape_video"
+            else -> "video_clip"
+        }
+
+        val durStr = if (durationSec > 0) "${durationSec}s" else "short"
+        val cleanCap = caption.trim()
+        val label = if (isStory) "Story Video" else if (mediaKind == "gif") "GIF" else "Video"
+        val details = mutableListOf(durStr, vClass)
+        if (width > 0 && height > 0) details.add("${width}x${height}")
+        frameMetrics?.let { details.add(it.toneDesc) }
+        if (hasAudio) details.add("audio_track")
+
+        val prompt = buildString {
+            append("[$label (${details.joinToString(" · ")})")
+            if (spoken.isNotBlank()) append(" Spoken Audio: \"$spoken\"")
+            if (cleanCap.isNotBlank()) append(" Caption: \"$cleanCap\"")
+            append("]")
+        }
+
+        val skills = if (audioSkills.isNotEmpty()) {
+            audioSkills
+        } else if (settings.skillsEnabled) {
+            store.matchRelevantSkills(
+                incomingText = listOf(cleanCap, spoken, vClass, senderName).filter { it.isNotBlank() }.joinToString(" "),
+                isVoiceNote = hasAudio,
+                category = "",
+                maxSkills = 2
+            )
+        } else emptyList()
+
+        return MediaAnalysisResult(
+            summaryTag = "$label:$vClass",
+            visualClass = vClass,
+            spokenTranscript = spoken,
+            visionNote = frameMetrics?.summaryDesc ?: vClass,
+            effectivePromptText = prompt,
+            matchedSkills = skills,
+            method = method
+        )
+    }
+
+    private fun analyzeDocument(
+        store: BotConfigStore,
+        settings: BotSettings,
+        mediaPath: String,
+        mediaMime: String,
+        fileName: String,
+        caption: String,
+        senderName: String
+    ): MediaAnalysisResult {
+        val cleanName = fileName.trim().ifBlank { "document" }
+        val cleanCap = caption.trim()
+        val file = mediaPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        val sizeKb = if (file != null && file.exists()) (file.length() / 1024L).coerceAtLeast(1L) else 0L
+        var snippet = ""
+        val lowerName = cleanName.lowercase()
+        val lowerMime = mediaMime.lowercase()
+        val isPlainText = lowerMime.startsWith("text/") || lowerMime.contains("json") ||
+            lowerName.endsWith(".txt") || lowerName.endsWith(".csv") ||
+            lowerName.endsWith(".json") || lowerName.endsWith(".md") || lowerName.endsWith(".log")
+        if (isPlainText && file != null && file.exists() && file.length() in 1..(512 * 1024)) {
+            snippet = try {
+                file.readText(StandardCharsets.UTF_8).replace(Regex("""\s+"""), " ").trim().take(450)
+            } catch (_: Exception) {
+                ""
+            }
+        }
+        val prompt = buildString {
+            append("[Document: \"$cleanName\"")
+            if (sizeKb > 0) append(" (${sizeKb}KB)")
+            if (cleanCap.isNotBlank()) append(" Caption: \"$cleanCap\"")
+            if (snippet.isNotBlank()) append(" Content: \"$snippet\"")
+            append(" from $senderName]")
+        }
+        val skills = if (settings.skillsEnabled) {
+            store.matchRelevantSkills("$cleanName $cleanCap $snippet", isVoiceNote = false, category = "", maxSkills = 2)
+        } else emptyList()
+        return MediaAnalysisResult(
+            summaryTag = "Doc:$cleanName",
+            visualClass = "document",
+            spokenTranscript = snippet,
+            visionNote = cleanName,
+            effectivePromptText = prompt,
+            matchedSkills = skills,
+            method = "0token_doc_algo"
+        )
+    }
+
+    private fun inspectBitmapFile(file: File, hintW: Int, hintH: Int): BitmapVisualMetrics {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val rawW = if (bounds.outWidth > 0) bounds.outWidth else hintW
+        val rawH = if (bounds.outHeight > 0) bounds.outHeight else hintH
+        val maxSide = max(rawW, rawH).coerceAtLeast(1)
+        var sample = 1
+        while (maxSide / sample > 240) sample *= 2
+
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
+            ?: return BitmapVisualMetrics(rawW, rawH, "photo", "photo", "${rawW}x${rawH} photo")
+        return try {
+            inspectBitmap(bmp, rawW, rawH)
+        } finally {
+            try { bmp.recycle() } catch (_: Exception) {}
+        }
+    }
+
+    private fun inspectBitmap(bmp: Bitmap, origW: Int, origH: Int): BitmapVisualMetrics {
+        val w = bmp.width.coerceAtLeast(1)
+        val h = bmp.height.coerceAtLeast(1)
+        val finalW = if (origW > 0) origW else w
+        val finalH = if (origH > 0) origH else h
+
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        var sumLuma = 0L
+        var whiteCount = 0
+        var darkCount = 0
+        var warmCount = 0
+        var greenCount = 0
+        var blueCount = 0
+        var edgeHits = 0
+        var totalSamples = 0
+
+        val step = max(1, (w * h) / 4500)
+        var prevLuma = -1
+        for (idx in pixels.indices step step) {
+            val px = pixels[idx]
+            val r = Color.red(px)
+            val g = Color.green(px)
+            val b = Color.blue(px)
+            val luma = (299 * r + 587 * g + 114 * b) / 1000
+            sumLuma += luma
+            totalSamples++
+
+            val spread = max(r, max(g, b)) - minOf(r, minOf(g, b))
+            if (luma >= 218 && spread <= 32) whiteCount++
+            if (luma <= 48) darkCount++
+            if (r > g + 22 && r > b + 28) warmCount++
+            if (g > r + 16 && g > b + 14) greenCount++
+            if (b > r + 20 && b > g + 10) blueCount++
+
+            if (prevLuma >= 0 && abs(luma - prevLuma) >= 34) edgeHits++
+            prevLuma = luma
+        }
+
+        val count = totalSamples.coerceAtLeast(1)
+        val meanLuma = (sumLuma / count).toInt()
+        val whiteRatio = whiteCount.toDouble() / count
+        val darkRatio = darkCount.toDouble() / count
+        val edgeRatio = edgeHits.toDouble() / count
+        val isTallScreen = finalH > 0 && finalW > 0 && (finalH.toDouble() / finalW >= 1.55)
+
+        val visualClass = when {
+            whiteRatio >= 0.42 && edgeRatio >= 0.14 -> "screenshot_or_document"
+            isTallScreen && edgeRatio >= 0.18 && (whiteRatio >= 0.25 || darkRatio >= 0.38) -> "screenshot_or_document"
+            darkRatio >= 0.60 -> "dark_night_photo"
+            finalH > finalW * 1.15 -> "portrait_vertical_photo"
+            finalW > finalH * 1.25 -> "landscape_or_scene_photo"
+            else -> "square_photo"
+        }
+
+        val toneDesc = when {
+            visualClass == "screenshot_or_document" -> "bright UI/text screenshot or slip"
+            meanLuma < 70 -> "low-light/dark tone"
+            warmCount > count * 0.22 -> "warm/golden tone"
+            greenCount > count * 0.22 -> "outdoor/nature green tone"
+            blueCount > count * 0.22 -> "cool/blue screen or sky tone"
+            meanLuma > 185 -> "bright daylight tone"
+            else -> "natural balanced tone"
+        }
+        return BitmapVisualMetrics(finalW, finalH, visualClass, toneDesc, "$visualClass ($toneDesc)")
+    }
+
+    private fun describeImageWithGeminiVision(
+        geminiKeys: List<String>,
+        model: String,
+        imageFile: File,
+        mimeType: String,
+        caption: String,
+        isStory: Boolean
+    ): Pair<String, String> {
+        val bytes = try { imageFile.readBytes() } catch (_: Exception) { return "" to "" }
+        if (bytes.isEmpty() || bytes.size > MAX_GEMINI_VISION_BYTES) return "" to ""
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val prompt = buildString {
+            append(if (isStory) "Briefly describe this WhatsApp Story image in 1-2 short Bangla/English lines (key subject, mood, and any readable text)." else "Briefly describe this WhatsApp image in 1-2 short Bangla/English lines (subject, mood, and any key text/receipt amount).")
+            if (caption.isNotBlank()) append(" Caption: $caption")
+        }
+        val payload = JSONObject().apply {
+            put("contents", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().put("text", prompt))
+                        put(JSONObject().put("inline_data", JSONObject().apply {
+                            put("mime_type", mimeType)
+                            put("data", b64)
+                        }))
+                    })
+                })
+            })
+            put("generationConfig", JSONObject().apply {
+                put("temperature", 0.2)
+                put("maxOutputTokens", 120)
+            })
+        }
+
+        for ((idx, rawKey) in geminiKeys.withIndex()) {
+            val key = rawKey.trim()
+            if (key.isEmpty()) continue
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 9000
+                    readTimeout = 20000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(StandardCharsets.UTF_8)) }
+                if (conn.responseCode in 200..299) {
+                    val body = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
+                    val txt = JSONObject(body)
+                        .optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text", "")
+                        ?.trim()
+                        .orEmpty()
+                    if (txt.isNotBlank()) return txt to "gemini_vision_slot_${idx + 1}"
+                }
+            } catch (_: Exception) {
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return "" to ""
+    }
+}

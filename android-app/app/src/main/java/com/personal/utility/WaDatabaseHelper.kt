@@ -10,7 +10,7 @@ data class ContactRelationshipProfile(
     val chatJid: String,
     val contactName: String,
     val category: String, // official, client_business, flirt, sister_apu, sister_bon, elder_respect, debate_logic, public_friendly
-    val honorific: String, // স্যার, ভাই, আপু, বোন, তুমি, আপনি
+    val honorific: String, // তুই, তুমি, আপনি, স্যার, ভাই, আপু, বোন
     val manualLock: Boolean,
     val detectedDialect: String,
     val moodTags: String,
@@ -21,7 +21,8 @@ data class ContactRelationshipProfile(
     val apuScore: Double,
     val bonScore: Double,
     val msgCount: Int,
-    val updatedAtMs: Long
+    val updatedAtMs: Long,
+    val customNickname: String = ""
 )
 
 data class DialectEntry(
@@ -133,7 +134,8 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 apu_score REAL NOT NULL DEFAULT 0,
                 bon_score REAL NOT NULL DEFAULT 0,
                 msg_count INTEGER NOT NULL DEFAULT 0,
-                updated_at_ms INTEGER NOT NULL DEFAULT 0
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                custom_nickname TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
@@ -240,6 +242,12 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        if (oldVersion < 3) {
+            try {
+                db.execSQL("ALTER TABLE contact_profiles ADD COLUMN custom_nickname TEXT NOT NULL DEFAULT ''")
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun seedStarterSkills(db: SQLiteDatabase) {
@@ -324,12 +332,17 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
     fun insertArchiveTurn(chatJid: String, role: String, text: String, timestampMs: Long): Boolean = synchronized(dbLock) {
         val clean = text.trim().take(2000)
         if (chatJid.isBlank() || clean.isEmpty()) return@synchronized false
+        val cleanRole = when (role) {
+            "assistant" -> "assistant"
+            "owner" -> "owner"
+            else -> "user"
+        }
         val bucketMin = timestampMs / 60_000L
-        val dedupe = "${chatJid}|$role|${clean.take(160)}|$bucketMin"
+        val dedupe = "${chatJid}|$cleanRole|${clean.take(160)}|$bucketMin"
         val db = writableDatabase
         val cv = ContentValues().apply {
             put("chat_jid", chatJid)
-            put("role", if (role == "assistant") "assistant" else "user")
+            put("role", cleanRole)
             put("text", clean)
             put("timestamp_ms", timestampMs)
             put("dedupe_key", dedupe)
@@ -399,7 +412,7 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             """
             SELECT phone_key, chat_jid, contact_name, category, honorific, manual_lock,
                    detected_dialect, mood_tags, last_summary, official_score, flirt_score,
-                   casual_score, apu_score, bon_score, msg_count, updated_at_ms
+                   casual_score, apu_score, bon_score, msg_count, updated_at_ms, custom_nickname
             FROM contact_profiles WHERE phone_key = ? LIMIT 1
             """.trimIndent(),
             arrayOf(phoneKey)
@@ -421,7 +434,8 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 apuScore = c.getDouble(12),
                 bonScore = c.getDouble(13),
                 msgCount = c.getInt(14),
-                updatedAtMs = c.getLong(15)
+                updatedAtMs = c.getLong(15),
+                customNickname = c.getString(16) ?: ""
             )
         }
     }
@@ -445,6 +459,7 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             put("bon_score", p.bonScore)
             put("msg_count", p.msgCount)
             put("updated_at_ms", p.updatedAtMs)
+            put("custom_nickname", p.customNickname.take(80))
         }
         writableDatabase.insertWithOnConflict("contact_profiles", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -455,7 +470,7 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             """
             SELECT phone_key, chat_jid, contact_name, category, honorific, manual_lock,
                    detected_dialect, mood_tags, last_summary, official_score, flirt_score,
-                   casual_score, apu_score, bon_score, msg_count, updated_at_ms
+                   casual_score, apu_score, bon_score, msg_count, updated_at_ms, custom_nickname
             FROM contact_profiles ORDER BY updated_at_ms DESC LIMIT ?
             """.trimIndent(),
             arrayOf(limit.toString())
@@ -478,7 +493,8 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
                         apuScore = c.getDouble(12),
                         bonScore = c.getDouble(13),
                         msgCount = c.getInt(14),
-                        updatedAtMs = c.getLong(15)
+                        updatedAtMs = c.getLong(15),
+                        customNickname = c.getString(16) ?: ""
                     )
                 )
             }
@@ -817,6 +833,6 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "wanexus_brain.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
     }
 }

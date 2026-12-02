@@ -165,6 +165,74 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
+        <!-- 4-Tab Navigation Bar -->
+        <LinearLayout
+            android:id="@+id/mainTabBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnTabConnect"
+                android:layout_width="0dp"
+                android:layout_height="42dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_3d_btn_primary"
+                android:text="Connect"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnTabDownload"
+                android:layout_width="0dp"
+                android:layout_height="42dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_3d_btn_secondary"
+                android:text="Download"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnTabSelfChat"
+                android:layout_width="0dp"
+                android:layout_height="42dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_3d_btn_secondary"
+                android:text="Self-Chat"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnTabLogs"
+                android:layout_width="0dp"
+                android:layout_height="42dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_3d_btn_secondary"
+                android:text="Logs"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- TAB 1: CONNECT & AI SETTINGS -->
+        <LinearLayout
+            android:id="@+id/tabSectionConnect"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="visible">
+
         <!-- 1. WhatsApp Linked-Device Pairing Card -->
         <LinearLayout
             android:layout_width="match_parent"
@@ -680,6 +748,138 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
+        </LinearLayout>
+
+        <!-- TAB 2: DOWNLOADS (GOOGLE SPEECH SERVICES, APK UPDATER, SKILLS ZIP & VOICE) -->
+        <LinearLayout
+            android:id="@+id/tabSectionDownload"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+        <!-- D1. Google Speech Services Direct Connector & Offline Downloader Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_3d_card_accent"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Google Speech Services (Direct Connect &amp; Download)"
+                android:textColor="#34D399"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/speechStatusBadge"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Checking Google Speech Services &amp; offline Bangla/English models..."
+                android:textColor="#E0F2FE"
+                android:textSize="12sp" />
+
+            <ProgressBar
+                android:id="@+id/speechDownloadProgressBar"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="10dp"
+                android:layout_marginTop="8dp"
+                android:max="100"
+                android:progress="0"
+                android:progressDrawable="@drawable/bg_3d_progress" />
+
+            <TextView
+                android:id="@+id/speechDownloadStageText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Tap Download Bangla / English to download offline packs &amp; auto-connect"
+                android:textColor="#94A3B8"
+                android:textSize="11sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnCheckSpeechEngine"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Check &amp; Connect"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnDownloadBnSpeech"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1.15"
+                    android:background="@drawable/bg_3d_btn_primary"
+                    android:text="Download Bangla (bn-BD)"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnDownloadEnSpeech"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Download English (en-US)"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnOpenGoogleSpeechStore"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Install / Update Speech APK"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btnOpenOfflineSpeechSettings"
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_3d_btn_secondary"
+                android:text="Open System Offline Speech Language Manager"
+                android:textAllCaps="false"
+                android:textColor="#FDE68A"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
         <!-- 5. In-Place Auto-Update Card -->
         <LinearLayout
             android:layout_width="match_parent"
@@ -847,10 +1047,18 @@
                 android:textStyle="bold" />
 
             <Switch
-                android:id="@+id/switchSkillsEnabled"
+                android:id="@+id/switchZeroToken"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
+                android:text="100% Zero-Token Offline Mode (0 API Tokens)"
+                android:textColor="#34D399" />
+
+            <Switch
+                android:id="@+id/switchSkillsEnabled"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
                 android:text="Use Absorbed Skills in Chat &amp; Voice (0-Token Routing)"
                 android:textColor="#E2E8F0" />
 
@@ -973,7 +1181,16 @@
             </LinearLayout>
         </LinearLayout>
 
-        <!-- 7. Live Activity Log Card -->
+        </LinearLayout>
+
+        <!-- TAB 3: APP <-> SELF-CHAT CONSOLE & QUICK COMMANDS -->
+        <LinearLayout
+            android:id="@+id/tabSectionSelfChat"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -985,20 +1202,220 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Live Activity Log"
-                android:textColor="#38BDF8"
+                android:text="App &lt;-&gt; Self-Chat Live Bridge Console"
+                android:textColor="#34D399"
                 android:textSize="15sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/selfChatBridgeStatusText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Self-Chat Bridge: Checking WhatsApp session..."
+                android:textColor="#94A3B8"
+                android:textSize="12sp" />
+
+            <Switch
+                android:id="@+id/switchMirrorWaSelfChat"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:checked="true"
+                android:text="Mirror Result to WhatsApp Self-Chat When Connected"
+                android:textColor="#E2E8F0"
+                android:textSize="12sp" />
+
+            <EditText
+                android:id="@+id/selfChatCommandInput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_3d_input"
+                android:hint="Command (e.g. status, .zerotoken on, বা 017... নাম্বারে হাই লিখে ফ্লার্ট করো)"
+                android:inputType="textMultiLine"
+                android:maxLines="4"
+                android:padding="12dp"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btnRunSelfChatCmd"
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_3d_btn_primary"
+                android:text="Execute Command &amp; Sync"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnQuickStatus"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Status"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnQuickZeroToken"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="0-Token ON"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnQuickAntiLink"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Anti-Link"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnQuickClearPause"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Resume Chats"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnQuickContacts"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Contacts"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnQuickSpeech"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Speech Status"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/selfChatOutputText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_3d_input"
+                android:fontFamily="monospace"
+                android:padding="12dp"
+                android:text="Run any Self-Chat or Bangla/English directive here. Any settings changed from WhatsApp Self-Chat also sync live here."
+                android:textColor="#E2E8F0"
+                android:textIsSelectable="true"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        </LinearLayout>
+
+        <!-- TAB 4: LIVE LOGS & DIAGNOSTICS -->
+        <LinearLayout
+            android:id="@+id/tabSectionLogs"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+        <!-- 7. Live Activity Log Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_3d_card"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Live Activity Log (Media, Quote, Speech &amp; Bot)"
+                    android:textColor="#38BDF8"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnRefreshDbStats"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="Refresh"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/logText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
+                android:layout_marginTop="8dp"
                 android:fontFamily="monospace"
                 android:text="Ready."
                 android:textColor="#CBD5E1"
+                android:textIsSelectable="true"
                 android:textSize="11sp" />
+        </LinearLayout>
+
         </LinearLayout>
 
     </LinearLayout>

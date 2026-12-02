@@ -1,11 +1,32 @@
 package com.personal.utility
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.provider.Settings
+import android.speech.ModelDownloadListener
+import android.speech.RecognitionListener
+import android.speech.RecognitionSupport
+import android.speech.RecognitionSupportCallback
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.util.Base64
 import org.json.JSONObject
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -14,14 +35,21 @@ import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.log10
+import kotlin.math.sqrt
 
 data class VoiceReadResult(
     val transcript: String,
-    val method: String, // custom_stt_0token, gemini_audio, offline_skill_meta
+    val method: String, // custom_stt_0token, android_stt_0token, gemini_audio_*, offline_acoustic_meta, download_failed
     val matchedSkills: List<SkillRecord>,
-    val effectivePromptText: String
+    val effectivePromptText: String,
+    val acousticNote: String = ""
 )
 
 data class SynthesizedAudio(
@@ -30,10 +58,32 @@ data class SynthesizedAudio(
     val estimatedSeconds: Int
 )
 
+private data class DecodedPcmResult(
+    val pcmFile: File?,
+    val durationSec: Int,
+    val rmsDb: Int,
+    val speechRatio: Double
+)
+
+data class SpeechEngineStatus(
+    val googleTtsInstalled: Boolean,
+    val sysIntelInstalled: Boolean,
+    val onDeviceAvailable: Boolean,
+    val anyRecognitionAvailable: Boolean,
+    val boundServiceComponent: String,
+    val installedOfflineLanguages: List<String>,
+    val supportedOfflineLanguages: List<String>,
+    val banglaOfflineReady: Boolean,
+    val englishOfflineReady: Boolean,
+    val summaryText: String
+)
+
 object VoiceEngine {
     private const val MAX_VOICE_SAMPLE_BYTES = 15 * 1024 * 1024L
     private const val MAX_TTS_REF_INLINE_BYTES = 3 * 1024 * 1024L
+    private const val TARGET_SAMPLE_RATE = 16000
     private var previewTts: TextToSpeech? = null
+    private val speechExecutor: Executor = Executors.newSingleThreadExecutor()
 
     fun importVoiceSampleUri(context: Context, uri: Uri, store: BotConfigStore): Pair<Boolean, String> {
         val displayName = resolveDisplayName(context, uri)
@@ -84,6 +134,7 @@ object VoiceEngine {
     }
 
     fun readIncomingVoiceNote(
+        context: Context,
         store: BotConfigStore,
         settings: BotSettings,
         geminiKeys: List<String>,
@@ -93,54 +144,103 @@ object VoiceEngine {
         senderName: String
     ): VoiceReadResult {
         val audioFile = if (audioPath.isNotBlank()) File(audioPath) else null
-        val audioBytes = if (audioFile != null && audioFile.exists() && audioFile.length() in 1..(6 * 1024 * 1024)) {
-            try { audioFile.readBytes() } catch (_: Exception) { ByteArray(0) }
+        val audioExists = audioFile != null && audioFile.exists() && audioFile.length() in 1..(16 * 1024 * 1024L)
+        val needRawBytes = audioExists &&
+            (settings.customSttUrl.isNotBlank() || (!settings.zeroTokenMode && geminiKeys.isNotEmpty())) &&
+            audioFile!!.length() <= 10 * 1024 * 1024L
+        val audioBytes = if (needRawBytes) {
+            try { audioFile!!.readBytes() } catch (_: Exception) { ByteArray(0) }
         } else {
             ByteArray(0)
         }
 
+        if (!audioExists) {
+            val durTag = if (audioSeconds > 0) "${audioSeconds}s" else "short"
+            val skills = if (settings.skillsEnabled) {
+                store.matchRelevantSkills("voice audio ptt $senderName", isVoiceNote = true, category = "", maxSkills = 2)
+            } else emptyList()
+            return VoiceReadResult(
+                transcript = "",
+                method = "download_failed",
+                matchedSkills = skills,
+                effectivePromptText = "[Voice Note ($durTag audio from $senderName — download failed)]",
+                acousticNote = "download_failed"
+            )
+        }
+
         var transcript = ""
-        var method = "offline_skill_meta"
+        var method = "offline_acoustic_meta"
+        var decoded: DecodedPcmResult? = null
 
-        // 1. Zero-Gemini-Token custom / local Whisper STT endpoint (if configured)
-        if (audioBytes.isNotEmpty() && settings.customSttUrl.isNotBlank()) {
-            val sttOut = callCustomWhisperStt(
-                endpointUrl = settings.customSttUrl,
-                apiKey = settings.customSttApiKey,
-                audioBytes = audioBytes,
-                fileName = audioFile?.name ?: "voice.ogg",
-                mimeType = audioMime
-            )
-            if (sttOut.isNotBlank()) {
-                transcript = sttOut
-                method = "custom_stt_0token"
+        try {
+            // Decode .ogg/.opus/.m4a/.mp3/.mp4 -> 16kHz 16-bit mono PCM + real acoustic speech metrics (0 tokens)
+            decoded = decodeAudioTo16kMonoPcmFile(context, audioFile!!)
+
+            // 1. Custom / Local Whisper STT endpoint (0 Gemini tokens)
+            if (settings.customSttUrl.isNotBlank() && audioBytes.isNotEmpty()) {
+                val sttOut = callCustomWhisperStt(
+                    endpointUrl = settings.customSttUrl,
+                    apiKey = settings.customSttApiKey,
+                    audioBytes = audioBytes,
+                    fileName = audioFile.name,
+                    mimeType = audioMime
+                )
+                if (sttOut.isNotBlank()) {
+                    transcript = sttOut
+                    method = "custom_stt_0token"
+                }
+            }
+
+            // 2. Native Android SpeechRecognizer (0 AI tokens, works on API 33+ with EXTRA_AUDIO_SOURCE)
+            if (transcript.isBlank() && decoded.pcmFile != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val androidStt = transcribeWithAndroidSpeechRecognizer(
+                    context = context,
+                    pcmFile = decoded.pcmFile,
+                    preferOffline = settings.zeroTokenMode
+                )
+                if (androidStt.isNotBlank()) {
+                    transcript = androidStt
+                    method = "android_stt_0token"
+                }
+            }
+
+            // 3. Gemini native multimodal audio reader (ONLY if Zero-Token mode is OFF and Gemini key is present)
+            if (transcript.isBlank() && !settings.zeroTokenMode && geminiKeys.isNotEmpty() && audioBytes.isNotEmpty() && audioBytes.size <= 6 * 1024 * 1024) {
+                val (gText, gMethod) = AiBrainEngine.transcribeAudioWithGemini(
+                    geminiKeys = geminiKeys,
+                    model = settings.geminiModel,
+                    audioBytes = audioBytes,
+                    mimeType = audioMime
+                )
+                if (gText.isNotBlank()) {
+                    transcript = gText
+                    method = gMethod
+                }
+            }
+        } finally {
+            try {
+                decoded?.pcmFile?.delete()
+            } catch (_: Exception) {
             }
         }
 
-        // 2. Gemini native multimodal audio reader (understands Bangla + 64 dialects directly from .ogg)
-        if (transcript.isBlank() && audioBytes.isNotEmpty() && geminiKeys.isNotEmpty()) {
-            val (gText, gMethod) = AiBrainEngine.transcribeAudioWithGemini(
-                geminiKeys = geminiKeys,
-                model = settings.geminiModel,
-                audioBytes = audioBytes,
-                mimeType = audioMime
-            )
-            if (gText.isNotBlank()) {
-                transcript = gText
-                method = gMethod
-            }
+        val realSeconds = if (audioSeconds > 0) audioSeconds else (decoded?.durationSec ?: 0)
+        val durTag = if (realSeconds > 0) "${realSeconds}s" else "short"
+        val acousticNote = if (decoded != null && decoded.durationSec > 0) {
+            "dur=${decoded.durationSec}s, rms=${decoded.rmsDb}dB, speech=${(decoded.speechRatio * 100).toInt()}%"
+        } else {
+            "dur=$durTag"
         }
 
-        val durTag = if (audioSeconds > 0) "${audioSeconds}s" else "short"
         val promptText = if (transcript.isNotBlank()) {
             "[Voice Note ($durTag) Transcript: \"$transcript\"]"
         } else {
-            "[Voice Note ($durTag audio from $senderName — offline 0-token mode, no raw transcript)]"
+            "[Voice Note ($durTag audio from $senderName · $acousticNote — offline 0-token mode, no raw transcript)]"
         }
 
         val matchedSkills = if (settings.skillsEnabled) {
             store.matchRelevantSkills(
-                incomingText = transcript.ifBlank { "voice audio ptt $senderName" },
+                incomingText = transcript.ifBlank { "voice audio ptt $senderName $durTag" },
                 isVoiceNote = true,
                 category = "",
                 maxSkills = 2
@@ -151,8 +251,548 @@ object VoiceEngine {
             transcript = transcript,
             method = method,
             matchedSkills = matchedSkills,
-            effectivePromptText = promptText
+            effectivePromptText = promptText,
+            acousticNote = acousticNote
         )
+    }
+
+    private fun decodeAudioTo16kMonoPcmFile(context: Context, audioFile: File): DecodedPcmResult {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        val cacheOut = File(context.cacheDir, "vn_${System.currentTimeMillis()}.pcm")
+        return try {
+            extractor.setDataSource(audioFile.absolutePath)
+            var trackIndex = -1
+            var trackFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    trackIndex = i
+                    trackFormat = fmt
+                    break
+                }
+            }
+            if (trackIndex == -1 || trackFormat == null) {
+                return DecodedPcmResult(null, 0, -60, 0.0)
+            }
+            val mime = trackFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+            var sampleRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 48000
+            var channelCount = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
+
+            extractor.selectTrack(trackIndex)
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(trackFormat, null, null, 0)
+            codec.start()
+
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            val maxSamplesOut = TARGET_SAMPLE_RATE * 45 // Cap at 45s of 16kHz mono PCM
+            var writtenSamples = 0
+            var activeFrames = 0
+            var totalFrames = 0
+            var sumSquares = 0.0
+            var totalPcmSamples = 0L
+
+            FileOutputStream(cacheOut).use { fos ->
+                val outBuf = ByteArrayOutputStream(8192)
+                var loops = 0
+                while (!outputDone && loops < 3000) {
+                    loops++
+                    if (!inputDone) {
+                        val inIdx = codec.dequeueInputBuffer(8000)
+                        if (inIdx >= 0) {
+                            val inBuf: ByteBuffer? = codec.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                val sampleSize = extractor.readSampleData(inBuf, 0)
+                                if (sampleSize < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    inputDone = true
+                                } else {
+                                    codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                    extractor.advance()
+                                }
+                            }
+                        }
+                    }
+
+                    val outIdx = codec.dequeueOutputBuffer(info, 8000)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val newFmt = codec.outputFormat
+                            if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            }
+                            if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            val ob = codec.getOutputBuffer(outIdx)
+                            if (ob != null && info.size > 0) {
+                                ob.position(info.offset)
+                                ob.limit(info.offset + info.size)
+                                val shortCount = info.size / 2
+                                val sb = ob.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                                val rawShorts = ShortArray(shortCount)
+                                sb.get(rawShorts)
+
+                                val ch = channelCount.coerceAtLeast(1)
+                                val monoCount = rawShorts.size / ch
+                                val mono = ShortArray(monoCount)
+                                for (i in 0 until monoCount) {
+                                    var acc = 0
+                                    for (c in 0 until ch) {
+                                        acc += rawShorts[i * ch + c].toInt()
+                                    }
+                                    val m = (acc / ch).toShort()
+                                    mono[i] = m
+                                    val norm = m.toDouble() / 32768.0
+                                    sumSquares += norm * norm
+                                    totalPcmSamples++
+                                }
+
+                                // Track 20ms frame speech activity
+                                val frameLen = (sampleRate / 50).coerceAtLeast(160)
+                                var pos = 0
+                                while (pos + frameLen <= monoCount) {
+                                    var frameEnergy = 0.0
+                                    for (k in pos until (pos + frameLen)) {
+                                        val sNorm = mono[k].toDouble() / 32768.0
+                                        frameEnergy += sNorm * sNorm
+                                    }
+                                    val frameRms = sqrt(frameEnergy / frameLen)
+                                    totalFrames++
+                                    if (frameRms > 0.015) activeFrames++
+                                    pos += frameLen
+                                }
+
+                                // Resample mono -> 16000 Hz 16-bit LE PCM
+                                if (writtenSamples < maxSamplesOut && monoCount > 0) {
+                                    val outCount = ((monoCount.toLong() * TARGET_SAMPLE_RATE) / sampleRate.coerceAtLeast(8000)).toInt().coerceAtLeast(1)
+                                    outBuf.reset()
+                                    for (j in 0 until outCount) {
+                                        if (writtenSamples >= maxSamplesOut) break
+                                        val srcPos = (j.toDouble() * sampleRate) / TARGET_SAMPLE_RATE
+                                        val i0 = srcPos.toInt().coerceIn(0, monoCount - 1)
+                                        val i1 = (i0 + 1).coerceIn(0, monoCount - 1)
+                                        val frac = srcPos - i0
+                                        val valDouble = mono[i0] * (1.0 - frac) + mono[i1] * frac
+                                        val s = valDouble.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                        outBuf.write(s and 0xFF)
+                                        outBuf.write((s shr 8) and 0xFF)
+                                        writtenSamples++
+                                    }
+                                    fos.write(outBuf.toByteArray())
+                                }
+                            }
+                            codec.releaseOutputBuffer(outIdx, false)
+                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                outputDone = true
+                            }
+                        }
+                    }
+                }
+            }
+
+            val durSec = (totalPcmSamples / sampleRate.coerceAtLeast(8000)).toInt().coerceAtLeast(1)
+            val rms = if (totalPcmSamples > 0) sqrt(sumSquares / totalPcmSamples) else 0.0
+            val rmsDb = if (rms > 1e-6) (20.0 * log10(rms)).toInt() else -60
+            val ratio = if (totalFrames > 0) activeFrames.toDouble() / totalFrames else 0.0
+            val validPcm = if (cacheOut.exists() && cacheOut.length() >= 1600) cacheOut else null
+            if (validPcm == null) cacheOut.delete()
+            DecodedPcmResult(validPcm, durSec, rmsDb, ratio)
+        } catch (_: Exception) {
+            try { cacheOut.delete() } catch (_: Exception) {}
+            DecodedPcmResult(null, 0, -60, 0.0)
+        } finally {
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
+        }
+    }
+
+    fun isPackageInstalled(context: Context, pkg: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(pkg, 0)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun findGoogleRecognitionServiceComponent(context: Context): ComponentName? {
+        return try {
+            val intent = Intent("android.speech.RecognitionService")
+            val services = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.queryIntentServices(intent, 0)
+            }
+            val preferredOrder = listOf(
+                "com.google.android.tts",
+                "com.google.android.as",
+                "com.google.android.googlequicksearchbox"
+            )
+            for (pkg in preferredOrder) {
+                val match = services.firstOrNull { it.serviceInfo?.packageName == pkg }
+                if (match?.serviceInfo != null) {
+                    return ComponentName(match.serviceInfo.packageName, match.serviceInfo.name)
+                }
+            }
+            val first = services.firstOrNull()?.serviceInfo
+            if (first != null) ComponentName(first.packageName, first.name) else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun inspectGoogleSpeechServices(
+        context: Context,
+        store: BotConfigStore? = null,
+        onResult: (SpeechEngineStatus) -> Unit
+    ) {
+        val appCtx = context.applicationContext
+        val googleTts = isPackageInstalled(appCtx, "com.google.android.tts")
+        val sysIntel = isPackageInstalled(appCtx, "com.google.android.as")
+        val boundComp = findGoogleRecognitionServiceComponent(appCtx)
+        val boundLabel = boundComp?.flattenToShortString().orEmpty()
+        val anySys = SpeechRecognizer.isRecognitionAvailable(appCtx)
+        val onDeviceOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx)
+        } else {
+            false
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            val summary = buildString {
+                append("Google Speech Services: ${if (googleTts) "Installed ✅" else "Not Installed ⚠️"}")
+                append(" · Service: ${boundLabel.ifBlank { "None" }}")
+                append(" · Note: Android <13 uses online STT or Whisper URL for audio files.")
+            }
+            val st = SpeechEngineStatus(googleTts, sysIntel, false, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
+            store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
+            Handler(Looper.getMainLooper()).post { onResult(st) }
+            return
+        }
+
+        Handler(Looper.getMainLooper()).post {
+            var recognizer: SpeechRecognizer? = null
+            try {
+                recognizer = createPreferredRecognizer(appCtx, boundComp, onDeviceOk)
+                if (recognizer == null) {
+                    val summary = "Google Speech Services: ${if (googleTts) "Installed" else "Not Installed"} · No RecognitionService found."
+                    val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
+                    store?.saveSpeechConnectionStatus("", summary)
+                    onResult(st)
+                    return@post
+                }
+                val probeIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
+                }
+                recognizer.checkRecognitionSupport(
+                    probeIntent,
+                    speechExecutor,
+                    object : RecognitionSupportCallback {
+                        override fun onSupportResult(support: RecognitionSupport) {
+                            val installed = support.installedOnDeviceLanguages
+                            val supported = support.supportedOnDeviceLanguages
+                            val bnReady = installed.any { it.startsWith("bn", ignoreCase = true) }
+                            val enReady = installed.any { it.startsWith("en", ignoreCase = true) }
+                            val summary = buildString {
+                                append("Google Speech: ${if (googleTts) "Installed ✅" else if (sysIntel) "System AI ✅" else "Missing ⚠️"}")
+                                append(" · Bound: ${boundLabel.ifBlank { "Default" }}")
+                                append(" · Bangla(bn-BD): ${if (bnReady) "Connected ✅" else "Needs Download ⬇️"}")
+                                append(" · English(en-US): ${if (enReady) "Connected ✅" else "Needs Download ⬇️"}")
+                            }
+                            val st = SpeechEngineStatus(
+                                googleTtsInstalled = googleTts,
+                                sysIntelInstalled = sysIntel,
+                                onDeviceAvailable = onDeviceOk,
+                                anyRecognitionAvailable = anySys,
+                                boundServiceComponent = boundLabel,
+                                installedOfflineLanguages = installed,
+                                supportedOfflineLanguages = supported,
+                                banglaOfflineReady = bnReady,
+                                englishOfflineReady = enReady,
+                                summaryText = summary
+                            )
+                            store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
+                            Handler(Looper.getMainLooper()).post {
+                                try { recognizer.destroy() } catch (_: Exception) {}
+                                onResult(st)
+                            }
+                        }
+
+                        override fun onError(error: Int) {
+                            val summary = "Speech Engine: ${if (googleTts) "Installed ✅" else "Missing ⚠️"} · Bound: ${boundLabel.ifBlank { "Default" }} (Support check code $error)"
+                            val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
+                            store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
+                            Handler(Looper.getMainLooper()).post {
+                                try { recognizer.destroy() } catch (_: Exception) {}
+                                onResult(st)
+                            }
+                        }
+                    }
+                )
+            } catch (e: Exception) {
+                try { recognizer?.destroy() } catch (_: Exception) {}
+                val summary = "Speech check error: ${e.message}"
+                onResult(SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary))
+            }
+        }
+    }
+
+    fun downloadOfflineSpeechPack(
+        context: Context,
+        localeTag: String,
+        store: BotConfigStore? = null,
+        onProgress: (Int, String) -> Unit,
+        onDone: (Boolean, String) -> Unit
+    ) {
+        val appCtx = context.applicationContext
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            onDone(false, "In-app offline speech model download requires Android 13+. Opening device Voice Input Settings instead.")
+            return
+        }
+        val boundComp = findGoogleRecognitionServiceComponent(appCtx)
+        val onDeviceOk = SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx)
+        if (!onDeviceOk && boundComp == null) {
+            onDone(false, "Google Speech Services (com.google.android.tts) is not installed on this device yet.")
+            return
+        }
+
+        Handler(Looper.getMainLooper()).post {
+            val recognizer = createPreferredRecognizer(appCtx, boundComp, onDeviceOk)
+            if (recognizer == null) {
+                onDone(false, "No RecognitionService available on this device.")
+                return@post
+            }
+            val dlIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                onProgress(10, "Connecting to Google Speech Services for $localeTag...")
+                try {
+                    recognizer.triggerModelDownload(
+                        dlIntent,
+                        speechExecutor,
+                        object : ModelDownloadListener {
+                            override fun onProgress(completedPercent: Int) {
+                                Handler(Looper.getMainLooper()).post {
+                                    onProgress(completedPercent.coerceIn(5, 99), "Downloading $localeTag offline pack ($completedPercent%)...")
+                                }
+                            }
+
+                            override fun onSuccess() {
+                                Handler(Looper.getMainLooper()).post {
+                                    try { recognizer.destroy() } catch (_: Exception) {}
+                                    inspectGoogleSpeechServices(appCtx, store) { st ->
+                                        onProgress(100, "$localeTag pack downloaded & connected!")
+                                        onDone(true, "✅ $localeTag offline speech pack downloaded and connected!\n${st.summaryText}")
+                                    }
+                                }
+                            }
+
+                            override fun onScheduled() {
+                                Handler(Looper.getMainLooper()).post {
+                                    try { recognizer.destroy() } catch (_: Exception) {}
+                                    onProgress(60, "$localeTag download scheduled by Google Speech Services...")
+                                    onDone(true, "⏳ Google Speech Services scheduled $localeTag pack download (keep Wi-Fi/Data on, then tap Check & Connect).")
+                                }
+                            }
+
+                            override fun onError(error: Int) {
+                                Handler(Looper.getMainLooper()).post {
+                                    try { recognizer.destroy() } catch (_: Exception) {}
+                                    onDone(false, "Model download error ($error) for $localeTag. Try tapping Install/Open Google Speech Services.")
+                                }
+                            }
+                        }
+                    )
+                } catch (e: Exception) {
+                    try { recognizer.destroy() } catch (_: Exception) {}
+                    onDone(false, "Download error: ${e.message}")
+                }
+            } else {
+                try {
+                    recognizer.triggerModelDownload(dlIntent)
+                    try { recognizer.destroy() } catch (_: Exception) {}
+                    onProgress(80, "Triggered system download for $localeTag...")
+                    onDone(true, "✅ Triggered Google Speech download for $localeTag. Wait a few seconds and tap Check & Connect.")
+                } catch (e: Exception) {
+                    try { recognizer.destroy() } catch (_: Exception) {}
+                    onDone(false, "Trigger failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun openGoogleSpeechPlayStoreOrSettings(context: Context): String {
+        val intents = listOf(
+            Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.tts")),
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=com.google.android.tts")),
+            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+            Intent("com.android.settings.TTS_SETTINGS")
+        )
+        for (i in intents) {
+            try {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(i)
+                return "Opened Google Speech Services installer/settings."
+            } catch (_: Exception) {
+            }
+        }
+        return "Could not open Play Store or Voice Settings on this ROM."
+    }
+
+    fun openOfflineSpeechPackSettings(context: Context): String {
+        val candidates = listOf(
+            Intent().setClassName("com.google.android.tts", "com.google.android.apps.speech.tts.googletts.settings.OfflineSpeechRecognitionSettingsActivity"),
+            Intent().setClassName("com.google.android.googlequicksearchbox", "com.google.android.voicesearch.greco3.languagepack.InstallActivity"),
+            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+            Intent("com.android.settings.TTS_SETTINGS"),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+        for (i in candidates) {
+            try {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(i)
+                return "Opened Offline Speech Pack settings."
+            } catch (_: Exception) {
+            }
+        }
+        return "Could not open speech pack settings."
+    }
+
+    private fun createPreferredRecognizer(
+        appCtx: Context,
+        boundComp: ComponentName?,
+        onDeviceOk: Boolean
+    ): SpeechRecognizer? {
+        if (onDeviceOk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                return SpeechRecognizer.createOnDeviceSpeechRecognizer(appCtx)
+            } catch (_: Exception) {
+            }
+        }
+        if (boundComp != null) {
+            try {
+                return SpeechRecognizer.createSpeechRecognizer(appCtx, boundComp)
+            } catch (_: Exception) {
+            }
+        }
+        return try {
+            if (SpeechRecognizer.isRecognitionAvailable(appCtx)) SpeechRecognizer.createSpeechRecognizer(appCtx) else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun transcribeWithAndroidSpeechRecognizer(
+        context: Context,
+        pcmFile: File,
+        preferOffline: Boolean
+    ): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return ""
+        val appCtx = context.applicationContext
+        val onDeviceOk = SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx)
+        val boundComp = findGoogleRecognitionServiceComponent(appCtx)
+        val sysOk = SpeechRecognizer.isRecognitionAvailable(appCtx)
+        if (!onDeviceOk && !sysOk && boundComp == null) return ""
+
+        val languages = listOf("bn-BD", "en-US")
+        for (lang in languages) {
+            val out = runSingleRecognizerPass(appCtx, pcmFile, lang, onDeviceOk, boundComp, preferOffline)
+            if (out.isNotBlank()) return out
+        }
+        return ""
+    }
+
+    private fun runSingleRecognizerPass(
+        appCtx: Context,
+        pcmFile: File,
+        localeTag: String,
+        useOnDevice: Boolean,
+        boundComp: ComponentName?,
+        preferOffline: Boolean
+    ): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return ""
+        val latch = CountDownLatch(1)
+        var resultText = ""
+        val mainHandler = Handler(Looper.getMainLooper())
+        var recognizer: SpeechRecognizer? = null
+        var pfd: ParcelFileDescriptor? = null
+
+        mainHandler.post {
+            try {
+                pfd = ParcelFileDescriptor.open(pcmFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                recognizer = createPreferredRecognizer(appCtx, boundComp, useOnDevice)
+                if (recognizer == null) {
+                    latch.countDown()
+                    return@post
+                }
+                recognizer?.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onError(error: Int) {
+                        latch.countDown()
+                    }
+                    override fun onResults(results: Bundle?) {
+                        val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        resultText = list?.firstOrNull()?.trim().orEmpty()
+                        latch.countDown()
+                    }
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        if (resultText.isBlank()) {
+                            val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            val candidate = list?.firstOrNull()?.trim().orEmpty()
+                            if (candidate.isNotBlank()) resultText = candidate
+                        }
+                    }
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, TARGET_SAMPLE_RATE)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                }
+                recognizer?.startListening(intent)
+            } catch (_: Exception) {
+                latch.countDown()
+            }
+        }
+
+        try {
+            latch.await(11, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+        } finally {
+            mainHandler.post {
+                try { recognizer?.stopListening() } catch (_: Exception) {}
+                try { recognizer?.destroy() } catch (_: Exception) {}
+                try { pfd?.close() } catch (_: Exception) {}
+            }
+        }
+        return resultText.trim()
     }
 
     fun canSynthesizeClonedVoice(settings: BotSettings): Boolean {

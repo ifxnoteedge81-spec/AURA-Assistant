@@ -59,13 +59,15 @@ func (l *bridgeLogger) Sub(module string) waLog.Logger {
 }
 
 type incomingPayload struct {
-	MsgID               string `json:"msgId"`
-	ChatJid             string `json:"chatJid"`
-	SenderJid           string `json:"senderJid"`
-	RawSenderJid        string `json:"rawSenderJid"`
-	SenderPhone         string `json:"senderPhone"`
-	SenderName          string `json:"senderName"`
-	GroupName           string `json:"groupName"`
+	MsgID               string   `json:"msgId"`
+	ChatJid             string   `json:"chatJid"`
+	CanonicalChatJid    string   `json:"canonicalChatJid"`
+	SenderJid           string   `json:"senderJid"`
+	RawSenderJid        string   `json:"rawSenderJid"`
+	SenderPhone         string   `json:"senderPhone"`
+	SenderName          string   `json:"senderName"`
+	SavedContactName    string   `json:"savedContactName"`
+	GroupName           string   `json:"groupName"`
 	Text                string   `json:"text"`
 	MatchedURL          string   `json:"matchedUrl"`
 	MediaKind           string   `json:"mediaKind"`
@@ -73,11 +75,18 @@ type incomingPayload struct {
 	AudioMime           string   `json:"audioMime"`
 	AudioSeconds        uint32   `json:"audioSeconds"`
 	IsPtt               bool     `json:"isPtt"`
+	MediaPath           string   `json:"mediaPath"`
+	MediaMime           string   `json:"mediaMime"`
+	MediaWidth          uint32   `json:"mediaWidth"`
+	MediaHeight         uint32   `json:"mediaHeight"`
+	MediaDurationSec    uint32   `json:"mediaDurationSec"`
+	FileName            string   `json:"fileName"`
 	IsGroup             bool     `json:"isGroup"`
 	IsStory             bool     `json:"isStory"`
 	IsSelfChat          bool     `json:"isSelfChat"`
 	IsFromMe            bool     `json:"isFromMe"`
 	IsDirectlyAddressed bool     `json:"isDirectlyAddressed"`
+	IsQuotingBot        bool     `json:"isQuotingBot"`
 	SenderIsAdmin       bool     `json:"senderIsAdmin"`
 	BotIsAdmin          bool     `json:"botIsAdmin"`
 	QuotedStanzaID      string   `json:"quotedStanzaId"`
@@ -87,6 +96,13 @@ type incomingPayload struct {
 	MentionedJids       []string `json:"mentionedJids"`
 }
 
+type contactSummary struct {
+	JID      string `json:"jid"`
+	Phone    string `json:"phone"`
+	Name     string `json:"name"`
+	PushName string `json:"pushName"`
+}
+
 type groupSummary struct {
 	JID              string `json:"jid"`
 	Name             string `json:"name"`
@@ -94,15 +110,17 @@ type groupSummary struct {
 }
 
 var (
-	mu               sync.Mutex
-	client           *whatsmeow.Client
-	container        *sqlstore.Container
-	callback         EventCallback
-	pairCancel       context.CancelFunc
-	sentMsgIDs       = make(map[string]int64)
-	sentMsgList      []string
-	lastForceReconn  atomic.Int64
-	mediaCacheDir    string
+	mu              sync.Mutex
+	client          *whatsmeow.Client
+	container       *sqlstore.Container
+	callback        EventCallback
+	pairCancel      context.CancelFunc
+	sentMsgIDs      = make(map[string]int64)
+	sentMsgList     []string
+	recentRawMsgs   = make(map[string]*waE2E.Message)
+	recentRawMsgIDs []string
+	lastForceReconn atomic.Int64
+	mediaCacheDir   string
 )
 
 func SetMediaCacheDir(dir string) {
@@ -162,56 +180,203 @@ func pruneMediaCacheDir(dir string, maxFiles int) {
 	}
 }
 
-func tryDownloadIncomingAudio(cli *whatsmeow.Client, raw *waE2E.Message, msgID string) (audioPath, audioMime string, audioSeconds uint32, isPtt bool) {
+type downloadedMediaInfo struct {
+	AudioPath        string
+	AudioMime        string
+	AudioSeconds     uint32
+	IsPtt            bool
+	MediaPath        string
+	MediaMime        string
+	MediaWidth       uint32
+	MediaHeight      uint32
+	MediaDurationSec uint32
+	FileName         string
+}
+
+func rememberRawMsg(id string, msg *waE2E.Message) {
+	if id == "" || msg == nil {
+		return
+	}
+	cloned, ok := proto.Clone(msg).(*waE2E.Message)
+	if !ok || cloned == nil {
+		return
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if _, exists := recentRawMsgs[id]; !exists {
+		recentRawMsgIDs = append(recentRawMsgIDs, id)
+	}
+	recentRawMsgs[id] = cloned
+	if len(recentRawMsgIDs) > 250 {
+		oldest := recentRawMsgIDs[0]
+		recentRawMsgIDs = recentRawMsgIDs[1:]
+		delete(recentRawMsgs, oldest)
+	}
+}
+
+func getCachedRawMsg(id string) *waE2E.Message {
+	if id == "" {
+		return nil
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	m := recentRawMsgs[id]
+	if m == nil {
+		return nil
+	}
+	if cloned, ok := proto.Clone(m).(*waE2E.Message); ok {
+		return cloned
+	}
+	return nil
+}
+
+func tryDownloadIncomingMedia(cli *whatsmeow.Client, raw *waE2E.Message, msgID string, isStory bool) downloadedMediaInfo {
+	var out downloadedMediaInfo
 	msg := unwrapMessage(raw)
 	if msg == nil {
-		return "", "", 0, false
+		return out
 	}
-	aud := msg.GetAudioMessage()
-	if aud == nil {
-		return "", "", 0, false
+
+	var dlTarget whatsmeow.DownloadableMessage
+	var fileLen uint64
+	var maxBytes uint64
+	var defExt string
+	var isAudio bool
+
+	if aud := msg.GetAudioMessage(); aud != nil {
+		dlTarget = aud
+		out.AudioMime = aud.GetMimetype()
+		if out.AudioMime == "" {
+			out.AudioMime = "audio/ogg; codecs=opus"
+		}
+		out.MediaMime = out.AudioMime
+		out.AudioSeconds = aud.GetSeconds()
+		out.MediaDurationSec = aud.GetSeconds()
+		out.IsPtt = aud.GetPTT()
+		fileLen = aud.GetFileLength()
+		maxBytes = 10 * 1024 * 1024
+		defExt = ".ogg"
+		isAudio = true
+	} else if img := msg.GetImageMessage(); img != nil {
+		dlTarget = img
+		out.MediaMime = img.GetMimetype()
+		if out.MediaMime == "" {
+			out.MediaMime = "image/jpeg"
+		}
+		out.MediaWidth = img.GetWidth()
+		out.MediaHeight = img.GetHeight()
+		fileLen = img.GetFileLength()
+		maxBytes = 8 * 1024 * 1024
+		defExt = ".jpg"
+	} else if vid := msg.GetVideoMessage(); vid != nil {
+		dlTarget = vid
+		out.MediaMime = vid.GetMimetype()
+		if out.MediaMime == "" {
+			out.MediaMime = "video/mp4"
+		}
+		out.MediaWidth = vid.GetWidth()
+		out.MediaHeight = vid.GetHeight()
+		out.MediaDurationSec = vid.GetSeconds()
+		fileLen = vid.GetFileLength()
+		maxBytes = 16 * 1024 * 1024
+		defExt = ".mp4"
+	} else if doc := msg.GetDocumentMessage(); doc != nil {
+		mimeLower := strings.ToLower(doc.GetMimetype())
+		out.FileName = doc.GetFileName()
+		out.MediaMime = doc.GetMimetype()
+		fileLen = doc.GetFileLength()
+		if strings.HasPrefix(mimeLower, "audio/") {
+			dlTarget = doc
+			out.AudioMime = out.MediaMime
+			maxBytes = 10 * 1024 * 1024
+			defExt = ".ogg"
+			isAudio = true
+		} else if strings.HasPrefix(mimeLower, "image/") ||
+			strings.HasPrefix(mimeLower, "text/") ||
+			strings.Contains(mimeLower, "json") ||
+			strings.Contains(mimeLower, "pdf") {
+			dlTarget = doc
+			maxBytes = 6 * 1024 * 1024
+			defExt = filepath.Ext(out.FileName)
+			if defExt == "" {
+				defExt = ".bin"
+			}
+		}
 	}
-	audioMime = aud.GetMimetype()
-	if audioMime == "" {
-		audioMime = "audio/ogg; codecs=opus"
+
+	if dlTarget == nil {
+		return out
 	}
-	audioSeconds = aud.GetSeconds()
-	isPtt = aud.GetPTT()
 
 	mu.Lock()
 	cacheDir := mediaCacheDir
 	mu.Unlock()
 	if cacheDir == "" || cli == nil {
-		return "", audioMime, audioSeconds, isPtt
+		emitLog("WARN", "Media download skipped: mediaCacheDir empty or client nil")
+		return out
 	}
-	if aud.GetFileLength() > 6*1024*1024 {
-		return "", audioMime, audioSeconds, isPtt
+	_ = os.MkdirAll(cacheDir, 0755)
+	if fileLen > maxBytes {
+		emitLog("WARN", fmt.Sprintf("Media too large (%d bytes > %d); metadata only", fileLen, maxBytes))
+		return out
 	}
-	dlCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	bytes, err := cli.Download(dlCtx, aud)
-	if err != nil || len(bytes) == 0 {
-		if err != nil {
-			emitLog("WARN", "Voice download note: "+err.Error())
+
+	var bytes []byte
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		dlCtx, cancel := context.WithTimeout(context.Background(), 22*time.Second)
+		bytes, err = cli.Download(dlCtx, dlTarget)
+		cancel()
+		if err == nil && len(bytes) > 0 {
+			break
 		}
-		return "", audioMime, audioSeconds, isPtt
+		if attempt == 0 {
+			time.Sleep(450 * time.Millisecond)
+		}
 	}
-	ext := ".ogg"
-	lowerMime := strings.ToLower(audioMime)
+	if err != nil || len(bytes) == 0 {
+		if err != nil && !isStory {
+			emitLog("WARN", "Media download failed: "+err.Error())
+		}
+		return out
+	}
+
+	ext := defExt
+	lowerMime := strings.ToLower(out.MediaMime)
 	switch {
 	case strings.Contains(lowerMime, "mpeg") || strings.Contains(lowerMime, "mp3"):
 		ext = ".mp3"
-	case strings.Contains(lowerMime, "mp4") || strings.Contains(lowerMime, "m4a") || strings.Contains(lowerMime, "aac"):
+	case strings.Contains(lowerMime, "m4a") || strings.Contains(lowerMime, "aac"):
 		ext = ".m4a"
 	case strings.Contains(lowerMime, "wav"):
 		ext = ".wav"
+	case strings.Contains(lowerMime, "png"):
+		ext = ".png"
+	case strings.Contains(lowerMime, "webp"):
+		ext = ".webp"
+	case strings.Contains(lowerMime, "jpeg") || strings.Contains(lowerMime, "jpg"):
+		ext = ".jpg"
+	case strings.Contains(lowerMime, "mp4") || strings.Contains(lowerMime, "video"):
+		ext = ".mp4"
+	case strings.Contains(lowerMime, "pdf"):
+		ext = ".pdf"
 	}
-	outPath := filepath.Join(cacheDir, "voice_"+sanitizeFileID(msgID)+ext)
+
+	prefix := "media_"
+	if isAudio {
+		prefix = "voice_"
+	}
+	outPath := filepath.Join(cacheDir, prefix+sanitizeFileID(msgID)+ext)
 	if writeErr := os.WriteFile(outPath, bytes, 0600); writeErr != nil {
-		return "", audioMime, audioSeconds, isPtt
+		emitLog("WARN", "Media write error: "+writeErr.Error())
+		return out
 	}
-	pruneMediaCacheDir(cacheDir, 25)
-	return outPath, audioMime, audioSeconds, isPtt
+	pruneMediaCacheDir(cacheDir, 35)
+	out.MediaPath = outPath
+	if isAudio {
+		out.AudioPath = outPath
+	}
+	return out
 }
 
 func emitLog(level, msg string) {
@@ -348,6 +513,9 @@ func extractTextAndMedia(raw *waE2E.Message) (text, matchedURL, mediaKind, react
 		return "", "", "audio", "", aud.GetContextInfo()
 	}
 	if doc := msg.GetDocumentMessage(); doc != nil {
+		if strings.HasPrefix(strings.ToLower(doc.GetMimetype()), "audio/") {
+			return doc.GetCaption(), "", "audio", "", doc.GetContextInfo()
+		}
 		docText := strings.TrimSpace(strings.Join([]string{doc.GetCaption(), doc.GetFileName()}, " "))
 		return docText, "", "document", "", doc.GetContextInfo()
 	}
@@ -367,6 +535,46 @@ func resolveSenderPhoneJID(ctx context.Context, cli *whatsmeow.Client, info type
 		}
 	}
 	return info.Sender.ToNonAD()
+}
+
+func resolveCanonicalUserJID(ctx context.Context, cli *whatsmeow.Client, chat types.JID, sender types.JID, senderAlt types.JID) types.JID {
+	if chat.Server == types.DefaultUserServer {
+		return chat.ToNonAD()
+	}
+	if chat.Server == types.HiddenUserServer {
+		if sender.Server == types.DefaultUserServer {
+			return sender.ToNonAD()
+		}
+		if !senderAlt.IsEmpty() && senderAlt.Server == types.DefaultUserServer {
+			return senderAlt.ToNonAD()
+		}
+		if cli != nil && cli.Store != nil && cli.Store.LIDs != nil {
+			if pn, err := cli.Store.LIDs.GetPNForLID(ctx, chat.ToNonAD()); err == nil && !pn.IsEmpty() {
+				return pn.ToNonAD()
+			}
+		}
+	}
+	return chat.ToNonAD()
+}
+
+func lookupContactDisplayName(ctx context.Context, cli *whatsmeow.Client, primary types.JID, secondary types.JID) string {
+	if cli == nil || cli.Store == nil || cli.Store.Contacts == nil {
+		return ""
+	}
+	for _, target := range []types.JID{primary.ToNonAD(), secondary.ToNonAD()} {
+		if target.IsEmpty() {
+			continue
+		}
+		if info, err := cli.Store.Contacts.GetContact(ctx, target); err == nil && info.Found {
+			for _, candidate := range []string{info.FullName, info.FirstName, info.BusinessName, info.PushName} {
+				clean := strings.TrimSpace(candidate)
+				if clean != "" {
+					return clean
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func handleWhatsAppEvent(rawEvt any) {
@@ -429,6 +637,9 @@ func handleWhatsAppEvent(rawEvt any) {
 			return
 		}
 
+		if msgID != "" {
+			rememberRawMsg(msgID, evt.Message)
+		}
 		text, matchedURL, mediaKind, reactionEmoji, ctxInfo := extractTextAndMedia(evt.Message)
 		if evt.Info.IsFromMe && mediaKind == "reaction" {
 			return
@@ -449,18 +660,25 @@ func handleWhatsAppEvent(rawEvt any) {
 			}
 		}
 
-		isSelfChat := !evt.Info.IsGroup && !isStory && !selfID.IsEmpty() &&
-			(chat.User == selfID.User || (!selfLID.IsEmpty() && chat.User == selfLID.User))
+		isSelfChat := !evt.Info.IsGroup && !isStory && (
+			(!selfID.IsEmpty() && (chat.User == selfID.User || (!selfLID.IsEmpty() && chat.User == selfLID.User))) ||
+				(evt.Info.IsFromMe && !chat.IsEmpty() && chat.ToNonAD().User == evt.Info.Sender.ToNonAD().User))
 		if !isSelfChat && !evt.Info.IsGroup && !isStory && chat.Server == types.HiddenUserServer && !selfID.IsEmpty() && cli.Store != nil && cli.Store.LIDs != nil {
 			if chatPN, err := cli.Store.LIDs.GetPNForLID(ctx, chat.ToNonAD()); err == nil && !chatPN.IsEmpty() && chatPN.User == selfID.User {
 				isSelfChat = true
 			}
 		}
 
+		resolvedSender := resolveSenderPhoneJID(ctx, cli, evt.Info)
+		canonicalChat := chat.ToNonAD()
+		if !evt.Info.IsGroup && !isStory {
+			canonicalChat = resolveCanonicalUserJID(ctx, cli, chat, resolvedSender, evt.Info.SenderAlt)
+		}
+
 		trimmedText := strings.TrimSpace(text)
 		if evt.Info.IsFromMe && !isSelfChat {
 			if !isStory && trimmedText != "" && !strings.HasPrefix(trimmedText, ".") {
-				cb.OnOwnerManualMessage(chat.String(), text)
+				cb.OnOwnerManualMessage(canonicalChat.String(), text)
 				return
 			}
 			if isStory || !strings.HasPrefix(trimmedText, ".") {
@@ -468,11 +686,13 @@ func handleWhatsAppEvent(rawEvt any) {
 			}
 		}
 
-		resolvedSender := resolveSenderPhoneJID(ctx, cli, evt.Info)
 		senderPhone := ""
 		if resolvedSender.Server == types.DefaultUserServer {
 			senderPhone = resolvedSender.User
+		} else if !evt.Info.IsGroup && canonicalChat.Server == types.DefaultUserServer {
+			senderPhone = canonicalChat.User
 		}
+		savedContactName := lookupContactDisplayName(ctx, cli, resolvedSender, evt.Info.Sender)
 
 		groupName := ""
 		senderIsAdmin := false
@@ -516,13 +736,37 @@ func handleWhatsAppEvent(rawEvt any) {
 		quotedStanzaID := ""
 		quotedSenderJid := ""
 		quotedText := ""
+		isQuotingBot := false
 		var mentionedJids []string
 		if ctxInfo != nil {
 			quotedStanzaID = ctxInfo.GetStanzaID()
 			quotedSenderJid = ctxInfo.GetParticipant()
+			if quotedSenderJid != "" {
+				if qJID, err := types.ParseJID(quotedSenderJid); err == nil {
+					quotedSenderJid = qJID.ToNonAD().String()
+				}
+			}
+			if quotedStanzaID != "" && isBotSentMsgID(quotedStanzaID) {
+				isQuotingBot = true
+				isDirectlyAddressed = true
+			}
 			if qm := ctxInfo.GetQuotedMessage(); qm != nil {
-				qt, _, _, _, _ := extractTextAndMedia(qm)
-				quotedText = qt
+				qt, qUrl, qKind, _, _ := extractTextAndMedia(qm)
+				quotedText = strings.TrimSpace(strings.Join([]string{qt, qUrl}, " "))
+				if quotedText == "" {
+					switch qKind {
+					case "image":
+						quotedText = "[Quoted Photo]"
+					case "video", "gif":
+						quotedText = "[Quoted Video]"
+					case "audio":
+						quotedText = "[Quoted Voice Note]"
+					case "sticker":
+						quotedText = "[Quoted Sticker]"
+					case "document":
+						quotedText = "[Quoted Document]"
+					}
+				}
 			}
 			for _, m := range ctxInfo.GetMentionedJID() {
 				if m != "" {
@@ -539,56 +783,78 @@ func handleWhatsAppEvent(rawEvt any) {
 			if !selfID.IsEmpty() && quotedSenderJid != "" {
 				if qJID, err := types.ParseJID(quotedSenderJid); err == nil {
 					if qJID.User == selfID.User || (!selfLID.IsEmpty() && qJID.User == selfLID.User) {
+						isQuotingBot = true
 						isDirectlyAddressed = true
 					}
 				}
 			}
 		}
 
-		var audioPath, audioMime string
-		var audioSeconds uint32
-		var isPtt bool
-		if mediaKind == "audio" && (!evt.Info.IsFromMe || isSelfChat) && !isStory {
-			audioPath, audioMime, audioSeconds, isPtt = tryDownloadIncomingAudio(cli, evt.Message, msgID)
+		emitPayload := func(dm downloadedMediaInfo) {
+			payload := incomingPayload{
+				MsgID:               msgID,
+				ChatJid:             chat.String(),
+				CanonicalChatJid:    canonicalChat.String(),
+				SenderJid:           resolvedSender.String(),
+				RawSenderJid:        evt.Info.Sender.ToNonAD().String(),
+				SenderPhone:         senderPhone,
+				SenderName:          evt.Info.PushName,
+				SavedContactName:    savedContactName,
+				GroupName:           groupName,
+				Text:                text,
+				MatchedURL:          matchedURL,
+				MediaKind:           mediaKind,
+				AudioPath:           dm.AudioPath,
+				AudioMime:           dm.AudioMime,
+				AudioSeconds:        dm.AudioSeconds,
+				IsPtt:               dm.IsPtt,
+				MediaPath:           dm.MediaPath,
+				MediaMime:           dm.MediaMime,
+				MediaWidth:          dm.MediaWidth,
+				MediaHeight:         dm.MediaHeight,
+				MediaDurationSec:    dm.MediaDurationSec,
+				FileName:            dm.FileName,
+				IsGroup:             evt.Info.IsGroup,
+				IsStory:             isStory,
+				IsSelfChat:          isSelfChat,
+				IsFromMe:            evt.Info.IsFromMe,
+				IsDirectlyAddressed: isDirectlyAddressed,
+				IsQuotingBot:        isQuotingBot,
+				SenderIsAdmin:       senderIsAdmin,
+				BotIsAdmin:          botIsAdmin,
+				QuotedStanzaID:      quotedStanzaID,
+				QuotedSenderJid:     quotedSenderJid,
+				QuotedText:          quotedText,
+				ReactionEmoji:       reactionEmoji,
+				MentionedJids:       mentionedJids,
+			}
+			rawBytes, err := json.Marshal(payload)
+			if err != nil {
+				return
+			}
+			cb.OnIncomingMessage(string(rawBytes))
 		}
 
-		payload := incomingPayload{
-			MsgID:               msgID,
-			ChatJid:             chat.String(),
-			SenderJid:           resolvedSender.String(),
-			RawSenderJid:        evt.Info.Sender.ToNonAD().String(),
-			SenderPhone:         senderPhone,
-			SenderName:          evt.Info.PushName,
-			GroupName:           groupName,
-			Text:                text,
-			MatchedURL:          matchedURL,
-			MediaKind:           mediaKind,
-			AudioPath:           audioPath,
-			AudioMime:           audioMime,
-			AudioSeconds:        audioSeconds,
-			IsPtt:               isPtt,
-			IsGroup:             evt.Info.IsGroup,
-			IsStory:             isStory,
-			IsSelfChat:          isSelfChat,
-			IsFromMe:            evt.Info.IsFromMe,
-			IsDirectlyAddressed: isDirectlyAddressed,
-			SenderIsAdmin:       senderIsAdmin,
-			BotIsAdmin:          botIsAdmin,
-			QuotedStanzaID:      quotedStanzaID,
-			QuotedSenderJid:     quotedSenderJid,
-			QuotedText:          quotedText,
-			ReactionEmoji:       reactionEmoji,
-			MentionedJids:       mentionedJids,
-		}
-		rawBytes, err := json.Marshal(payload)
-		if err != nil {
+		shouldDownloadMedia := (!evt.Info.IsFromMe || isSelfChat) &&
+			(mediaKind == "audio" || mediaKind == "image" || mediaKind == "video" || mediaKind == "gif" || mediaKind == "document")
+		if shouldDownloadMedia {
+			go func(c *whatsmeow.Client, m *waE2E.Message, id string, st bool) {
+				dm := tryDownloadIncomingMedia(c, m, id, st)
+				emitPayload(dm)
+			}(cli, evt.Message, msgID, isStory)
 			return
 		}
-		cb.OnIncomingMessage(string(rawBytes))
+		emitPayload(downloadedMediaInfo{})
 	}
 }
 
 func initStoreAndClient(dbPath string) (*whatsmeow.Client, error) {
+	mu.Lock()
+	if mediaCacheDir == "" && strings.TrimSpace(dbPath) != "" {
+		mediaCacheDir = filepath.Join(filepath.Dir(dbPath), "wa_voice_cache")
+		_ = os.MkdirAll(mediaCacheDir, 0755)
+	}
+	mu.Unlock()
 	store.DeviceProps.Os = proto.String("Chrome (Linux)")
 	whatsmeow.KeepAliveIntervalMin = 15 * time.Second
 	whatsmeow.KeepAliveIntervalMax = 25 * time.Second
@@ -991,17 +1257,24 @@ func SendStoryReply(targetJid string, participantJid string, storyMsgID string, 
 			return "", fmt.Errorf("invalid target JID: %w", err)
 		}
 	}
-	part := participantJid
-	if part == "" {
-		part = target.ToNonAD().String()
+	target = target.ToNonAD()
+	part := target.String()
+	if participantJid != "" {
+		if pJID, pErr := types.ParseJID(participantJid); pErr == nil {
+			part = pJID.ToNonAD().String()
+		}
 	}
 	ctxInfo := &waE2E.ContextInfo{
 		StanzaID:    proto.String(storyMsgID),
 		Participant: proto.String(part),
 		RemoteJID:   proto.String(types.StatusBroadcastJID.String()),
 	}
-	if strings.TrimSpace(storyCaption) != "" {
+	if cached := getCachedRawMsg(storyMsgID); cached != nil {
+		ctxInfo.QuotedMessage = cached
+	} else if strings.TrimSpace(storyCaption) != "" {
 		ctxInfo.QuotedMessage = &waE2E.Message{Conversation: proto.String(storyCaption)}
+	} else {
+		ctxInfo.QuotedMessage = &waE2E.Message{Conversation: proto.String("[WhatsApp Story]")}
 	}
 	msg := &waE2E.Message{
 		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
@@ -1011,7 +1284,7 @@ func SendStoryReply(targetJid string, participantJid string, storyMsgID string, 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	resp, err := cli.SendMessage(ctx, target.ToNonAD(), msg)
+	resp, err := cli.SendMessage(ctx, target, msg)
 	if err != nil {
 		return "", err
 	}
@@ -1066,11 +1339,25 @@ func SendText(chatJid, text, quoteMsgID, quoteSenderJid, quoteText, mentionJidsC
 		ctxInfo := &waE2E.ContextInfo{}
 		if quoteMsgID != "" {
 			ctxInfo.StanzaID = proto.String(quoteMsgID)
+			cleanPart := ""
 			if quoteSenderJid != "" {
-				ctxInfo.Participant = proto.String(quoteSenderJid)
+				if pJID, pErr := types.ParseJID(quoteSenderJid); pErr == nil {
+					cleanPart = pJID.ToNonAD().String()
+				}
 			}
-			if quoteText != "" {
+			if cleanPart == "" {
+				cleanPart = chat.ToNonAD().String()
+			}
+			ctxInfo.Participant = proto.String(cleanPart)
+			if chat.Server != types.HiddenUserServer {
+				ctxInfo.RemoteJID = proto.String(chat.ToNonAD().String())
+			}
+			if cached := getCachedRawMsg(quoteMsgID); cached != nil {
+				ctxInfo.QuotedMessage = cached
+			} else if strings.TrimSpace(quoteText) != "" {
 				ctxInfo.QuotedMessage = &waE2E.Message{Conversation: proto.String(quoteText)}
+			} else {
+				ctxInfo.QuotedMessage = &waE2E.Message{Conversation: proto.String(" ")}
 			}
 		}
 		if len(mentions) > 0 {
@@ -1335,6 +1622,85 @@ func GetJoinedGroupsJSON() string {
 			JID:              g.JID.String(),
 			Name:             g.GroupName.Name,
 			ParticipantCount: len(g.Participants),
+		})
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+func ResolveCanonicalJID(rawJid string) string {
+	clean := strings.TrimSpace(rawJid)
+	if clean == "" {
+		return ""
+	}
+	parsed, err := types.ParseJID(clean)
+	if err != nil {
+		return clean
+	}
+	parsed = parsed.ToNonAD()
+	if parsed.Server == types.DefaultUserServer {
+		return parsed.String()
+	}
+	mu.Lock()
+	cli := client
+	mu.Unlock()
+	if parsed.Server == types.HiddenUserServer && cli != nil && cli.Store != nil && cli.Store.LIDs != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if pn, err := cli.Store.LIDs.GetPNForLID(ctx, parsed); err == nil && !pn.IsEmpty() {
+			return pn.ToNonAD().String()
+		}
+	}
+	return parsed.String()
+}
+
+func GetAllContactsJSON() string {
+	mu.Lock()
+	cli := client
+	mu.Unlock()
+	if cli == nil || cli.Store == nil || cli.Store.Contacts == nil {
+		return "[]"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	all, err := cli.Store.Contacts.GetAllContacts(ctx)
+	if err != nil || len(all) == 0 {
+		return "[]"
+	}
+	out := make([]contactSummary, 0, len(all))
+	for j, info := range all {
+		nonAD := j.ToNonAD()
+		canon := nonAD
+		if nonAD.Server == types.HiddenUserServer && cli.Store.LIDs != nil {
+			if pn, err := cli.Store.LIDs.GetPNForLID(ctx, nonAD); err == nil && !pn.IsEmpty() {
+				canon = pn.ToNonAD()
+			}
+		}
+		if canon.Server != types.DefaultUserServer && canon.Server != types.HiddenUserServer {
+			continue
+		}
+		bestName := strings.TrimSpace(info.FullName)
+		if bestName == "" {
+			bestName = strings.TrimSpace(info.FirstName)
+		}
+		if bestName == "" {
+			bestName = strings.TrimSpace(info.BusinessName)
+		}
+		if bestName == "" {
+			bestName = strings.TrimSpace(info.PushName)
+		}
+		phone := ""
+		if canon.Server == types.DefaultUserServer {
+			phone = canon.User
+		}
+		out = append(out, contactSummary{
+			JID:      canon.String(),
+			Phone:    phone,
+			Name:     bestName,
+			PushName: strings.TrimSpace(info.PushName),
 		})
 	}
 	raw, err := json.Marshal(out)

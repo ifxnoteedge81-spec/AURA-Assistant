@@ -27,6 +27,7 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import wabridge.Wabridge
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 
@@ -58,9 +59,19 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private var pairingCountdown: CountDownTimer? = null
     private var lastCountdownCode: String? = null
     private var isBindingUi = false
+    private var activeTabIndex = 0
 
     private lateinit var rootScrollView: ScrollView
     private lateinit var rootContainer: LinearLayout
+    private lateinit var btnTabConnect: Button
+    private lateinit var btnTabDownload: Button
+    private lateinit var btnTabSelfChat: Button
+    private lateinit var btnTabLogs: Button
+    private lateinit var tabSectionConnect: LinearLayout
+    private lateinit var tabSectionDownload: LinearLayout
+    private lateinit var tabSectionSelfChat: LinearLayout
+    private lateinit var tabSectionLogs: LinearLayout
+
     private lateinit var statusOrb: View
     private lateinit var statusText: TextView
     private lateinit var mainProgressBar: ProgressBar
@@ -98,11 +109,20 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var switchSelfChat: Switch
     private lateinit var currentVersionText: TextView
     private lateinit var githubRepoInput: EditText
+    private lateinit var speechStatusBadge: TextView
+    private lateinit var speechDownloadProgressBar: ProgressBar
+    private lateinit var speechDownloadStageText: TextView
+    private lateinit var btnCheckSpeechEngine: Button
+    private lateinit var btnDownloadBnSpeech: Button
+    private lateinit var btnDownloadEnSpeech: Button
+    private lateinit var btnOpenGoogleSpeechStore: Button
+    private lateinit var btnOpenOfflineSpeechSettings: Button
     private lateinit var skillImportStatusText: TextView
     private lateinit var skillRepoUrlInput: EditText
     private lateinit var btnImportRepoSkills: Button
     private lateinit var btnImportZipFile: Button
     private lateinit var btnViewAbsorbedSkills: Button
+    private lateinit var switchZeroToken: Switch
     private lateinit var switchSkillsEnabled: Switch
     private lateinit var switchVoiceRead: Switch
     private lateinit var switchVoiceReply: Switch
@@ -113,6 +133,18 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var voiceCloneUrlInput: EditText
     private lateinit var voiceCloneKeyInput: EditText
     private lateinit var voiceCloneIdInput: EditText
+    private lateinit var selfChatBridgeStatusText: TextView
+    private lateinit var switchMirrorWaSelfChat: Switch
+    private lateinit var selfChatCommandInput: EditText
+    private lateinit var btnRunSelfChatCmd: Button
+    private lateinit var btnQuickStatus: Button
+    private lateinit var btnQuickZeroToken: Button
+    private lateinit var btnQuickAntiLink: Button
+    private lateinit var btnQuickClearPause: Button
+    private lateinit var btnQuickContacts: Button
+    private lateinit var btnQuickSpeech: Button
+    private lateinit var selfChatOutputText: TextView
+    private lateinit var btnRefreshDbStats: Button
     private lateinit var logText: TextView
 
     private val modelOptions = listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-pro")
@@ -128,10 +160,12 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         bindViews()
         setupKeyboardSafeInsets()
         setupSpinners()
+        selectTab(0)
         loadUiFromStore()
         wireActions()
         requestNotificationPermissionIfNeeded()
         refreshBatteryStatus()
+        refreshSpeechEngineStatus(showToast = false)
         if (store.loadSettings().serviceShouldRun && WhatsAppBotService.currentStatus == "Disconnected") {
             startForegroundService(Intent(this, WhatsAppBotService::class.java).setAction(WhatsAppBotService.ACTION_START))
         }
@@ -142,6 +176,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         activeRef = WeakReference(this)
         WhatsAppBotService.addUiListener(this)
         refreshBatteryStatus()
+        loadUiFromStore()
+        refreshSpeechEngineStatus(showToast = false)
     }
 
     override fun onStop() {
@@ -159,6 +195,14 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private fun bindViews() {
         rootScrollView = findViewById(R.id.rootScrollView)
         rootContainer = findViewById(R.id.rootContainer)
+        btnTabConnect = findViewById(R.id.btnTabConnect)
+        btnTabDownload = findViewById(R.id.btnTabDownload)
+        btnTabSelfChat = findViewById(R.id.btnTabSelfChat)
+        btnTabLogs = findViewById(R.id.btnTabLogs)
+        tabSectionConnect = findViewById(R.id.tabSectionConnect)
+        tabSectionDownload = findViewById(R.id.tabSectionDownload)
+        tabSectionSelfChat = findViewById(R.id.tabSectionSelfChat)
+        tabSectionLogs = findViewById(R.id.tabSectionLogs)
         statusOrb = findViewById(R.id.statusOrb)
         statusText = findViewById(R.id.statusText)
         mainProgressBar = findViewById(R.id.mainProgressBar)
@@ -196,11 +240,20 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         switchSelfChat = findViewById(R.id.switchSelfChat)
         currentVersionText = findViewById(R.id.currentVersionText)
         githubRepoInput = findViewById(R.id.githubRepoInput)
+        speechStatusBadge = findViewById(R.id.speechStatusBadge)
+        speechDownloadProgressBar = findViewById(R.id.speechDownloadProgressBar)
+        speechDownloadStageText = findViewById(R.id.speechDownloadStageText)
+        btnCheckSpeechEngine = findViewById(R.id.btnCheckSpeechEngine)
+        btnDownloadBnSpeech = findViewById(R.id.btnDownloadBnSpeech)
+        btnDownloadEnSpeech = findViewById(R.id.btnDownloadEnSpeech)
+        btnOpenGoogleSpeechStore = findViewById(R.id.btnOpenGoogleSpeechStore)
+        btnOpenOfflineSpeechSettings = findViewById(R.id.btnOpenOfflineSpeechSettings)
         skillImportStatusText = findViewById(R.id.skillImportStatusText)
         skillRepoUrlInput = findViewById(R.id.skillRepoUrlInput)
         btnImportRepoSkills = findViewById(R.id.btnImportRepoSkills)
         btnImportZipFile = findViewById(R.id.btnImportZipFile)
         btnViewAbsorbedSkills = findViewById(R.id.btnViewAbsorbedSkills)
+        switchZeroToken = findViewById(R.id.switchZeroToken)
         switchSkillsEnabled = findViewById(R.id.switchSkillsEnabled)
         switchVoiceRead = findViewById(R.id.switchVoiceRead)
         switchVoiceReply = findViewById(R.id.switchVoiceReply)
@@ -211,7 +264,138 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         voiceCloneUrlInput = findViewById(R.id.voiceCloneUrlInput)
         voiceCloneKeyInput = findViewById(R.id.voiceCloneKeyInput)
         voiceCloneIdInput = findViewById(R.id.voiceCloneIdInput)
+        selfChatBridgeStatusText = findViewById(R.id.selfChatBridgeStatusText)
+        switchMirrorWaSelfChat = findViewById(R.id.switchMirrorWaSelfChat)
+        selfChatCommandInput = findViewById(R.id.selfChatCommandInput)
+        btnRunSelfChatCmd = findViewById(R.id.btnRunSelfChatCmd)
+        btnQuickStatus = findViewById(R.id.btnQuickStatus)
+        btnQuickZeroToken = findViewById(R.id.btnQuickZeroToken)
+        btnQuickAntiLink = findViewById(R.id.btnQuickAntiLink)
+        btnQuickClearPause = findViewById(R.id.btnQuickClearPause)
+        btnQuickContacts = findViewById(R.id.btnQuickContacts)
+        btnQuickSpeech = findViewById(R.id.btnQuickSpeech)
+        selfChatOutputText = findViewById(R.id.selfChatOutputText)
+        btnRefreshDbStats = findViewById(R.id.btnRefreshDbStats)
         logText = findViewById(R.id.logText)
+    }
+
+    private fun selectTab(tabIndex: Int) {
+        activeTabIndex = tabIndex.coerceIn(0, 3)
+        val sections = listOf(tabSectionConnect, tabSectionDownload, tabSectionSelfChat, tabSectionLogs)
+        val tabs = listOf(btnTabConnect, btnTabDownload, btnTabSelfChat, btnTabLogs)
+        for (i in sections.indices) {
+            sections[i].visibility = if (i == activeTabIndex) View.VISIBLE else View.GONE
+            tabs[i].setBackgroundResource(
+                if (i == activeTabIndex) R.drawable.bg_3d_btn_primary else R.drawable.bg_3d_btn_secondary
+            )
+        }
+        if (activeTabIndex == 1) {
+            refreshSpeechEngineStatus(showToast = false)
+        } else if (activeTabIndex == 2) {
+            updateSelfChatBridgeHeader(store.loadSettings())
+        }
+    }
+
+    private fun updateSelfChatBridgeHeader(s: BotSettings) {
+        val selfJid = try { Wabridge.getSelfJID() } catch (_: Exception) { "" }
+        val connected = try { Wabridge.isConnected() } catch (_: Exception) { false }
+        selfChatBridgeStatusText.text = buildString {
+            append("Copilot: ${if (s.selfChatEnabled) "ON ✅" else "OFF ⚠️"}")
+            append(" · WA Socket: ${if (connected && selfJid.isNotBlank()) "Connected (${selfJid.substringBefore('@')})" else "Standby"}")
+        }
+    }
+
+    private fun refreshSpeechEngineStatus(showToast: Boolean) {
+        speechDownloadStageText.text = "Inspecting Google Speech Services & offline language packs..."
+        VoiceEngine.inspectGoogleSpeechServices(this, store) { st ->
+            runOnUiThread {
+                speechStatusBadge.text = st.summaryText
+                speechDownloadProgressBar.progress = when {
+                    st.banglaOfflineReady && st.englishOfflineReady -> 100
+                    st.banglaOfflineReady || st.englishOfflineReady -> 65
+                    st.googleTtsInstalled || st.sysIntelInstalled -> 35
+                    else -> 0
+                }
+                speechDownloadStageText.text = buildString {
+                    append(if (st.banglaOfflineReady) "bn-BD Ready ✅" else "bn-BD Missing")
+                    append(" | ")
+                    append(if (st.englishOfflineReady) "en-US Ready ✅" else "en-US Missing")
+                    if (st.installedOfflineLanguages.isNotEmpty()) {
+                        append(" · Installed: ${st.installedOfflineLanguages.take(6).joinToString(", ")}")
+                    }
+                }
+                if (showToast) {
+                    Toast.makeText(this, st.summaryText, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun triggerOfflineSpeechDownload(localeTag: String) {
+        speechDownloadProgressBar.progress = 10
+        speechDownloadStageText.text = "Connecting Google Speech Services for $localeTag..."
+        VoiceEngine.downloadOfflineSpeechPack(
+            context = this,
+            localeTag = localeTag,
+            store = store,
+            onProgress = { pct, msg ->
+                runOnUiThread {
+                    speechDownloadProgressBar.progress = pct.coerceIn(0, 100)
+                    speechDownloadStageText.text = msg
+                    onProgressUpdate("speech_dl", pct, 0, msg)
+                }
+            },
+            onDone = { ok, msg ->
+                runOnUiThread {
+                    speechDownloadProgressBar.progress = if (ok) 100 else 0
+                    speechDownloadStageText.text = msg
+                    WhatsAppBotService.appendLog(msg)
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    refreshSpeechEngineStatus(showToast = false)
+                }
+            }
+        )
+    }
+
+    private fun executeSelfChatCommandFromApp(rawCmd: String) {
+        val clean = rawCmd.trim()
+        if (clean.isEmpty()) {
+            Toast.makeText(this, "Enter a command first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        onProgressUpdate("self_chat", 25, 2, "Executing command via SelfChatCopilot...")
+        ioExecutor.execute {
+            val reply = SelfChatCopilot.handleCommand(
+                rawText = clean,
+                store = store,
+                statusLabel = WhatsAppBotService.currentStatus,
+                contextChatJid = "",
+                contextGroupName = ""
+            ) { _ ->
+                WhatsAppBotService.notifySettingsChanged()
+            }
+            var mirroredNote = ""
+            if (switchMirrorWaSelfChat.isChecked) {
+                try {
+                    val selfJid = Wabridge.getSelfJID()
+                    if (Wabridge.isConnected() && selfJid.isNotBlank()) {
+                        val waText = "📱 *[App -> Self-Chat Sync]*\n> _${clean}_\n\n$reply"
+                        Wabridge.sendText(selfJid, waText, "", "", "", "")
+                        mirroredNote = "\n\n✅ Synced & sent to WhatsApp Self-Chat (${selfJid.substringBefore('@')})."
+                    } else {
+                        mirroredNote = "\n\nℹ️ Executed in App DB & Bot Service (WhatsApp socket offline; will auto-apply once online)."
+                    }
+                } catch (e: Exception) {
+                    mirroredNote = "\n\n⚠️ Executed in App, WA mirror note: ${e.message}"
+                }
+            }
+            WhatsAppBotService.appendLog("App Console Command: ${clean.take(50)}")
+            runOnUiThread {
+                loadUiFromStore()
+                selfChatOutputText.text = "$reply$mirroredNote"
+                onProgressUpdate("self_chat", 100, 0, "Self-Chat command synced")
+            }
+        }
     }
 
     private fun refreshBatteryStatus() {
@@ -389,7 +573,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             phoneInput, geminiKey1Input, geminiKey2Input, geminiKey3Input, geminiKey4Input,
             openRouterKeyInput, ownerNameInput, ownerBioInput, ownerBoundariesInput,
             dailyLimitInput, dmCooldownSecInput, takeoverPauseMinInput, githubRepoInput,
-            skillRepoUrlInput, customSttUrlInput, voiceCloneUrlInput, voiceCloneKeyInput, voiceCloneIdInput
+            skillRepoUrlInput, customSttUrlInput, voiceCloneUrlInput, voiceCloneKeyInput,
+            voiceCloneIdInput, selfChatCommandInput
         )
         val focusScroll = View.OnFocusChangeListener { focused, hasFocus ->
             if (hasFocus) {
@@ -460,6 +645,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         githubRepoInput.setText(s.githubRepo)
 
         skillRepoUrlInput.setText(s.skillRepoUrl)
+        switchZeroToken.isChecked = s.zeroTokenMode
         switchSkillsEnabled.isChecked = s.skillsEnabled
         switchVoiceRead.isChecked = s.voiceReadEnabled
         switchVoiceReply.isChecked = s.voiceReplyEnabled
@@ -474,6 +660,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
         val dbStats = store.getDbStats()
         skillImportStatusText.text = "Skills: ${dbStats.enabledSkillCount}/${dbStats.skillCount} active | Dialect: ${dbStats.dialectCount} | Chat DB: ${dbStats.totalArchiveTurns}"
+        speechStatusBadge.text = store.getSpeechConnectionSummary()
+        updateSelfChatBridgeHeader(s)
 
         val (vCode, vName) = UpdateHelper.getInstalledVersionInfo(this)
         currentVersionText.text = "Installed: v$vName (build $vCode)"
@@ -483,10 +671,10 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private fun updateApiBadge(s: BotSettings) {
         val count = listOf(s.geminiKey1, s.geminiKey2, s.geminiKey3, s.geminiKey4).count { it.isNotBlank() }
         val orTag = if (s.openRouterKey.isNotBlank()) " + OpenRouter Backup" else ""
-        apiStatusBadge.text = if (count > 0) {
-            "Active AI Keys: $count Gemini Slot(s)$orTag"
-        } else {
-            "AI Engine: Offline Smart Mode Active (Add Gemini Key for Full AI)"
+        apiStatusBadge.text = when {
+            s.zeroTokenMode -> "⚡ 100% Zero-Token Offline Engine Active (0 API Tokens Used)"
+            count > 0 -> "Active AI Keys: $count Gemini Slot(s)$orTag"
+            else -> "AI Engine: Offline Smart Mode Active (Add Gemini Key for Full AI)"
         }
     }
 
@@ -519,6 +707,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             humanTypingEnabled = switchHumanTyping.isChecked,
             selfChatEnabled = switchSelfChat.isChecked,
             githubRepo = githubRepoInput.text.toString().trim().ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" },
+            zeroTokenMode = switchZeroToken.isChecked,
             skillsEnabled = switchSkillsEnabled.isChecked,
             skillRepoUrl = skillRepoUrlInput.text.toString().trim(),
             voiceReadEnabled = switchVoiceRead.isChecked,
@@ -534,6 +723,40 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     }
 
     private fun wireActions() {
+        btnTabConnect.setOnClickListener { selectTab(0) }
+        btnTabDownload.setOnClickListener { selectTab(1) }
+        btnTabSelfChat.setOnClickListener { selectTab(2) }
+        btnTabLogs.setOnClickListener { selectTab(3) }
+
+        btnCheckSpeechEngine.setOnClickListener { refreshSpeechEngineStatus(showToast = true) }
+        btnDownloadBnSpeech.setOnClickListener { triggerOfflineSpeechDownload("bn-BD") }
+        btnDownloadEnSpeech.setOnClickListener { triggerOfflineSpeechDownload("en-US") }
+        btnOpenGoogleSpeechStore.setOnClickListener {
+            val msg = VoiceEngine.openGoogleSpeechPlayStoreOrSettings(this)
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+        btnOpenOfflineSpeechSettings.setOnClickListener {
+            val msg = VoiceEngine.openOfflineSpeechPackSettings(this)
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+
+        btnRunSelfChatCmd.setOnClickListener {
+            executeSelfChatCommandFromApp(selfChatCommandInput.text.toString())
+        }
+        btnQuickStatus.setOnClickListener { executeSelfChatCommandFromApp("status") }
+        btnQuickZeroToken.setOnClickListener { executeSelfChatCommandFromApp(".zerotoken on") }
+        btnQuickAntiLink.setOnClickListener { executeSelfChatCommandFromApp("antilink delete on") }
+        btnQuickClearPause.setOnClickListener { executeSelfChatCommandFromApp("clearpause") }
+        btnQuickContacts.setOnClickListener { executeSelfChatCommandFromApp("contacts") }
+        btnQuickSpeech.setOnClickListener { executeSelfChatCommandFromApp("speech") }
+
+        btnRefreshDbStats.setOnClickListener {
+            loadUiFromStore()
+            refreshSpeechEngineStatus(showToast = false)
+            logText.text = WhatsAppBotService.getLogsSnapshot()
+            Toast.makeText(this, "Logs & Engine DB refreshed.", Toast.LENGTH_SHORT).show()
+        }
+
         findViewById<Button>(R.id.btnBatteryExempt).setOnClickListener {
             promptBatteryOptimizationExemption()
         }
@@ -555,7 +778,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         val immediateSwitches = listOf(
             masterSwitch, switchAutoReply, switchGroupAi, switchReactions,
             switchStoryAuto, switchAntiLink, switchAntiSticker, switchHumanTyping,
-            switchSelfChat, switchOwnerPause, switchSkillsEnabled, switchVoiceRead, switchVoiceReply
+            switchSelfChat, switchOwnerPause, switchZeroToken, switchSkillsEnabled, switchVoiceRead, switchVoiceReply
         )
         for (sw in immediateSwitches) {
             sw.setOnCheckedChangeListener { _, isChecked ->
@@ -888,6 +1111,12 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     override fun onLogsUpdated(logsText: String) {
         runOnUiThread {
             logText.text = logsText
+        }
+    }
+
+    override fun onSettingsChanged() {
+        runOnUiThread {
+            loadUiFromStore()
         }
     }
 }
