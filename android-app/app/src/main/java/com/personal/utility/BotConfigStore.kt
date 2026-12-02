@@ -57,6 +57,9 @@ data class BotSettings(
     val storyCooldownMin: Int = 1,
     val ownerTakeoverEnabled: Boolean = true,
     val takeoverPauseMin: Int = 30,
+    val groupCustomRule: String = "গ্রুপে সবার সাথে আলাদাভাবে নাম ধরে প্রাসঙ্গিক ও যুক্তি দিয়ে মানুষের মতো কথা বলবে।",
+    val groupMaxPeople: Int = 0, // 0 = all members
+    val strictAdminModeration: Boolean = false,
     val serviceShouldRun: Boolean = false,
     val githubRepo: String = "ifxnoteedge81-spec/AURA-Assistant"
 )
@@ -113,6 +116,9 @@ class BotConfigStore(context: Context) {
             storyCooldownMin = prefs.getInt("storyCooldownMin", 1).coerceIn(0, 1440),
             ownerTakeoverEnabled = prefs.getBoolean("ownerTakeoverEnabled", true),
             takeoverPauseMin = prefs.getInt("takeoverPauseMin", 30).coerceIn(1, 1440),
+            groupCustomRule = prefs.getString("groupCustomRule", BotSettings().groupCustomRule) ?: BotSettings().groupCustomRule,
+            groupMaxPeople = prefs.getInt("groupMaxPeople", 0).coerceIn(0, 100),
+            strictAdminModeration = prefs.getBoolean("strictAdminModeration", false),
             serviceShouldRun = prefs.getBoolean("serviceShouldRun", false),
             githubRepo = savedRepo.ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" }
         )
@@ -156,6 +162,9 @@ class BotConfigStore(context: Context) {
             .putInt("storyCooldownMin", s.storyCooldownMin.coerceIn(0, 1440))
             .putBoolean("ownerTakeoverEnabled", s.ownerTakeoverEnabled)
             .putInt("takeoverPauseMin", s.takeoverPauseMin.coerceIn(1, 1440))
+            .putString("groupCustomRule", s.groupCustomRule.trim())
+            .putInt("groupMaxPeople", s.groupMaxPeople.coerceIn(0, 100))
+            .putBoolean("strictAdminModeration", s.strictAdminModeration)
             .putBoolean("serviceShouldRun", s.serviceShouldRun)
             .putString("githubRepo", s.githubRepo.trim())
             .apply()
@@ -397,6 +406,45 @@ class BotConfigStore(context: Context) {
 
     fun setGroupAiForChat(groupJid: String, enabled: Boolean) = synchronized(lock) {
         prefs.edit().putBoolean("groupai_$groupJid", enabled).apply()
+    }
+
+    fun getGroupCustomRule(groupJid: String, settings: BotSettings): String = synchronized(lock) {
+        val explicit = prefs.getString("grouprule_$groupJid", null)
+        if (!explicit.isNullOrBlank()) return@synchronized explicit
+        return@synchronized settings.groupCustomRule
+    }
+
+    fun setGroupCustomRule(groupJid: String, rule: String) = synchronized(lock) {
+        val clean = rule.trim()
+        if (clean.isEmpty()) {
+            prefs.edit().remove("grouprule_$groupJid").apply()
+        } else {
+            prefs.edit().putString("grouprule_$groupJid", clean).apply()
+        }
+    }
+
+    fun getGroupMaxPeople(groupJid: String, settings: BotSettings): Int = synchronized(lock) {
+        if (prefs.contains("groupmaxppl_$groupJid")) {
+            prefs.getInt("groupmaxppl_$groupJid", settings.groupMaxPeople).coerceIn(0, 100)
+        } else {
+            settings.groupMaxPeople
+        }
+    }
+
+    fun setGroupMaxPeople(groupJid: String, maxPeople: Int) = synchronized(lock) {
+        prefs.edit().putInt("groupmaxppl_$groupJid", maxPeople.coerceIn(0, 100)).apply()
+    }
+
+    fun isStrictAdminForGroup(groupJid: String, settings: BotSettings): Boolean = synchronized(lock) {
+        if (prefs.contains("strictadmin_$groupJid")) {
+            prefs.getBoolean("strictadmin_$groupJid", settings.strictAdminModeration)
+        } else {
+            settings.strictAdminModeration
+        }
+    }
+
+    fun setStrictAdminForGroup(groupJid: String, strict: Boolean) = synchronized(lock) {
+        prefs.edit().putBoolean("strictadmin_$groupJid", strict).apply()
     }
 
     companion object {

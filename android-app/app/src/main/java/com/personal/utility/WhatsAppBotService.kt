@@ -125,6 +125,7 @@ class WhatsAppBotService : Service() {
     private val chatQueues = ConcurrentHashMap<String, ExecutorService>()
     private val dmCooldowns = ConcurrentHashMap<String, Long>()
     private val groupCooldowns = ConcurrentHashMap<String, Long>()
+    private val groupActiveSpeakers = ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>()
     private val storyCooldowns = ConcurrentHashMap<String, Long>()
     private val seenIncomingIds = Collections.synchronizedSet(LinkedHashSet<String>())
     private val seenStoryIds = Collections.synchronizedSet(LinkedHashSet<String>())
@@ -145,6 +146,9 @@ class WhatsAppBotService : Service() {
         startKeepAliveWatchdog()
         AiBrainEngine.progressReporter = { pct, eta, detail ->
             emitProgress("ai", pct, eta, detail)
+        }
+        AiBrainEngine.errorReporter = { errMsg ->
+            appendLog(errMsg)
         }
     }
 
@@ -360,7 +364,7 @@ class WhatsAppBotService : Service() {
         val queue = chatQueues.computeIfAbsent(chatJid) { Executors.newSingleThreadExecutor() }
         queue.execute {
             try {
-                if (hasInternetConnection()) task()
+                task()
             } catch (e: Exception) {
                 appendLog("Queue error (${chatJid.substringBefore('@')}): ${e.message}")
             }
@@ -501,13 +505,15 @@ class WhatsAppBotService : Service() {
         }
 
         val senderWarnKey = senderPhone.ifBlank { rawSenderJid.substringBefore('@') }
+        val strictAdmin = if (isGroup) store.isStrictAdminForGroup(chatJid, settings) else false
+        val skipAdminMod = senderIsAdmin && !strictAdmin
 
         // 3. Group Anti-Link Protection (delete / warn / kick)
         if (isGroup && linkInspectText.isNotBlank() && !rawText.trim().startsWith(".")) {
             val linkMode = store.getGroupAntilinkMode(chatJid, settings)
             if (linkMode != "off" && AiBrainEngine.containsLink(linkInspectText)) {
-                if (senderIsAdmin) {
-                    appendLog("Anti-Link allowed link from group admin $senderName in $groupName.")
+                if (skipAdminMod) {
+                    appendLog("Anti-Link skipped group admin $senderName in $groupName (Strict Admin OFF).")
                 } else {
                     enforceGroupViolation(
                         ruleTitle = "Anti-Link Protection",
@@ -516,6 +522,7 @@ class WhatsAppBotService : Service() {
                         chatJid = chatJid,
                         groupName = groupName,
                         rawSenderJid = rawSenderJid,
+                        altSenderJid = senderJid,
                         senderWarnKey = senderWarnKey,
                         senderName = senderName,
                         msgId = msgId,
@@ -530,8 +537,8 @@ class WhatsAppBotService : Service() {
         if (isGroup && mediaKind == "sticker") {
             val stickerMode = store.getGroupAntiStickerMode(chatJid, settings)
             if (stickerMode != "off") {
-                if (senderIsAdmin) {
-                    appendLog("Anti-Sticker allowed sticker from group admin $senderName in $groupName.")
+                if (skipAdminMod) {
+                    appendLog("Anti-Sticker skipped group admin $senderName in $groupName (Strict Admin OFF).")
                 } else {
                     enforceGroupViolation(
                         ruleTitle = "Anti-Sticker Protection",
@@ -540,6 +547,7 @@ class WhatsAppBotService : Service() {
                         chatJid = chatJid,
                         groupName = groupName,
                         rawSenderJid = rawSenderJid,
+                        altSenderJid = senderJid,
                         senderWarnKey = senderWarnKey,
                         senderName = senderName,
                         msgId = msgId,
@@ -557,7 +565,9 @@ class WhatsAppBotService : Service() {
                 val badWords = store.getBadWords()
                 val lowerMsg = rawText.lowercase()
                 if (badWords.any { w -> lowerMsg.contains(w) }) {
-                    if (!senderIsAdmin) {
+                    if (skipAdminMod) {
+                        appendLog("Anti-Badword skipped group admin $senderName in $groupName (Strict Admin OFF).")
+                    } else {
                         enforceGroupViolation(
                             ruleTitle = "Anti-Badword Protection",
                             reasonText = "restricted words are not allowed here",
@@ -565,6 +575,7 @@ class WhatsAppBotService : Service() {
                             chatJid = chatJid,
                             groupName = groupName,
                             rawSenderJid = rawSenderJid,
+                            altSenderJid = senderJid,
                             senderWarnKey = senderWarnKey,
                             senderName = senderName,
                             msgId = msgId,
@@ -627,16 +638,27 @@ class WhatsAppBotService : Service() {
             return
         }
 
-        // 5. Group AI Clone
+        // 5. Group AI Clone (per-member cooldown + active speaker cap + custom group rule)
         if (isGroup) {
             if (!store.isGroupAiEnabledForChat(chatJid, settings.groupAiEnabled)) {
                 store.appendTurn(chatJid, "user", "$senderName: $effectiveText")
                 return
             }
             val now = System.currentTimeMillis()
-            val lastGrp = groupCooldowns[chatJid] ?: 0L
-            val canTextReply = now - lastGrp >= settings.groupCooldownSec * 1000L
+            val maxPeople = store.getGroupMaxPeople(chatJid, settings)
+            val speakerMap = groupActiveSpeakers.computeIfAbsent(chatJid) { ConcurrentHashMap() }
+            speakerMap.entries.removeIf { now - it.value > 15 * 60_000L }
+            val withinPeopleCap = maxPeople <= 0 ||
+                speakerMap.containsKey(senderWarnKey) ||
+                speakerMap.size < maxPeople ||
+                isDirectlyAddressed
 
+            val memberCooldownKey = "$chatJid::$senderWarnKey"
+            val lastMemberReply = groupCooldowns[memberCooldownKey] ?: 0L
+            val cooldownPassed = settings.groupCooldownSec <= 0 || (now - lastMemberReply >= settings.groupCooldownSec * 1000L)
+            val canTextReply = withinPeopleCap && (cooldownPassed || isDirectlyAddressed)
+
+            val effectiveGroupRule = store.getGroupCustomRule(chatJid, settings)
             val turns = store.getTurns(chatJid)
             val decision = AiBrainEngine.generateGroupAction(
                 settings = settings,
@@ -646,7 +668,8 @@ class WhatsAppBotService : Service() {
                 incomingText = effectiveText,
                 turns = turns,
                 isDirectlyAddressed = isDirectlyAddressed,
-                canTextReply = canTextReply
+                canTextReply = canTextReply,
+                effectiveGroupRule = effectiveGroupRule
             )
 
             store.appendTurn(chatJid, "user", "$senderName: $effectiveText")
@@ -661,14 +684,16 @@ class WhatsAppBotService : Service() {
             }
 
             if ((decision.action == "reply" || decision.action == "reply_and_react") && decision.replyText.isNotBlank()) {
-                groupCooldowns[chatJid] = System.currentTimeMillis()
+                val replyTs = System.currentTimeMillis()
+                groupCooldowns[memberCooldownKey] = replyTs
+                speakerMap[senderWarnKey] = replyTs
                 val quoteId = if (decision.shouldQuote) msgId else ""
                 val quoteSender = if (decision.shouldQuote) rawSenderJid else ""
                 val quoteTxt = if (decision.shouldQuote) rawText else ""
                 sendHumanizedText(chatJid, rawSenderJid, msgId, decision.replyText, quoteId, quoteSender, quoteTxt, settings)
                 store.appendTurn(chatJid, "assistant", decision.replyText)
                 store.incrementDailyReplyCount()
-                appendLog("Group reply ($groupName · ${decision.providerUsed})")
+                appendLog("Group reply ($groupName -> $senderName · ${decision.providerUsed})")
             }
             return
         }
@@ -748,34 +773,59 @@ class WhatsAppBotService : Service() {
         chatJid: String,
         groupName: String,
         rawSenderJid: String,
+        altSenderJid: String,
         senderWarnKey: String,
         senderName: String,
         msgId: String,
         botIsAdmin: Boolean
     ) {
         val tag = senderWarnKey.ifBlank { rawSenderJid.substringBefore('@') }
-        if ((mode == "delete" || mode == "kick") && botIsAdmin) {
-            try {
-                Wabridge.deleteMessage(chatJid, rawSenderJid, msgId)
-            } catch (e: Exception) {
-                appendLog("$ruleTitle delete error ($groupName): ${e.message}")
+        if (mode == "delete" || mode == "kick") {
+            var deleted = false
+            var deleteErr: Exception? = null
+            val targetJids = listOf(rawSenderJid, altSenderJid).filter { it.isNotBlank() }.distinct()
+            for (target in targetJids) {
+                try {
+                    Wabridge.deleteMessage(chatJid, target, msgId)
+                    deleted = true
+                    break
+                } catch (e: Exception) {
+                    deleteErr = e
+                }
             }
-        } else if ((mode == "delete" || mode == "kick") && !botIsAdmin) {
-            appendLog("$ruleTitle delete skipped in $groupName: Make bot Group Admin.")
+            if (deleted) {
+                appendLog("$ruleTitle silently deleted message from $senderName in $groupName.")
+            } else {
+                val hint = if (!botIsAdmin) "Bot must be Group Admin." else (deleteErr?.message ?: "unknown error")
+                appendLog("$ruleTitle delete failed in $groupName ($hint)")
+            }
+            if (mode == "delete") {
+                // Silent delete mode: NEVER send a warning SMS into the group
+                return
+            }
         }
 
         if (mode == "kick") {
-            if (botIsAdmin) {
+            var kicked = false
+            var kickErr: Exception? = null
+            val targetJids = listOf(rawSenderJid, altSenderJid).filter { it.isNotBlank() }.distinct()
+            for (target in targetJids) {
                 try {
-                    Wabridge.kickGroupMember(chatJid, rawSenderJid)
-                    store.resetGroupWarning(chatJid, senderWarnKey)
-                    Wabridge.sendText(chatJid, "💥 *$ruleTitle*\n@$tag removed because $reasonText.", "", "", "", rawSenderJid)
-                    appendLog("$ruleTitle kicked $senderName in $groupName")
+                    Wabridge.kickGroupMember(chatJid, target)
+                    kicked = true
+                    break
                 } catch (e: Exception) {
-                    appendLog("$ruleTitle kick error: ${e.message}")
+                    kickErr = e
                 }
+            }
+            if (kicked) {
+                store.resetGroupWarning(chatJid, senderWarnKey)
+                try {
+                    Wabridge.sendText(chatJid, "💥 *$ruleTitle*\n@$tag removed because $reasonText.", "", "", "", rawSenderJid)
+                } catch (_: Exception) {}
+                appendLog("$ruleTitle kicked $senderName in $groupName")
             } else {
-                Wabridge.sendText(chatJid, "⚠️ *$ruleTitle*\n@$tag, $reasonText! (Make bot admin to auto-remove)", msgId, rawSenderJid, "", rawSenderJid)
+                appendLog("$ruleTitle kick failed in $groupName: ${kickErr?.message ?: "Make bot Group Admin"}")
             }
             return
         }
@@ -793,17 +843,16 @@ class WhatsAppBotService : Service() {
             }
         }
 
-        val statusLine = if (mode == "delete" && botIsAdmin) "Message deleted!" else "Please stop!"
         try {
             Wabridge.sendText(
                 chatJid,
-                "⚠️ *$ruleTitle*\n@$tag, $reasonText. $statusLine (Warning $warns/3)",
-                if (mode == "warn") msgId else "",
-                if (mode == "warn") rawSenderJid else "",
+                "⚠️ *$ruleTitle*\n@$tag, $reasonText. Please stop! (Warning $warns/3)",
+                msgId,
+                rawSenderJid,
                 "",
                 rawSenderJid
             )
-            appendLog("$ruleTitle ($mode, warn $warns/3) in $groupName -> $senderName")
+            appendLog("$ruleTitle (warn $warns/3) in $groupName -> $senderName")
         } catch (e: Exception) {
             appendLog("$ruleTitle warn send error: ${e.message}")
         }
@@ -873,13 +922,19 @@ class WhatsAppBotService : Service() {
                 val asMode = store.getGroupAntiStickerMode(chatJid, settings)
                 val abMode = store.getGroupAntiBadMode(chatJid)
                 val gaiOn = store.isGroupAiEnabledForChat(chatJid, settings.groupAiEnabled)
+                val strictOn = store.isStrictAdminForGroup(chatJid, settings)
+                val pplCap = store.getGroupMaxPeople(chatJid, settings)
+                val gRule = store.getGroupCustomRule(chatJid, settings)
                 replyCmd(
                     "ℹ️ *Group Status: ${groupName.ifBlank { "WhatsApp Group" }}*\n" +
                         "• Bot is Admin: *${if (botIsAdmin) "YES" else "NO"}*\n" +
                         "• Anti-Link: *${alMode.uppercase()}*\n" +
                         "• Anti-Sticker: *${asMode.uppercase()}*\n" +
                         "• Anti-Badword: *${abMode.uppercase()}*\n" +
-                        "• Group AI: *${if (gaiOn) "ON (${settings.groupAiMode})" else "OFF"}*"
+                        "• Strict Admin Mod: *${if (strictOn) "ON" else "OFF"}*\n" +
+                        "• Group AI: *${if (gaiOn) "ON (${settings.groupAiMode})" else "OFF"}*\n" +
+                        "• People Cap: *${if (pplCap <= 0) "ALL" else "$pplCap"}* | Cooldown: *${settings.groupCooldownSec}s*\n" +
+                        "• Group Rule: *${gRule.take(100)}*"
                 )
                 return true
             }
@@ -1024,7 +1079,7 @@ class WhatsAppBotService : Service() {
                             "off" -> "🛑 *Anti-Link OFF* for this group."
                             "warn" -> "⚠️ *Anti-Link WARN Mode ON* (warns link senders, 3/3 = kick)."
                             "kick" -> "💥 *Anti-Link KICK Mode ON* (deletes link + kicks sender).$adminNote"
-                            else -> "🛡️ *Anti-Link DELETE Mode ON* (deletes links + warns sender).$adminNote"
+                            else -> "🛡️ *Anti-Link DELETE Mode ON* (silently deletes links, no SMS).$adminNote"
                         }
                     )
                 } else {
@@ -1055,7 +1110,7 @@ class WhatsAppBotService : Service() {
                             "off" -> "🛑 *Anti-Sticker OFF* for this group."
                             "warn" -> "⚠️ *Anti-Sticker WARN Mode ON* (warns sticker senders, 3/3 = kick)."
                             "kick" -> "💥 *Anti-Sticker KICK Mode ON* (deletes stickers + kicks sender).$adminNote"
-                            else -> "🛡️ *Anti-Sticker DELETE Mode ON* (deletes stickers + warns sender).$adminNote"
+                            else -> "🛡️ *Anti-Sticker DELETE Mode ON* (silently deletes stickers, no SMS).$adminNote"
                         }
                     )
                 } else {
@@ -1120,6 +1175,94 @@ class WhatsAppBotService : Service() {
                     "mode mention", "mention" -> { store.saveSettings(settings.copy(groupAiEnabled = true, groupAiMode = "mention_only")); replyCmd("🏷️ Group AI mode: *mention_only*") }
                     "mode active", "active" -> { store.saveSettings(settings.copy(groupAiEnabled = true, groupAiMode = "active_chat")); replyCmd("⚡ Group AI mode: *active_chat*") }
                     else -> replyCmd("Usage: *.groupai on|off|mode smart|mention|active*")
+                }
+                return true
+            }
+            "grouprule" -> {
+                if (!authorizedControl) return false
+                when {
+                    argLower.isBlank() || argLower == "show" -> {
+                        val curRule = if (isGroup) store.getGroupCustomRule(chatJid, settings) else settings.groupCustomRule
+                        val curCap = if (isGroup) store.getGroupMaxPeople(chatJid, settings) else settings.groupMaxPeople
+                        replyCmd("📜 *Group Rule:*\n$curRule\n• People Cap: *${if (curCap <= 0) "ALL" else "$curCap"}* | Cooldown: *${settings.groupCooldownSec}s*")
+                    }
+                    argLower == "clear" || argLower == "reset" -> {
+                        val defRule = BotSettings().groupCustomRule
+                        if (isGroup) {
+                            store.setGroupCustomRule(chatJid, "")
+                            store.setGroupMaxPeople(chatJid, 0)
+                            replyCmd("🔄 This group rule & people cap reset to default.")
+                        } else {
+                            store.saveSettings(settings.copy(groupCustomRule = defRule, groupMaxPeople = 0))
+                            replyCmd("🔄 Global Group Rule & people cap reset to default.")
+                        }
+                    }
+                    else -> {
+                        val asciiArg = SelfChatCopilot.banglaDigitsToAscii(arg)
+                        val pplMatch = Regex("(?:(\\d{1,3})\\s*জন|(\\d{1,3})\\s*(?:people|persons|members))", RegexOption.IGNORE_CASE).find(asciiArg)
+                        val parsedCap = pplMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.toIntOrNull()?.coerceIn(1, 100)
+                        if (isGroup) {
+                            store.setGroupCustomRule(chatJid, arg)
+                            if (parsedCap != null) store.setGroupMaxPeople(chatJid, parsedCap)
+                            val capNow = store.getGroupMaxPeople(chatJid, settings)
+                            replyCmd("✅ *Group Rule Saved for ${groupName.ifBlank { "this group" }}!*\n📜 $arg\n👥 People Cap: *${if (capNow <= 0) "ALL" else "$capNow"}*")
+                        } else {
+                            val updated = settings.copy(
+                                groupCustomRule = arg,
+                                groupMaxPeople = parsedCap ?: settings.groupMaxPeople
+                            )
+                            store.saveSettings(updated)
+                            replyCmd("✅ *Global Group Rule Saved!*\n📜 $arg\n👥 People Cap: *${if (updated.groupMaxPeople <= 0) "ALL" else "${updated.groupMaxPeople}"}*")
+                        }
+                    }
+                }
+                return true
+            }
+            "grouppeople" -> {
+                if (!authorizedControl) return false
+                val asciiArg = SelfChatCopilot.banglaDigitsToAscii(argLower)
+                val cap = when {
+                    asciiArg in setOf("all", "0", "unlimited", "any", "সবাই") -> 0
+                    else -> Regex("(\\d+)").find(asciiArg)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, 100)
+                }
+                if (cap == null) {
+                    replyCmd("Usage: *.grouppeople 5* | *.grouppeople all*")
+                } else if (isGroup) {
+                    store.setGroupMaxPeople(chatJid, cap)
+                    replyCmd("👥 Group People Cap set to *${if (cap == 0) "ALL members" else "$cap people"}*.")
+                } else {
+                    store.saveSettings(settings.copy(groupMaxPeople = cap))
+                    replyCmd("👥 Global Group People Cap set to *${if (cap == 0) "ALL members" else "$cap people"}*.")
+                }
+                return true
+            }
+            "groupcooldown" -> {
+                if (!authorizedControl) return false
+                val asciiArg = SelfChatCopilot.banglaDigitsToAscii(argLower)
+                val sec = Regex("(\\d+)").find(asciiArg)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, 300)
+                if (sec == null) {
+                    replyCmd("Usage: *.groupcooldown <0-300>*")
+                } else {
+                    store.saveSettings(settings.copy(groupCooldownSec = sec))
+                    replyCmd("⏳ Group per-member cooldown set to *${sec}s*.")
+                }
+                return true
+            }
+            "strictadmin" -> {
+                if (!authorizedControl) return false
+                val on = when (argLower) {
+                    "on", "true", "yes" -> true
+                    "off", "false", "no" -> false
+                    else -> null
+                }
+                if (on == null) {
+                    replyCmd("Usage: *.strictadmin on|off*")
+                } else if (isGroup) {
+                    store.setStrictAdminForGroup(chatJid, on)
+                    replyCmd("🛡️ *Strict Admin Moderation ${if (on) "ON" else "OFF"}* for this group.")
+                } else {
+                    store.saveSettings(settings.copy(strictAdminModeration = on))
+                    replyCmd("🛡️ *Global Strict Admin Moderation ${if (on) "ON" else "OFF"}*.")
                 }
                 return true
             }

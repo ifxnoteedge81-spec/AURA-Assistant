@@ -192,6 +192,10 @@ func unwrapMessage(msg *waE2E.Message) *waE2E.Message {
 			msg = m
 			continue
 		}
+		if m := msg.GetLottieStickerMessage().GetMessage(); m != nil {
+			msg = m
+			continue
+		}
 		break
 	}
 	return msg
@@ -209,7 +213,8 @@ func extractTextAndMedia(raw *waE2E.Message) (text, matchedURL, mediaKind, react
 		return conv, "", "text", "", nil
 	}
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
-		return ext.GetText(), ext.GetMatchedText(), "text", "", ext.GetContextInfo()
+		extraURL := strings.TrimSpace(strings.Join([]string{ext.GetMatchedText(), ext.GetCanonicalURL()}, " "))
+		return ext.GetText(), extraURL, "text", "", ext.GetContextInfo()
 	}
 	if img := msg.GetImageMessage(); img != nil {
 		return img.GetCaption(), "", "image", "", img.GetContextInfo()
@@ -227,7 +232,8 @@ func extractTextAndMedia(raw *waE2E.Message) (text, matchedURL, mediaKind, react
 		return "", "", "audio", "", aud.GetContextInfo()
 	}
 	if doc := msg.GetDocumentMessage(); doc != nil {
-		return doc.GetCaption(), "", "document", "", doc.GetContextInfo()
+		docText := strings.TrimSpace(strings.Join([]string{doc.GetCaption(), doc.GetFileName()}, " "))
+		return docText, "", "document", "", doc.GetContextInfo()
 	}
 	return "", "", "text", "", nil
 }
@@ -368,8 +374,15 @@ func handleWhatsAppEvent(rawEvt any) {
 					pLID := p.LID.ToNonAD()
 					isBot := (!selfID.IsEmpty() && (pNonAD.User == selfID.User || pPhone.User == selfID.User)) ||
 						(!selfLID.IsEmpty() && (pNonAD.User == selfLID.User || pLID.User == selfLID.User))
-					if isBot && (p.IsAdmin || p.IsSuperAdmin) {
-						botIsAdmin = true
+					if isBot {
+						if !pLID.IsEmpty() {
+							selfLID = pLID
+						} else if pNonAD.Server == types.HiddenUserServer {
+							selfLID = pNonAD
+						}
+						if p.IsAdmin || p.IsSuperAdmin {
+							botIsAdmin = true
+						}
 					}
 					isSender := (pNonAD.User != "" && (pNonAD.User == sNonAD.User || pNonAD.User == resolvedSender.User || (!sAltNonAD.IsEmpty() && pNonAD.User == sAltNonAD.User))) ||
 						(pPhone.User != "" && (pPhone.User == resolvedSender.User || pPhone.User == sNonAD.User)) ||

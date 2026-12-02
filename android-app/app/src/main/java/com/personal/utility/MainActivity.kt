@@ -90,6 +90,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var switchReactions: Switch
     private lateinit var switchStoryAuto: Switch
     private lateinit var switchAntiLink: Switch
+    private lateinit var switchAntiSticker: Switch
     private lateinit var switchHumanTyping: Switch
     private lateinit var switchSelfChat: Switch
     private lateinit var currentVersionText: TextView
@@ -172,6 +173,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         switchReactions = findViewById(R.id.switchReactions)
         switchStoryAuto = findViewById(R.id.switchStoryAuto)
         switchAntiLink = findViewById(R.id.switchAntiLink)
+        switchAntiSticker = findViewById(R.id.switchAntiSticker)
         switchHumanTyping = findViewById(R.id.switchHumanTyping)
         switchSelfChat = findViewById(R.id.switchSelfChat)
         currentVersionText = findViewById(R.id.currentVersionText)
@@ -418,6 +420,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         switchReactions.isChecked = s.reactionsEnabled
         switchStoryAuto.isChecked = s.storyAutoEnabled
         switchAntiLink.isChecked = s.antiLinkEnabled
+        switchAntiSticker.isChecked = s.antiStickerEnabled
         switchHumanTyping.isChecked = s.humanTypingEnabled
         switchSelfChat.isChecked = s.selfChatEnabled
         githubRepoInput.setText(s.githubRepo)
@@ -433,7 +436,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         apiStatusBadge.text = if (count > 0) {
             "Active AI Keys: $count Gemini Slot(s)$orTag"
         } else {
-            "AI Engine: Add Gemini Key #1 (or more for rotation)"
+            "AI Engine: Offline Smart Mode Active (Add Gemini Key for Full AI)"
         }
     }
 
@@ -462,6 +465,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             reactionsEnabled = switchReactions.isChecked,
             storyAutoEnabled = switchStoryAuto.isChecked,
             antiLinkEnabled = switchAntiLink.isChecked,
+            antiStickerEnabled = switchAntiSticker.isChecked,
             humanTypingEnabled = switchHumanTyping.isChecked,
             selfChatEnabled = switchSelfChat.isChecked,
             githubRepo = githubRepoInput.text.toString().trim().ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" }
@@ -492,7 +496,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
 
         val immediateSwitches = listOf(
             masterSwitch, switchAutoReply, switchGroupAi, switchReactions,
-            switchStoryAuto, switchAntiLink, switchHumanTyping, switchSelfChat, switchOwnerPause
+            switchStoryAuto, switchAntiLink, switchAntiSticker, switchHumanTyping, switchSelfChat, switchOwnerPause
         )
         for (sw in immediateSwitches) {
             sw.setOnCheckedChangeListener { _, isChecked ->

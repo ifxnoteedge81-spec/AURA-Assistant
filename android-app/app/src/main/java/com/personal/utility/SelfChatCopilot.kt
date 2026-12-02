@@ -5,8 +5,15 @@ import wabridge.Wabridge
 
 object SelfChatCopilot {
 
+    fun banglaDigitsToAscii(raw: String): String {
+        val map = mapOf('০' to '0', '১' to '1', '২' to '2', '৩' to '3', '৪' to '4', '৫' to '5', '৬' to '6', '৭' to '7', '৮' to '8', '৯' to '9')
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) sb.append(map[ch] ?: ch)
+        return sb.toString()
+    }
+
     fun normalizePhoneDigits(raw: String): String {
-        var digits = raw.filter { it.isDigit() }
+        var digits = banglaDigitsToAscii(raw).filter { it.isDigit() }
         if (digits.startsWith("01") && digits.length == 11) {
             digits = "88$digits"
         } else if (digits.startsWith("1") && digits.length == 10) {
@@ -91,8 +98,11 @@ object SelfChatCopilot {
                 appendLine("• Reactions: *${if (settings.reactionsEnabled) "ON" else "OFF"}* | Story Auto: *${if (settings.storyAutoEnabled) "ON" else "OFF"}*")
                 appendLine("• Anti-Link (Global): *${if (settings.antiLinkEnabled) "ON (${settings.antiLinkAction})" else "OFF"}*")
                 appendLine("• Anti-Sticker (Global): *${if (settings.antiStickerEnabled) "ON (${settings.antiStickerAction})" else "OFF"}*")
+                appendLine("• Strict Admin Mod: *${if (settings.strictAdminModeration) "ON" else "OFF"}*")
                 appendLine("• Typing Delay: *${if (settings.humanTypingEnabled) "ON" else "OFF"}* | Owner Pause: *${if (settings.ownerTakeoverEnabled) "ON (${settings.takeoverPauseMin}m)" else "OFF"}*")
                 appendLine("• AI Model: *${settings.geminiModel}* | Tone: *${settings.assistantTone}*")
+                appendLine("• Group People Cap: *${if (settings.groupMaxPeople <= 0) "ALL" else "${settings.groupMaxPeople}"}* | Cooldown: *${settings.groupCooldownSec}s*")
+                appendLine("• Group Rule: *${settings.groupCustomRule.take(90)}*")
                 appendLine("• Daily Replies: *$daily / ${settings.dailyLimit}*")
                 append("• Active Contact Rules: *${policies.size}* | Badwords: *${store.getBadWords().size}*")
             }
@@ -116,7 +126,7 @@ object SelfChatCopilot {
                 groupSummaries.forEachIndexed { idx, (_, name, count) ->
                     appendLine("${idx + 1}. *$name* ($count members) -> use *#${idx + 1}*")
                 }
-                append("\nExample: *antilink delete on #1* or *antisticker warn #1*")
+                append("\nExample: *antilink delete on #1* or *antisticker delete on #1*")
             }
         }
 
@@ -128,7 +138,7 @@ object SelfChatCopilot {
             return "✅ Cleared all Owner Manual Takeover Pauses ($count chat(s) resumed)."
         }
 
-        Regex("""^takeover\s+(\d{1,4})$""", RegexOption.IGNORE_CASE).find(lower)?.let { m ->
+        Regex("""^takeover\s+(\d{1,4})$""", RegexOption.IGNORE_CASE).find(banglaDigitsToAscii(lower))?.let { m ->
             val mins = m.groupValues[1].toIntOrNull()?.coerceIn(1, 1440) ?: 30
             val updated = settings.copy(ownerTakeoverEnabled = true, takeoverPauseMin = mins)
             store.saveSettings(updated); onSettingsChanged(updated)
@@ -175,7 +185,7 @@ object SelfChatCopilot {
                     "off" -> "🛑 *Anti-Link OFF* for group *$gName*."
                     "warn" -> "⚠️ *Anti-Link WARN Mode ON* for group *$gName* (warns link senders, 3/3 = kick)."
                     "kick" -> "💥 *Anti-Link KICK Mode ON* for group *$gName* (deletes link + kicks sender)."
-                    else -> "🛡️ *Anti-Link DELETE Mode ON* for group *$gName* (deletes links + warns sender)."
+                    else -> "🛡️ *Anti-Link DELETE Mode ON* for group *$gName* (silently deletes links, no SMS)."
                 }
             }
 
@@ -186,7 +196,7 @@ object SelfChatCopilot {
                     "off" -> "🛑 *Anti-Sticker OFF* for group *$gName*."
                     "warn" -> "⚠️ *Anti-Sticker WARN Mode ON* for group *$gName* (warns sticker senders, 3/3 = kick)."
                     "kick" -> "💥 *Anti-Sticker KICK Mode ON* for group *$gName* (deletes sticker + kicks sender)."
-                    else -> "🛡️ *Anti-Sticker DELETE Mode ON* for group *$gName* (deletes stickers + warns sender)."
+                    else -> "🛡️ *Anti-Sticker DELETE Mode ON* for group *$gName* (silently deletes stickers, no SMS)."
                 }
             }
 
@@ -197,6 +207,47 @@ object SelfChatCopilot {
                     "🛑 *Anti-Badword OFF* for group *$gName*."
                 } else {
                     "🛡️ *Anti-Badword ($mode)* enabled for group *$gName*."
+                }
+            }
+
+            if (Regex("""(?<![a-z])strictadmin(?![a-z])|স্ট্রিক্ট\s*এডমিন""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+                val turnOn = Regex("""(?<![a-z])(?:on|enable)(?![a-z])|অন|চালু""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+                val turnOff = Regex("""(?<![a-z])(?:off|disable)(?![a-z])|অফ|বন্ধ""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+                if (turnOn || turnOff) {
+                    store.setStrictAdminForGroup(gJid, turnOn)
+                    return if (turnOn) "🛡️ *Strict Admin Moderation ON* for *$gName* (even group admins' links/stickers will be deleted)." else "🛑 *Strict Admin Moderation OFF* for *$gName* (admins exempt)."
+                }
+            }
+
+            if (Regex("""(?<![a-z])group\s*rule(?![a-z])|গ্রুপ(?:ের)?\s*রুল""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+                val strippedRule = cleanText
+                    .replace(Regex("""^(?:আমার\s*)?(?:group\s*rule|গ্রুপ(?:ের)?\s*রুল)\s*[:\-]?\s*""", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("""(?:#|group\s*#?)\d{1,3}\b""", RegexOption.IGNORE_CASE), "")
+                    .replace(gName, "", ignoreCase = true)
+                    .trim()
+                if (strippedRule.equals("show", true) || strippedRule.isBlank()) {
+                    return "📜 *Rule for $gName:*\n${store.getGroupCustomRule(gJid, settings)}"
+                }
+                if (strippedRule.equals("clear", true) || strippedRule.equals("reset", true)) {
+                    store.setGroupCustomRule(gJid, "")
+                    return "✅ Custom rule cleared for *$gName* (using global rule)."
+                }
+                store.setGroupCustomRule(gJid, strippedRule)
+                val pplMatch = Regex("""(\d{1,3})\s*(?:জন|জনের|people|members?)""", RegexOption.IGNORE_CASE).find(banglaDigitsToAscii(strippedRule))
+                if (pplMatch != null) {
+                    val cap = pplMatch.groupValues[1].toIntOrNull()?.coerceIn(1, 100) ?: 0
+                    store.setGroupMaxPeople(gJid, cap)
+                }
+                return "✅ *Group Rule Saved for $gName:*\n\"$strippedRule\""
+            }
+
+            if (Regex("""(?<![a-z])group\s*people(?![a-z])""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+                val ascii = banglaDigitsToAscii(lower)
+                val num = Regex("""\b(\d{1,3})\b""").find(ascii)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                val cap = if (ascii.contains("all") || ascii.contains("সব")) 0 else (num ?: -1)
+                if (cap >= 0) {
+                    store.setGroupMaxPeople(gJid, cap)
+                    return "👥 *Group People Cap* for *$gName*: *${if (cap == 0) "ALL" else "$cap"}*"
                 }
             }
 
@@ -273,8 +324,8 @@ object SelfChatCopilot {
         }
 
         // 9. Global Anti-Link & Anti-Sticker controls
-        if (Regex("""^(?:antilink|anti-link|অ্যান্টি\s*লিংক)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ||
-            Regex("""(?:অ্যান্টি\s*লিংক|antilink)\s*(?:delete|warn|kick|অন|অফ|on|off)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        if (Regex("""^(?:antilink|anti-link|অ্যান্টি\s*লিংক|এন্টি\s*লিংক)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ||
+            Regex("""(?:অ্যান্টি\s*লিংক|এন্টি\s*লিংক|antilink)\s*(?:delete|warn|kick|অন|অফ|on|off)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
         ) {
             val mode = parseModerationAction(lower)
             val updated = if (mode == "off") {
@@ -287,7 +338,7 @@ object SelfChatCopilot {
                 "off" -> "🛑 *Global Anti-Link* turned OFF."
                 "warn" -> "⚠️ *Global Anti-Link WARN Mode* turned ON (warns link senders across groups)."
                 "kick" -> "💥 *Global Anti-Link KICK Mode* turned ON (deletes link + kicks sender)."
-                else -> "🛡️ *Global Anti-Link DELETE Mode* turned ON (deletes links + warns sender)."
+                else -> "🛡️ *Global Anti-Link DELETE Mode* turned ON (silently deletes links, no SMS)."
             }
         }
 
@@ -305,8 +356,59 @@ object SelfChatCopilot {
                 "off" -> "🛑 *Global Anti-Sticker* turned OFF."
                 "warn" -> "⚠️ *Global Anti-Sticker WARN Mode* turned ON (warns sticker senders across groups)."
                 "kick" -> "💥 *Global Anti-Sticker KICK Mode* turned ON (deletes sticker + kicks sender)."
-                else -> "🛡️ *Global Anti-Sticker DELETE Mode* turned ON (deletes stickers + warns sender)."
+                else -> "🛡️ *Global Anti-Sticker DELETE Mode* turned ON (silently deletes stickers, no SMS)."
             }
+        }
+
+        // 9b. Global Group Rules, Group People Cap, Group Cooldown & Strict Admin
+        if (Regex("""^(?:group\s*rule|গ্রুপ(?:ের)?\s*রুল|আমার\s*গ্রুপের\s*রুল)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ||
+            (Regex("""গ্রুপে""", RegexOption.IGNORE_CASE).containsMatchIn(lower) && Regex("""(?:কথা বলবে|যুক্তি|আলাদা|জনের সাথে)""", RegexOption.IGNORE_CASE).containsMatchIn(lower))
+        ) {
+            val ruleText = cleanText
+                .replace(Regex("""^(?:আমার\s*)?(?:group\s*rule|গ্রুপ(?:ের)?\s*রুল)\s*[:\-]?\s*""", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (ruleText.equals("show", true) || ruleText == "দেখাও" || ruleText.isBlank()) {
+                return "📜 *Current Global Group Rule:*\n${settings.groupCustomRule}\n• Active People Cap: *${if (settings.groupMaxPeople <= 0) "ALL" else settings.groupMaxPeople}* | Cooldown: *${settings.groupCooldownSec}s*"
+            }
+            if (ruleText.equals("clear", true) || ruleText.equals("reset", true)) {
+                val defRule = BotSettings().groupCustomRule
+                val updated = settings.copy(groupCustomRule = defRule, groupMaxPeople = 0)
+                store.saveSettings(updated); onSettingsChanged(updated)
+                return "✅ Group Rule reset to default:\n\"$defRule\""
+            }
+            val ascii = banglaDigitsToAscii(ruleText)
+            val pplMatch = Regex("""(\d{1,3})\s*(?:জন|জনের|people|members?)""", RegexOption.IGNORE_CASE).find(ascii)
+            val newMaxPpl = when {
+                pplMatch != null -> pplMatch.groupValues[1].toIntOrNull()?.coerceIn(1, 100) ?: settings.groupMaxPeople
+                Regex("""(?:সবার সাথে|সবাইকে|all)""", RegexOption.IGNORE_CASE).containsMatchIn(ruleText) -> 0
+                else -> settings.groupMaxPeople
+            }
+            val updated = settings.copy(groupCustomRule = ruleText, groupMaxPeople = newMaxPpl)
+            store.saveSettings(updated); onSettingsChanged(updated)
+            return "✅ *Global Group Rule Updated!*\n📜 Rule: \"$ruleText\"\n👥 People Cap: *${if (newMaxPpl == 0) "ALL members" else "$newMaxPpl members"}*"
+        }
+
+        Regex("""^(?:group\s*people|grouppeople)\s+(.+)$""", RegexOption.IGNORE_CASE).find(lower)?.let { m ->
+            val rawVal = banglaDigitsToAscii(m.groupValues[1].trim())
+            val cap = if (rawVal == "all" || rawVal == "সব" || rawVal == "0") 0 else rawVal.filter { it.isDigit() }.toIntOrNull()?.coerceIn(0, 100)
+            if (cap == null) return "Usage: *grouppeople 5* or *grouppeople all*"
+            val updated = settings.copy(groupMaxPeople = cap)
+            store.saveSettings(updated); onSettingsChanged(updated)
+            return "👥 *Global Group People Cap* set to *${if (cap == 0) "ALL members" else "$cap members"}*."
+        }
+
+        Regex("""^(?:group\s*cooldown|groupcooldown)\s*[:\-]?\s*(\d{1,3})$""", RegexOption.IGNORE_CASE).find(banglaDigitsToAscii(lower))?.let { m ->
+            val sec = m.groupValues[1].toIntOrNull()?.coerceIn(1, 300) ?: 6
+            val updated = settings.copy(groupCooldownSec = sec)
+            store.saveSettings(updated); onSettingsChanged(updated)
+            return "⏳ *Group Per-Member Cooldown* set to *${sec}s*."
+        }
+
+        Regex("""^strictadmin\s+(on|off)$""", RegexOption.IGNORE_CASE).find(lower)?.let { m ->
+            val on = m.groupValues[1].equals("on", true)
+            val updated = settings.copy(strictAdminModeration = on)
+            store.saveSettings(updated); onSettingsChanged(updated)
+            return if (on) "🛡️ *Strict Admin Moderation ON* (even admins' links/stickers will be deleted)." else "🛑 *Strict Admin Moderation OFF* (group admins exempt)."
         }
 
         // 10. Global switches & AI mode / tone / model
@@ -414,13 +516,13 @@ object SelfChatCopilot {
         }
 
         // Daily limit & DM Cooldown
-        Regex("""^(?:limit|daily\s*limit|ডেইলি\s*লিমিট)\s*[:\-]?\s*(\d{1,4})$""", RegexOption.IGNORE_CASE).find(cleanText)?.let { m ->
+        Regex("""^(?:limit|daily\s*limit|ডেইলি\s*লিমিট)\s*[:\-]?\s*(\d{1,4})$""", RegexOption.IGNORE_CASE).find(banglaDigitsToAscii(cleanText))?.let { m ->
             val cap = m.groupValues[1].toIntOrNull()?.coerceIn(5, 2000) ?: 120
             val updated = settings.copy(dailyLimit = cap)
             store.saveSettings(updated); onSettingsChanged(updated)
             return "✅ Daily Safety Limit set to *$cap*!"
         }
-        Regex("""^cooldown\s*[:\-]?\s*(\d{1,3})$""", RegexOption.IGNORE_CASE).find(cleanText)?.let { m ->
+        Regex("""^cooldown\s*[:\-]?\s*(\d{1,3})$""", RegexOption.IGNORE_CASE).find(banglaDigitsToAscii(cleanText))?.let { m ->
             val sec = m.groupValues[1].toIntOrNull()?.coerceIn(0, 120) ?: 4
             val updated = settings.copy(dmCooldownSec = sec)
             store.saveSettings(updated); onSettingsChanged(updated)
@@ -506,7 +608,7 @@ Status: *$statusLabel* | Replies Today: *${store.getDailyReplyCount()}/${setting
 
 📌 *1. SELF-CHAT COMMANDS (Use in Your Own Number Chat — with or without `.`)*
 • *help* / *commands* -> Show this full list
-• *status* -> Live bot & moderation status
+• *status* -> Live bot, group rule & moderation status
 • *ping* -> Check connection latency
 • *groups* -> List joined groups with #numbers
 • *ai <question>* -> Ask Gemini/OpenRouter directly
@@ -514,6 +616,11 @@ Status: *$statusLabel* | Replies Today: *${store.getDailyReplyCount()}/${setting
 • *autoreply on* / *autoreply off* -> DM Auto-Reply ON/OFF
 • *groupai on* / *groupai off* -> Global Group AI ON/OFF
 • *groupai mode smart|mention|active* -> Group AI mode
+• *grouprule <your rule>* -> Set custom Group AI rule (or *grouprule #1 <rule>*)
+• *grouprule show* / *grouprule clear* -> View or reset Group rule
+• *grouppeople <number|all>* -> Max active members in group (e.g. *5* or *all*)
+• *groupcooldown <seconds>* -> Group per-member reply cooldown (1-300s)
+• *strictadmin on|off* -> Enforce Anti-Link/Sticker even on group admins
 • *react on* / *react off* -> Emoji Reactions ON/OFF
 • *story on* / *story off* -> Story Auto View/React/Reply
 • *typing on* / *typing off* -> Human typing delay ON/OFF
@@ -527,19 +634,22 @@ Status: *$statusLabel* | Replies Today: *${store.getDailyReplyCount()}/${setting
 • *send <phone> <message>* -> Direct DM from self-chat
 
 🛡️ *2. MODERATION COMMANDS (Use in Group as `.cmd` OR Self-Chat with `#1`)*
-• *.antilink delete on* / *.antilink on* -> Delete links + warn
+• *.antilink delete on* / *.antilink on* -> Silent delete links (no spam SMS)
 • *.antilink warn* -> Warn link senders (3/3 kick)
 • *.antilink kick* -> Delete link + instant kick
 • *.antilink off* -> Disable Anti-Link
-• *.antisticker delete on* / *.antisticker on* -> Delete stickers + warn
+• *.antisticker delete on* / *.antisticker on* -> Silent delete stickers
 • *.antisticker warn* -> Warn sticker senders (3/3 kick)
 • *.antisticker kick* -> Delete sticker + instant kick
 • *.antisticker off* -> Disable Anti-Sticker
 • *.antibad delete on* / *.antibad warn* / *.antibad off* -> Badword filter
 • *.addbadword <word>* / *.delbadword <word>* / *.badwords*
+• *.strictadmin on|off* -> Also moderate group admins
 
 👥 *3. GROUP ADMIN COMMANDS (Use Inside Any Group)*
-• *.groupinfo* -> Check group protections & admin status
+• *.groupinfo* -> Check group protections, rule & admin status
+• *.grouprule <rule>* -> Set custom rule for this group
+• *.grouppeople <count|all>* -> Set active people limit for this group
 • *.kick* (@tag / reply / phone) -> Remove member
 • *.add <phone>* -> Add member to group
 • *.promote* / *.demote* (@tag / reply / phone) -> Admin role

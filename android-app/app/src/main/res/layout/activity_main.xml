@@ -640,7 +640,15 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="Group Anti-Link Auto-Delete"
+                android:text="Group Anti-Link Auto-Delete (Silent)"
+                android:textColor="#E2E8F0" />
+
+            <Switch
+                android:id="@+id/switchAntiSticker"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Group Anti-Sticker Auto-Delete (Silent)"
                 android:textColor="#E2E8F0" />
 
             <Switch
