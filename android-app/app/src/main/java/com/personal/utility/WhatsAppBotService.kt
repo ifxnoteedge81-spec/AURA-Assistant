@@ -41,6 +41,7 @@ class WhatsAppBotService : Service() {
         const val ACTION_LOGOUT = "com.personal.utility.ACTION_LOGOUT"
         const val ACTION_RESET_SESSION = "com.personal.utility.ACTION_RESET_SESSION"
         const val ACTION_HEARTBEAT = "com.personal.utility.ACTION_HEARTBEAT"
+        const val ACTION_RESTORE_NOTIF = "com.personal.utility.ACTION_RESTORE_NOTIF"
         const val EXTRA_PHONE = "extra_phone"
         private const val CHANNEL_ID = "wanexus_wa_channel_v2"
         private const val NOTIF_ID = 1001
@@ -128,6 +129,7 @@ class WhatsAppBotService : Service() {
     private val seenStoryIds = Collections.synchronizedSet(LinkedHashSet<String>())
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var audioKeepAlive: KeepAliveAudioEngine? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
     private var stopRequested = false
@@ -135,6 +137,7 @@ class WhatsAppBotService : Service() {
     override fun onCreate() {
         super.onCreate()
         store = BotConfigStore(this)
+        audioKeepAlive = KeepAliveAudioEngine(this)
         createNotificationChannel()
         acquireWakeLock()
         registerNetworkWatchdog()
@@ -153,6 +156,7 @@ class WhatsAppBotService : Service() {
             ACTION_STOP -> {
                 stopRequested = true
                 cancelWatchdogPulse()
+                audioKeepAlive?.stop()
                 val cur = store.loadSettings()
                 store.saveSettings(cur.copy(serviceShouldRun = false))
                 workerExecutor.execute {
@@ -184,6 +188,7 @@ class WhatsAppBotService : Service() {
             ACTION_LOGOUT -> {
                 stopRequested = true
                 cancelWatchdogPulse()
+                audioKeepAlive?.stop()
                 val cur = store.loadSettings()
                 store.saveSettings(cur.copy(serviceShouldRun = false))
                 workerExecutor.execute {
@@ -197,9 +202,18 @@ class WhatsAppBotService : Service() {
                 }
                 return START_STICKY
             }
+            ACTION_RESTORE_NOTIF -> {
+                if (!stopRequested) {
+                    ensureForeground("WaNexus 24/7 · $currentStatus")
+                    acquireWakeLock()
+                    audioKeepAlive?.start()
+                }
+                return START_STICKY
+            }
             ACTION_HEARTBEAT -> {
                 stopRequested = false
                 acquireWakeLock()
+                audioKeepAlive?.start()
                 scheduleWatchdogPulse()
                 workerExecutor.execute {
                     if (hasInternetConnection()) {
@@ -218,6 +232,7 @@ class WhatsAppBotService : Service() {
                 val cur = store.loadSettings()
                 store.saveSettings(cur.copy(serviceShouldRun = true))
                 acquireWakeLock()
+                audioKeepAlive?.start()
                 scheduleWatchdogPulse()
                 val phone = intent.getStringExtra(EXTRA_PHONE)?.trim().orEmpty()
                 workerExecutor.execute {
@@ -249,6 +264,7 @@ class WhatsAppBotService : Service() {
                     store.saveSettings(cur.copy(serviceShouldRun = true))
                 }
                 acquireWakeLock()
+                audioKeepAlive?.start()
                 scheduleWatchdogPulse()
                 workerExecutor.execute {
                     startBridgeIfNeeded()
@@ -785,13 +801,24 @@ class WhatsAppBotService : Service() {
 
     private fun ensureForeground(contentText: String) {
         val openIntent = Intent(this, MainActivity::class.java)
-        val pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE)
+        val pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val restoreIntent = Intent(applicationContext, WhatsAppBotService::class.java).setAction(ACTION_RESTORE_NOTIF)
+        val deletePi = PendingIntent.getForegroundService(
+            applicationContext,
+            2005,
+            restoreIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("WaNexus WhatsApp 24/7")
             .setContentText(contentText)
             .setSmallIcon(R.drawable.ic_wa_shield)
             .setContentIntent(pi)
+            .setDeleteIntent(deletePi)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOngoing(true)
+            .setAutoCancel(false)
             .setOnlyAlertOnce(true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
@@ -800,10 +827,18 @@ class WhatsAppBotService : Service() {
 
         when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+                startForeground(
+                    NOTIF_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
             }
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                startForeground(
+                    NOTIF_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
             }
             else -> {
                 startForeground(NOTIF_ID, notif)
@@ -906,11 +941,12 @@ class WhatsAppBotService : Service() {
                 pulseIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            am.setAndAllowWhileIdle(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                SystemClock.elapsedRealtime() + 90_000L,
-                pi
-            )
+            val triggerAt = SystemClock.elapsedRealtime() + 60_000L
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
         } catch (_: Exception) {
         }
     }
@@ -961,7 +997,7 @@ class WhatsAppBotService : Service() {
                     PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
                 )
                 val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-                am?.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1500L, pi)
+                am?.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1000L, pi)
             } catch (_: Exception) {
             }
         }
@@ -976,6 +1012,7 @@ class WhatsAppBotService : Service() {
             networkCallback?.let { cm?.unregisterNetworkCallback(it) }
         } catch (_: Exception) {}
         watchdogExecutor.shutdownNow()
+        audioKeepAlive?.stop()
         releaseWakeLock()
         for (q in chatQueues.values) q.shutdownNow()
         chatQueues.clear()

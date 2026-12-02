@@ -2,7 +2,9 @@ package com.personal.utility
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlarmManager
 import android.app.AlertDialog
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -182,10 +184,15 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         val ignoringBattery = pm?.isIgnoringBatteryOptimizations(packageName) == true
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val bgDataRestricted = cm?.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+        val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        val exactAlarmOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am?.canScheduleExactAlarms() == true else true
         batteryStatusText.text = buildString {
-            append(if (ignoringBattery) "Battery: Unrestricted ✅" else "Battery: Restricted ⚠️ (Tap Allow 24/7)")
-            append("  |  ")
-            append(if (!bgDataRestricted) "Bg Data: Unrestricted ✅" else "Bg Data: Restricted ⚠️")
+            append(if (ignoringBattery) "Battery ✅" else "Battery ⚠️")
+            append(" | ")
+            append(if (!bgDataRestricted) "BgData ✅" else "BgData ⚠️")
+            append(" | ")
+            append(if (exactAlarmOk) "ExactAlarm ✅" else "ExactAlarm ⚠️")
+            append(" | Anti-Freeze Active")
         }
     }
 
@@ -206,10 +213,32 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
     }
 
+    private fun openOemAutostartOrAppInfo() {
+        val candidates = listOf(
+            Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+            Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity")),
+            Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startupapp.StartupAppListActivity")),
+            Intent().setComponent(ComponentName("com.oplus.battery", "com.oplus.powermanager.fuelgaue.PowerControlActivity")),
+            Intent().setComponent(ComponentName("com.coloros.oppoguardelf", "com.coloros.powermanager.fuelgaue.PowerConsumptionActivity"))
+        )
+        for (i in candidates) {
+            try {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(i)
+                Toast.makeText(this, "Turn ON Auto-Launch & Allow Background Activity for WaNexus", Toast.LENGTH_LONG).show()
+                return
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            Toast.makeText(this, "Open Battery usage -> Allow background activity + Auto-launch", Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {}
+    }
+
     private fun openUnrestrictedDataAndShowChecklist() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val restricted = cm?.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
-        if (restricted) {
+        if (cm?.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED) {
             try {
                 startActivity(
                     Intent(
@@ -218,16 +247,25 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                     )
                 )
                 return
-            } catch (_: Exception) {
+            } catch (_: Exception) {}
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            if (am != null && !am.canScheduleExactAlarms()) {
+                try {
+                    startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+                    Toast.makeText(this, "Allow Alarms & Reminders so 24/7 watchdog wakes reliably!", Toast.LENGTH_LONG).show()
+                    return
+                } catch (_: Exception) {}
             }
         }
         AlertDialog.Builder(this)
-            .setTitle("24/7 Background Socket Checklist")
+            .setTitle("24/7 Background Checklist (Realme/ColorOS)")
             .setMessage(
-                "Realme / ColorOS / Android 14-16 ফোনে মিনিমাইজ করলেও WebSocket বন্ধ না হতে চাইলে এই ৩টি সেটিং নিশ্চিত করুন:\n\n" +
-                    "1. Autostart / App Info -> Battery usage -> Allow background activity + Allow auto-launch ON দিন।\n" +
-                    "2. App Info -> Mobile data & Wi-Fi -> Background data + Unrestricted data usage ON দিন।\n" +
-                    "3. Recent Apps (মিনিমাইজ স্ক্রিন) এ WaNexus কার্ডের ওপর ৩-ডট/মেনু থেকে 'Lock' করে রাখুন।"
+                "ব্যাকগ্রাউন্ড সকেট ১০০% অবিচ্ছিন্ন রাখতে নিচের ৩টি বিষয় নিশ্চিত করুন:\n\n" +
+                    "1. Autostart / App Info -> Battery usage -> Allow background activity ও Auto-launch ON রাখুন।\n" +
+                    "2. App Info -> Mobile data & Wi-Fi -> Background data ON রাখুন।\n" +
+                    "3. Recent Apps (মিনিমাইজ স্ক্রিন)-এ WaNexus কার্ডের মেনু থেকে 'Lock' করে দিন।"
             )
             .setPositiveButton("Open App Info") { _, _ ->
                 try {
@@ -393,11 +431,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
 
         findViewById<Button>(R.id.btnAppAutostart).setOnClickListener {
-            try {
-                val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-                startActivity(i)
-                Toast.makeText(this, "Turn ON: Allow background activity + Allow auto-launch + Background data", Toast.LENGTH_LONG).show()
-            } catch (_: Exception) {}
+            openOemAutostartOrAppInfo()
         }
 
         findViewById<Button>(R.id.btnUnrestrictedData).setOnClickListener {
