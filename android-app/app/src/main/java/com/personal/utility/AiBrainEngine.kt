@@ -1,5 +1,6 @@
 package com.personal.utility
 
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -160,9 +161,11 @@ object AiBrainEngine {
     }
 
     private fun toneInstruction(tone: String): String = when (tone) {
-        "warm_polite" -> "Warm, heartfelt, caring, humble, and helpful in natural Bengali/Banglish/English."
-        "executive_formal" -> "Crisp, respectful, executive assistant demeanor—concise, polite, and clear."
-        "sharp_shut_down" -> "Confident, sharp-tongued, and logical—firmly counter flawed arguments and shut down time-wasters politely."
+        "warm_polite", "polite" -> "Warm, heartfelt, caring, humble, and helpful in natural Bengali/Banglish/English."
+        "executive_formal", "formal" -> "Crisp, respectful, executive assistant demeanor—concise, polite, and clear."
+        "sharp_shut_down", "sharp" -> "Confident, sharp-tongued, and logical—firmly counter flawed arguments and shut down time-wasters politely."
+        "debate" -> "Sharp-minded, witty, and fiercely logical—give clear rational counter-arguments, ask probing questions, and politely win debates with facts and reasoning."
+        "flirt", "witty_flirty" -> "Emotionally expressive, charming, playfully witty, and softly flirtatious/teasing with genuine human warmth and tasteful emojis (😉, ✨, 😌, 🤭)."
         else -> "Emotionally expressive, charming, playfully witty, and softly flirtatious/teasing with genuine human warmth and tasteful emojis (😉, ✨, 😌, 🤭)."
     }
 
@@ -179,6 +182,84 @@ object AiBrainEngine {
         return candidates.firstOrNull { it.trim().lowercase() !in prevLower } ?: candidates.first()
     }
 
+    fun generateStarterMessage(
+        settings: BotSettings,
+        geminiKeys: List<String>,
+        targetName: String,
+        instructionText: String,
+        desiredStyle: String,
+        starterHint: String
+    ): String {
+        val cleanName = targetName.takeIf { it.isNotBlank() && !it.startsWith("+") }.orEmpty()
+        val greetingLead = starterHint.trim().ifBlank { "হাই" }
+        val styleNote = toneInstruction(desiredStyle.ifBlank { settings.assistantTone })
+
+        if (geminiKeys.isNotEmpty() || settings.openRouterKey.isNotBlank()) {
+            val sys = listOf(
+                "You are messaging $targetName on WhatsApp acting directly as a charming human (${settings.ownerName}).",
+                "Tone: $styleNote",
+                "Owner's exact command: $instructionText",
+                if (starterHint.isNotBlank()) "MUST open with or include: \"$starterHint\"" else "",
+                "Write ONLY 1 natural, human WhatsApp opening message in Bangla/Banglish (1-2 lines). No markdown, no quotes, no explanation."
+            ).filter { it.isNotBlank() }.joinToString("\n")
+            val (raw, _) = callAiWithFailover(
+                geminiKeys, settings.openRouterKey, settings.geminiModel,
+                sys, "Write the exact first WhatsApp message to $targetName now.", expectJson = false
+            )
+            val cleaned = raw.trim().trim('"', '“', '”')
+            if (cleaned.isNotBlank() && cleaned.length <= 320) return cleaned
+        }
+
+        val namePrefix = if (cleanName.isNotEmpty()) " $cleanName" else ""
+        return when (desiredStyle) {
+            "flirt" -> "$greetingLead$namePrefix! 😉 হঠাৎ তোমার কথা মনে পড়লো—কেমন আছো আজকে? ব্যস্ত না থাকলে একটু গল্প করি? ✨"
+            "debate" -> "$greetingLead$namePrefix! কেমন আছো? একটা সিরিয়াস বিষয়ে তোমার যুক্তি শুনতে চাচ্ছিলাম—সময় হবে একটু? 🤔"
+            "polite" -> "$greetingLead$namePrefix, কেমন আছেন? আশা করি ভালো আছেন! একটু কথা বলা যাবে? 😊"
+            "formal" -> "$greetingLead$namePrefix, আসসালামু আলাইকুম। একটি প্রয়োজনীয় বিষয়ে আপনার সাথে সংক্ষেপে কথা বলতে চাচ্ছিলাম।"
+            else -> if (starterHint.isNotBlank()) "$greetingLead$namePrefix! কেমন আছো? ✨" else "হাই$namePrefix! কেমন আছো? অনেকদিন পর নক দিলাম 😊"
+        }
+    }
+
+    fun parseUniversalCommandWithAi(
+        settings: BotSettings,
+        geminiKeys: List<String>,
+        rawCommand: String,
+        groupsSummary: String,
+        savedContactsSummary: String,
+        contextGroupJid: String = ""
+    ): JSONObject? {
+        if (geminiKeys.isEmpty() && settings.openRouterKey.isBlank()) return null
+        val sys = """
+You are the Universal Command Planner for WaNexus WhatsApp Bot. The owner writes commands primarily in Bengali (1st priority) or English (2nd priority).
+Translate the owner's natural instruction into a STRICT JSON object with:
+{
+  "actions": [
+    {
+      "type": "save_contact|send_dm|knock_all|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|toggle_feature|set_tone|set_model|set_limit|set_cooldown|clear_pause|reply_only",
+      "phone": "digits if any",
+      "name": "person/contact name if any",
+      "message": "exact text to send if send_dm or knock_all",
+      "style": "flirt|debate|polite|formal|sharp|long_engage|hold_wait|mute_ai|normal",
+      "rule": "ongoing behavioral rule or instruction",
+      "groupTarget": "group JID or #number or name or 'ALL'",
+      "excludeOthers": true or false,
+      "feature": "master|autoreply|groupai|reactions|story|antilink|antisticker|antibad|typing|takeover|strictadmin",
+      "enabled": true or false,
+      "value": "optional string/number (e.g. delete/warn/kick/smart_blend/active_chat/mention_only/minutes/seconds)",
+      "starter": "opening word e.g. হাই"
+    }
+  ],
+  "confirmText": "Short clear Bengali confirmation of what was executed"
+}
+Available Groups: $groupsSummary
+Known Contacts: $savedContactsSummary
+Current Context Group JID: ${contextGroupJid.ifBlank { "none (Self-Chat)" }}
+Return STRICT JSON ONLY. Do NOT wrap in markdown.
+        """.trimIndent()
+        val (raw, _) = callAiWithFailover(geminiKeys, settings.openRouterKey, settings.geminiModel, sys, rawCommand, expectJson = true)
+        return parseJsonSafe(raw)
+    }
+
     fun generateDmReply(
         settings: BotSettings,
         geminiKeys: List<String>,
@@ -186,7 +267,9 @@ object AiBrainEngine {
         incomingText: String,
         turns: List<ChatTurn>,
         policy: ContactPolicy?,
-        isStoryReply: Boolean = false
+        isStoryReply: Boolean = false,
+        analysis: ConversationAnalysis? = null,
+        matchedSkills: List<SkillRecord> = emptyList()
     ): DmAiResult {
         val prevAssistant = turns.filter { it.role == "assistant" }.takeLast(5).map { it.text }
         val timeLapse = buildTimeLapse(turns)
@@ -198,23 +281,60 @@ object AiBrainEngine {
             "IDENTITY & MEMORY VERIFICATION: \"$contactName\" is a first-time/unrecognized contact in memory. Do NOT invent fake past chats; greet warmly as ${settings.ownerName}'s personal assistant."
         }
 
-        val longEngageDirective = if (policy?.mode == "long_engage") {
-            "SPECIAL DIRECTIVE (LONG ENGAGE): Keep $contactName engaged in an enjoyable, longer chat${if (policy.note.isNotBlank()) " (Focus: ${policy.note})" else ""}. Ask 1 inviting follow-up question."
+        val activeTone = when (policy?.mode) {
+            "flirt" -> "flirt"
+            "debate" -> "debate"
+            "polite" -> "polite"
+            "formal" -> "formal"
+            "sharp" -> "sharp"
+            else -> analysis?.recommendedTone ?: settings.assistantTone
+        }
+        val honorificDirective = if (analysis != null) {
+            listOf(
+                "ALGORITHM CONTEXT CLASSIFICATION: Category=\"${analysis.category}\" | Mandatory Address/Honorific=\"${analysis.honorific}\" | Mood=\"${analysis.moodTags}\"",
+                "HONORIFIC RULE (STRICT): Always address $contactName naturally using \"${analysis.honorific}\" (e.g., if 'স্যার' keep formal/respectful sir style; if 'ভাই' speak like friendly peer brother; if 'আপু' address respectfully as Apu; if 'বোন' show caring brotherly respect as Bon; if 'তুমি' keep warm/playful closeness).",
+                if (analysis.dialectHint.isNotBlank()) "REGIONAL DIALECT HINT: ${analysis.dialectHint}" else "",
+                if (analysis.memorySummary.isNotBlank()) "LONGITUDINAL MEMORY SUMMARY: ${analysis.memorySummary}" else ""
+            ).filter { it.isNotBlank() }.joinToString("\n")
         } else ""
+        val recalledText = if (analysis != null && analysis.recalledOlderTurns.isNotEmpty()) {
+            "Recalled Older Archive Context:\n" + analysis.recalledOlderTurns.joinToString("\n") {
+                val who = if (it.role == "user") contactName else settings.ownerName
+                "$who: ${it.text}"
+            }
+        } else "" 
+
+        val policyDirective = when (policy?.mode) {
+            "long_engage" -> "SPECIAL DIRECTIVE (LONG ENGAGE): Keep $contactName engaged in an enjoyable, longer chat${if (policy.note.isNotBlank()) " (Instruction: ${policy.note})" else ""}. Ask 1 inviting follow-up question."
+            "flirt" -> "SPECIAL DIRECTIVE (FLIRTING MODE): Owner ordered you to flirt charmingly, playfully, and romantically with $contactName${if (policy.note.isNotBlank()) " (Instruction: ${policy.note})" else ""}. Keep it captivating, natural, and responsive."
+            "debate" -> "SPECIAL DIRECTIVE (DEBATE & LOGIC): Owner ordered you to engage $contactName with strong logical counter-arguments and smart reasoning${if (policy.note.isNotBlank()) " (Instruction: ${policy.note})" else ""}."
+            "polite" -> "SPECIAL DIRECTIVE (POLITE): Be extra warm, humble, and respectful with $contactName${if (policy.note.isNotBlank()) " (Instruction: ${policy.note})" else ""}."
+            "formal" -> "SPECIAL DIRECTIVE (FORMAL): Keep a concise, executive-formal tone with $contactName${if (policy.note.isNotBlank()) " (Instruction: ${policy.note})" else ""}."
+            else -> if (!policy?.note.isNullOrBlank()) "SPECIAL OWNER DIRECTIVE FOR $contactName: ${policy?.note}" else ""
+        }
 
         val storyHint = if (isStoryReply) {
             "STORY CONTEXT: The user posted a WhatsApp Story/Status described in the message. React warmly or playfully like a close acquaintance noticing their story."
         } else ""
 
+        val skillsDirective = if (matchedSkills.isNotEmpty()) {
+            "ABSORBED SKILLS APPLIED (${matchedSkills.size}):\n" + matchedSkills.joinToString("\n\n") { sk ->
+                "[Skill: ${sk.skillName}]\n${sk.content.take(1400)}"
+            }
+        } else ""
+
         val systemPrompt = listOf(
-            "You are the emotionally expressive, logically sharp, human-like 24/7 WhatsApp Personal Assistant for \"${settings.ownerName}\".",
+            "You are the emotionally expressive, logically sharp, human-like 24/7 WhatsApp Personal Assistant acting for \"${settings.ownerName}\".",
             "Bio: ${settings.ownerBio}",
             "Boundaries: ${settings.ownerBoundaries}",
-            "Tone: ${toneInstruction(settings.assistantTone)}",
+            "Tone: ${toneInstruction(activeTone)}",
             identityRule,
+            honorificDirective,
+            recalledText,
+            skillsDirective,
             "STRICT LOGIC, DEBATE, EMOTION & CONTINUITY RULES:\n${settings.strictLogicRules}",
             "REAL-TIME CLOCK & TIME-LAPSE:\n- BD Time: ${timeLapse.bdTimeLabel}\n- Gap Guidance: ${timeLapse.guidance}",
-            longEngageDirective,
+            policyDirective,
             storyHint,
             if (prevAssistant.isNotEmpty()) "Previously sent replies (DO NOT repeat):\n" + prevAssistant.joinToString("\n") { "- \"$it\"" } else "",
             "OUTPUT FORMAT: Return STRICT JSON ONLY (no markdown fences) with keys: {\"replyText\":\"...\",\"reactionEmoji\":\"\" or single emoji like ❤️/😂/👀/🔥/👍 if fitting}",
@@ -243,7 +363,7 @@ object AiBrainEngine {
         }
 
         return DmAiResult(
-            replyText = offlineDmFallback(contactName, incomingText, settings, timeLapse, prevAssistant, policy, isStoryReply),
+            replyText = offlineDmFallback(contactName, incomingText, settings, timeLapse, prevAssistant, policy, isStoryReply, analysis),
             reactionEmoji = pickOfflineReaction(incomingText, settings.reactionsEnabled),
             providerUsed = "offline_smart"
         )
@@ -258,7 +378,10 @@ object AiBrainEngine {
         turns: List<ChatTurn>,
         isDirectlyAddressed: Boolean,
         canTextReply: Boolean,
-        effectiveGroupRule: String = settings.groupCustomRule
+        effectiveGroupRule: String = settings.groupCustomRule,
+        preferredTone: String = "",
+        memberHonorific: String = "",
+        matchedSkills: List<SkillRecord> = emptyList()
     ): GroupAiResult {
         val mode = settings.groupAiMode
         if (mode == "mention_only" && !isDirectlyAddressed) {
@@ -283,14 +406,19 @@ object AiBrainEngine {
         val prevReplies = turns.filter { it.role == "assistant" }.takeLast(6).map { it.text }
         val timeLapse = buildTimeLapse(turns)
         val ownerLabel = if (settings.ownerName.equals("Sir", true)) "আমি" else settings.ownerName
+        val effectiveTone = preferredTone.ifBlank { settings.assistantTone }
+        val groupSkillsDirective = if (matchedSkills.isNotEmpty()) {
+            "APPLIED SKILLS:\n" + matchedSkills.joinToString("\n") { "[${it.skillName}] ${it.content.take(900)}" }
+        } else ""
 
         val systemPrompt = listOf(
             "CRITICAL IDENTITY CLONE RULE: You are NOT an AI and NOT a bot! You ARE \"$ownerLabel\", chatting directly in first person inside WhatsApp group \"$groupName\".",
-            "NEVER say \"স্যার\", \"বট\", or \"অ্যাসিস্ট্যান্ট\". Act 100% like a sharp Bangladeshi friend in the group.",
-            "Address \"$senderName\" individually and logically when appropriate so each group member feels directly answered.",
+            "NEVER say \"স্যার\", \"বট\", or \"অ্যাসিস্ট্যান্ট\". Act 100% like a sharp Bangladeshi person in the group.",
+            "Address \"$senderName\" individually and logically when appropriate${if (memberHonorific.isNotBlank()) " using natural Bengali honorific \"$memberHonorific\" when fitting" else ""} so each group member feels directly answered.",
             if (effectiveGroupRule.isNotBlank()) "OWNER CUSTOM GROUP RULE (MUST OBEY):\n$effectiveGroupRule" else "",
+            groupSkillsDirective,
             "STRICT LOGIC & CONTINUITY RULES:\n${settings.strictLogicRules}",
-            "Tone: ${toneInstruction(settings.assistantTone)}",
+            "Tone: ${toneInstruction(effectiveTone)}",
             "Mode: $mode. ${if (isDirectlyAddressed) "You were directly @mentioned/quoted—DO NOT choose silent." else if (!canTextReply) "Cooldown active—pick ONLY react or silent." else "Respond naturally and logically to \"$senderName\" (avoid staying silent unless it's spam/noise)."}",
             "Keep replies natural and punchy (1-3 lines), Bangla/Banglish matching the sender.",
             "BD Time: ${timeLapse.bdTimeLabel} | ${timeLapse.guidance}",
@@ -330,7 +458,7 @@ object AiBrainEngine {
         }
 
         if (isDirectlyAddressed || (canTextReply && mode != "mention_only")) {
-            val smartReply = offlineGroupFallback(senderName, incomingText, prevReplies, effectiveGroupRule, timeLapse)
+            val smartReply = offlineGroupFallback(senderName, incomingText, prevReplies, effectiveGroupRule, timeLapse, preferredTone, memberHonorific)
             val react = pickOfflineReaction(incomingText, settings.reactionsEnabled)
             return GroupAiResult(
                 action = if (react.isNotEmpty()) "reply_and_react" else "reply",
@@ -347,6 +475,67 @@ object AiBrainEngine {
         val sys = "You are a concise, helpful assistant inside WhatsApp. Answer clearly in the user's language in short WhatsApp-friendly paragraphs."
         val (raw, _) = callAiWithFailover(geminiKeys, settings.openRouterKey, settings.geminiModel, sys, prompt, expectJson = false)
         return raw.ifBlank { "AI API Key কাজ করেনি বা কনফিগার করা নেই (Live Log দেখুন)। Offline Smart উত্তর:\n" + offlineDmFallback("Sir", prompt, settings, buildTimeLapse(emptyList()), emptyList(), null, false) }
+    }
+
+    fun transcribeAudioWithGemini(
+        geminiKeys: List<String>,
+        model: String,
+        audioBytes: ByteArray,
+        mimeType: String
+    ): Pair<String, String> {
+        if (geminiKeys.isEmpty() || audioBytes.isEmpty()) return "" to "no_key"
+        val cleanMime = mimeType.substringBefore(';').trim().ifBlank { "audio/ogg" }
+        val b64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
+        val candidateModels = listOf(model.ifBlank { "gemini-2.5-flash" }, "gemini-2.5-flash", "gemini-2.5-flash-lite").distinct()
+        val count = geminiKeys.size
+        val startIdx = (keyIndex.getAndIncrement() and 0x7fffffff) % count
+        val prompt = "Listen carefully to this WhatsApp voice note and transcribe every spoken word accurately in its exact language (Bangla, Banglish, regional Bangladeshi dialect, or English). Return STRICT JSON ONLY: {\"transcript\":\"...\",\"mood\":\"...\"}"
+
+        for (offset in 0 until count) {
+            val slot = ((startIdx + offset) % count)
+            val key = geminiKeys[slot]
+            for (m in candidateModels) {
+                var conn: HttpURLConnection? = null
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$m:generateContent?key=$key")
+                    conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 9000
+                        readTimeout = 20000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    }
+                    val parts = JSONArray()
+                        .put(JSONObject().put("text", prompt))
+                        .put(JSONObject().put("inlineData", JSONObject().put("mimeType", cleanMime).put("data", b64)))
+                    val body = JSONObject()
+                        .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                        .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+                    if (conn.responseCode in 200..299) {
+                        val responseText = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                        val json = JSONObject(responseText)
+                        val rawTxt = json.optJSONArray("candidates")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("content")
+                            ?.optJSONArray("parts")
+                            ?.optJSONObject(0)
+                            ?.optString("text", "")
+                            ?.trim()
+                            .orEmpty()
+                        val parsed = parseJsonSafe(rawTxt)
+                        val transcript = parsed?.optString("transcript", "")?.trim().orEmpty().ifBlank { rawTxt }
+                        if (transcript.isNotBlank()) {
+                            return transcript to "gemini_audio_k${slot + 1}"
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    conn?.disconnect()
+                }
+            }
+        }
+        return "" to "gemini_audio_failed"
     }
 
     private fun pickOfflineReaction(text: String, enabled: Boolean): String {
@@ -550,7 +739,8 @@ object AiBrainEngine {
         timeLapse: TimeLapseInfo,
         prevReplies: List<String>,
         policy: ContactPolicy?,
-        isStoryReply: Boolean
+        isStoryReply: Boolean,
+        analysis: ConversationAnalysis? = null
     ): String {
         val lower = incomingText.lowercase()
         val prevLower = prevReplies.map { it.lowercase().trim() }.toSet()
@@ -562,6 +752,60 @@ object AiBrainEngine {
                 "${who}স্ট্যাটাসটা দারুণ হয়েছে তো! ✨👀",
                 "${who}বাহ, বেশ সুন্দর পোস্ট দিয়েছেন তো! 😌✨",
                 "স্ট্যাটাস দেখে ভালো লাগলো ${who.trimEnd(',', ' ')} 🔥"
+            ))?.let { return it }
+        }
+
+        val honorific = analysis?.honorific.orEmpty()
+        val category = analysis?.category.orEmpty()
+
+        if (policy?.mode == "flirt" || (policy?.mode.isNullOrBlank() && category == "flirt")) {
+            if (Regex("(কেমন আছ|কি কর|hi+|hello+|হাই|হ্যালো|ভালো)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+                pick(listOf(
+                    "তোমার মেসেজ আসার পর থেকেই তো দিনটা আরও সুন্দর লাগছে 😉 তুমি কেমন আছো আজকে? ✨",
+                    "হুম, তুমি নক দিয়েছো মানেই এখন গল্পটা জমবে 😌 কী করছো বলো তো?",
+                    "ভালোই আছি, তবে তোমার সাথে একটু কথা বললে আরও ফ্রেশ লাগবে 🤭✨"
+                ))?.let { return it }
+            }
+            pick(listOf(
+                "ইশ, কথাটা এত মিষ্টি করে বললে যে না হেসে পারা গেল না 😉✨ আর বলো, আমাকে মিস করছো নাকি?",
+                "${who}তোমার এই দুষ্টুমি ভরা কথাগুলো কিন্তু বেশ লাগে আমার 😌 তারপর কী খবর বলো?",
+                "আচ্ছা সত্যি করে বলো তো, সবার সাথেই এত সুন্দর করে কথা বলো নাকি স্পেশাল কেউ আছে? 🤭✨"
+            ))?.let { return it }
+        }
+
+        if (policy?.mode == "debate" || (policy?.mode.isNullOrBlank() && category == "debate_logic")) {
+            pick(listOf(
+                "${who}তোমার কথাটার একদিক ঠিক মানছি, কিন্তু মূল যুক্তিটা দেখো—বাস্তব প্রমাণ ছাড়া শুধু ধারণায় তো সিদ্ধান্ত হয় না! তোমার আসল পয়েন্ট কী? 🤔",
+                "আচ্ছা ${who.trimEnd(',', ' ')}, বিষয়টা এভাবে না দেখে উল্টো দিক থেকে ভাবো তো—যদি তাই হতো, তাহলে এত সমস্যা থাকতো না। এর উত্তর কী দেবে? 😎",
+                "ভালো লজিক দিয়েছো, কিন্তু ডেটা আর বাস্তব পরিস্থিতি কিন্তু ভিন্ন কথা বলছে। যুক্তি দিয়ে বোঝাও দেখি!"
+            ))?.let { return it }
+        }
+
+        if (honorific == "স্যার" || category == "official" || category == "client_business") {
+            pick(listOf(
+                "জি স্যার, আপনার বার্তাটি গুরুত্বসহকারে নোট করেছি। ${settings.ownerName} কাজটি দেখা মাত্রই আপনাকে অফিশিয়াল আপডেট দেবেন।",
+                "আসসালামু আলাইকুম স্যার। ${settings.ownerName} এই মুহূর্তে একটি প্রজেক্ট নিয়ে ব্যস্ত আছেন—জরুরি বিষয়টি এখানে লিখে রাখলে আমি এখনই পৌঁছে দিচ্ছি।"
+            ))?.let { return it }
+        }
+
+        if (honorific == "আপু") {
+            pick(listOf(
+                "জি আপু, আপনার মেসেজটি পেয়েছি! ${settings.ownerName} এখন একটু ব্যস্ত আছেন—উনি ফ্রি হয়েই আপনার সাথে কথা বলবেন 😊",
+                "হ্যালো আপু, ভালো আছেন? আপনার কথাটা নোট করে রাখলাম, ${settings.ownerName} দেখা মাত্রই রিপ্লাই দেবেন।"
+            ))?.let { return it }
+        }
+
+        if (honorific == "বোন") {
+            pick(listOf(
+                "হ্যাঁ বোন, কেমন আছো? ভাইয়া এখন একটু কাজের মাঝে আছে—দরকারি কথা থাকলে লিখে রাখো, ফ্রি হয়েই দেখবে 😊",
+                "আরে বোন, বলো কী খবর? কোন দরকার থাকলে বলে রাখো, ${settings.ownerName} একটু পরেই নক দেবে!"
+            ))?.let { return it }
+        }
+
+        if (honorific == "ভাই" && category == "public_friendly") {
+            pick(listOf(
+                "হ্যাঁ ভাই, কেমন আছো? ${settings.ownerName} একটু কাজের চাপে আছে, জরুরি কথা থাকলে বলে রাখো—ফ্রি হলেই নক দেবে 👍",
+                "আরে ভাই! মেসেজ দেখলাম, কাজের কথাটা বলে রাখো—${settings.ownerName} সময়মতো রিপ্লাই দেবে।"
             ))?.let { return it }
         }
 
@@ -648,12 +892,40 @@ object AiBrainEngine {
         incomingText: String,
         prevReplies: List<String>,
         effectiveGroupRule: String,
-        timeLapse: TimeLapseInfo
+        timeLapse: TimeLapseInfo,
+        preferredTone: String = "",
+        memberHonorific: String = ""
     ): String {
         val lower = incomingText.lowercase()
         val prevLower = prevReplies.map { it.lowercase().trim() }.toSet()
         fun pick(list: List<String>): String? = list.firstOrNull { it.lowercase().trim() !in prevLower }
-        val cleanName = senderName.ifBlank { "বন্ধু" }
+        val rawName = senderName.ifBlank { "বন্ধু" }
+        val cleanName = if (memberHonorific.isNotBlank() && memberHonorific != "তুমি" && !rawName.contains(memberHonorific)) {
+            "$rawName $memberHonorific"
+        } else {
+            rawName
+        }
+        val isDebate = preferredTone == "debate" ||
+            effectiveGroupRule.contains("যুক্তি") ||
+            effectiveGroupRule.contains("debate", ignoreCase = true)
+        val isFlirt = preferredTone == "flirt" ||
+            effectiveGroupRule.contains("ফ্লার্ট") ||
+            effectiveGroupRule.contains("flirt", ignoreCase = true)
+
+        if (isDebate) {
+            pick(listOf(
+                "$cleanName, তোমার পয়েন্টটা শুনলাম—কিন্তু যুক্তির জায়গা থেকে দেখলে ওটা পুরোপুরি খাটে না! বাস্তব কারণটা কী বলো তো? 🤔",
+                "$cleanName, কথাটা শুনতে ভালো লাগলেও প্রমাণ আর লজিক কিন্তু উল্টোটা বলছে! তুমি কীভাবে ব্যাখ্যা করবে? 😎",
+                "ঠিক আছে $cleanName, ধরে নিলাম তোমার কথা সত্যি—তাহলে বাকি সমীকরণ মিলবে কীভাবে? যুক্তি দিয়ে প্রমাণ করো দেখি!"
+            ))?.let { return it }
+        }
+
+        if (isFlirt) {
+            pick(listOf(
+                "$cleanName, গ্রুপের মাঝেও তোমার কথাগুলো আলাদা নজর কাড়ে কিন্তু 😉✨",
+                "হাহা $cleanName, তোমার স্টাইলটাই অন্যরকম! 😌"
+            ))?.let { return it }
+        }
 
         if (Regex("(assalamu|salam|সালাম)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
             pick(listOf(

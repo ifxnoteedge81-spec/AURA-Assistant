@@ -17,8 +17,24 @@ data class ChatTurn(
 data class ContactPolicy(
     val key: String,
     val name: String,
-    val mode: String, // normal, long_engage, hold_wait, mute_ai
+    val mode: String, // normal, long_engage, hold_wait, mute_ai, flirt, debate, formal, polite
     val note: String
+)
+
+data class SavedContact(
+    val phoneKey: String,
+    val jid: String,
+    val name: String,
+    val lastSeenMs: Long
+)
+
+data class GroupFocusRule(
+    val groupJid: String,
+    val targetKey: String,
+    val targetName: String,
+    val excludeOthers: Boolean,
+    val ruleText: String,
+    val preferredTone: String
 )
 
 data class BotSettings(
@@ -61,12 +77,108 @@ data class BotSettings(
     val groupMaxPeople: Int = 0, // 0 = all members
     val strictAdminModeration: Boolean = false,
     val serviceShouldRun: Boolean = false,
-    val githubRepo: String = "ifxnoteedge81-spec/AURA-Assistant"
+    val githubRepo: String = "ifxnoteedge81-spec/AURA-Assistant",
+    val skillsEnabled: Boolean = true,
+    val skillRepoUrl: String = "",
+    val voiceReadEnabled: Boolean = true,
+    val voiceReplyEnabled: Boolean = false,
+    val customSttUrl: String = "",
+    val customSttApiKey: String = "",
+    val voiceCloneApiUrl: String = "",
+    val voiceCloneApiKey: String = "",
+    val voiceCloneVoiceId: String = "",
+    val voiceSamplePath: String = "",
+    val voiceSampleName: String = ""
 )
 
 class BotConfigStore(context: Context) {
-    private val prefs = context.getSharedPreferences("wanexus_mobile_prefs", Context.MODE_PRIVATE)
+    private val prefs = context.applicationContext.getSharedPreferences("wanexus_mobile_prefs", Context.MODE_PRIVATE)
+    private val db = WaDatabaseHelper(context.applicationContext)
     private val lock = Any()
+
+    init {
+        migrateLegacyPrefsToSqliteOnce()
+    }
+
+    private fun migrateLegacyPrefsToSqliteOnce() {
+        if (prefs.getBoolean("sqlite_migrated_v1", false)) return
+        synchronized(lock) {
+            if (prefs.getBoolean("sqlite_migrated_v1", false)) return
+            try {
+                // Migrate legacy turns
+                for ((key, rawVal) in prefs.all) {
+                    if (key.startsWith("mem_turns_") && rawVal is String) {
+                        val chatJid = key.removePrefix("mem_turns_")
+                        val arr = try { JSONArray(rawVal) } catch (_: Exception) { null } ?: continue
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            db.insertArchiveTurn(
+                                chatJid,
+                                o.optString("r", "user"),
+                                o.optString("t", ""),
+                                o.optLong("ts", System.currentTimeMillis())
+                            )
+                        }
+                    } else if (key.startsWith("group_focus_") && rawVal is String) {
+                        val grpJid = key.removePrefix("group_focus_")
+                        val o = try { JSONObject(rawVal) } catch (_: Exception) { null } ?: continue
+                        db.upsertGroupFocusRule(
+                            GroupFocusRule(
+                                groupJid = grpJid,
+                                targetKey = o.optString("tk", ""),
+                                targetName = o.optString("tn", ""),
+                                excludeOthers = o.optBoolean("ex", false),
+                                ruleText = o.optString("rt", ""),
+                                preferredTone = o.optString("tone", "")
+                            )
+                        )
+                    }
+                }
+                // Migrate legacy saved contacts
+                prefs.getString("saved_contacts_json", null)?.let { raw ->
+                    val arr = try { JSONArray(raw) } catch (_: Exception) { null }
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val pk = o.optString("k", "")
+                            if (pk.isNotBlank()) {
+                                db.upsertSavedContact(
+                                    SavedContact(
+                                        phoneKey = pk,
+                                        jid = o.optString("j", ""),
+                                        name = o.optString("n", ""),
+                                        lastSeenMs = o.optLong("ts", 0L)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                // Migrate legacy contact policies
+                prefs.getString("contact_policies_json", null)?.let { raw ->
+                    val arr = try { JSONArray(raw) } catch (_: Exception) { null }
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val pk = o.optString("k", "")
+                            if (pk.isNotBlank()) {
+                                db.upsertContactPolicy(
+                                    ContactPolicy(
+                                        key = pk,
+                                        name = o.optString("n", ""),
+                                        mode = o.optString("m", "normal"),
+                                        note = o.optString("note", "")
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                prefs.edit().putBoolean("sqlite_migrated_v1", true).apply()
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     fun loadSettings(): BotSettings = synchronized(lock) {
         val rawLegacy = prefs.getString("geminiKeysRaw", "") ?: ""
@@ -120,7 +232,18 @@ class BotConfigStore(context: Context) {
             groupMaxPeople = prefs.getInt("groupMaxPeople", 0).coerceIn(0, 100),
             strictAdminModeration = prefs.getBoolean("strictAdminModeration", false),
             serviceShouldRun = prefs.getBoolean("serviceShouldRun", false),
-            githubRepo = savedRepo.ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" }
+            githubRepo = savedRepo.ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" },
+            skillsEnabled = prefs.getBoolean("skillsEnabled", true),
+            skillRepoUrl = prefs.getString("skillRepoUrl", "") ?: "",
+            voiceReadEnabled = prefs.getBoolean("voiceReadEnabled", true),
+            voiceReplyEnabled = prefs.getBoolean("voiceReplyEnabled", false),
+            customSttUrl = prefs.getString("customSttUrl", "") ?: "",
+            customSttApiKey = prefs.getString("customSttApiKey", "") ?: "",
+            voiceCloneApiUrl = prefs.getString("voiceCloneApiUrl", "") ?: "",
+            voiceCloneApiKey = prefs.getString("voiceCloneApiKey", "") ?: "",
+            voiceCloneVoiceId = prefs.getString("voiceCloneVoiceId", "") ?: "",
+            voiceSamplePath = prefs.getString("voiceSamplePath", "") ?: "",
+            voiceSampleName = prefs.getString("voiceSampleName", "") ?: ""
         )
     }
 
@@ -167,6 +290,17 @@ class BotConfigStore(context: Context) {
             .putBoolean("strictAdminModeration", s.strictAdminModeration)
             .putBoolean("serviceShouldRun", s.serviceShouldRun)
             .putString("githubRepo", s.githubRepo.trim())
+            .putBoolean("skillsEnabled", s.skillsEnabled)
+            .putString("skillRepoUrl", s.skillRepoUrl.trim())
+            .putBoolean("voiceReadEnabled", s.voiceReadEnabled)
+            .putBoolean("voiceReplyEnabled", s.voiceReplyEnabled)
+            .putString("customSttUrl", s.customSttUrl.trim())
+            .putString("customSttApiKey", s.customSttApiKey.trim())
+            .putString("voiceCloneApiUrl", s.voiceCloneApiUrl.trim())
+            .putString("voiceCloneApiKey", s.voiceCloneApiKey.trim())
+            .putString("voiceCloneVoiceId", s.voiceCloneVoiceId.trim())
+            .putString("voiceSamplePath", s.voiceSamplePath.trim())
+            .putString("voiceSampleName", s.voiceSampleName.trim())
             .apply()
     }
 
@@ -197,83 +331,297 @@ class BotConfigStore(context: Context) {
         next
     }
 
-    fun getTurns(chatJid: String): List<ChatTurn> = synchronized(lock) {
-        val raw = prefs.getString("mem_turns_$chatJid", null) ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            val list = ArrayList<ChatTurn>(arr.length())
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                list.add(
-                    ChatTurn(
-                        role = obj.optString("r", "user"),
-                        text = obj.optString("t", ""),
-                        timestampMs = obj.optLong("ts", 0L)
-                    )
-                )
+    fun getTurns(chatJid: String): List<ChatTurn> = db.getTurnsForChat(chatJid, 20)
+
+    fun getExtendedTurns(chatJid: String, limit: Int = 60): List<ChatTurn> = db.getTurnsForChat(chatJid, limit)
+
+    fun getArchiveCount(chatJid: String): Int = db.getArchiveCount(chatJid)
+
+    fun appendTurn(chatJid: String, role: String, text: String) {
+        db.insertArchiveTurn(chatJid, role, text, System.currentTimeMillis())
+    }
+
+    fun recallOlderTurns(
+        chatJid: String,
+        incomingText: String,
+        recentTurns: List<ChatTurn>,
+        maxResults: Int = 4
+    ): List<ChatTurn> {
+        val all = db.getTurnsForChat(chatJid, 400)
+        if (all.size <= recentTurns.size) return emptyList()
+        val stopwords = setOf(
+            "the", "and", "for", "are", "you", "your", "that", "this", "with", "have", "sir", "bhai", "apu",
+            "কি", "কী", "না", "হ্যাঁ", "তো", "আর", "এই", "সেই", "আমি", "তুমি", "আপনি", "আমার", "তোমার", "আপনার",
+            "কেমন", "আছো", "আছেন", "আছি", "ভালো", "নাই", "নেই", "হয়", "করে", "করো", "বলেন", "বলো"
+        )
+        val tokens = incomingText.lowercase()
+            .split(Regex("""[\s,.!?;:'"()\[\]{}<>/\\|@#$%^&*+=~`-]+"""))
+            .map { it.trim() }
+            .filter { it.length >= 2 && it !in stopwords }
+        if (tokens.isEmpty()) return emptyList()
+
+        val recentKeys = recentTurns.map { "${it.role}|${it.text}|${it.timestampMs / 60_000L}" }.toSet()
+        val scored = mutableListOf<Triple<ChatTurn, Int, Int>>()
+        all.forEachIndexed { idx, turn ->
+            val tk = "${turn.role}|${turn.text}|${turn.timestampMs / 60_000L}"
+            if (tk in recentKeys) return@forEachIndexed
+            val lower = turn.text.lowercase()
+            var hits = 0
+            for (tok in tokens) {
+                if (lower.contains(tok)) hits += if (tok.length >= 5) 2 else 1
             }
-            list
-        } catch (_: Exception) {
-            emptyList()
+            if (hits > 0) scored.add(Triple(turn, hits, idx))
         }
+        if (scored.isEmpty()) return emptyList()
+        return scored.sortedWith(compareByDescending<Triple<ChatTurn, Int, Int>> { it.second }.thenByDescending { it.third })
+            .take(maxResults)
+            .sortedBy { it.third }
+            .map { it.first }
     }
 
-    fun appendTurn(chatJid: String, role: String, text: String) = synchronized(lock) {
-        val clean = text.trim()
-        if (clean.isEmpty()) return@synchronized
-        val current = getTurns(chatJid).toMutableList()
-        current.add(ChatTurn(role = role, text = clean.take(600), timestampMs = System.currentTimeMillis()))
-        val trimmed = if (current.size > 20) current.takeLast(20) else current
-        val arr = JSONArray()
-        for (t in trimmed) {
-            arr.put(JSONObject().put("r", t.role).put("t", t.text).put("ts", t.timestampMs))
-        }
-        prefs.edit().putString("mem_turns_$chatJid", arr.toString()).apply()
+    fun getContactProfile(senderJid: String, senderPhone: String): ContactRelationshipProfile? {
+        val k1 = normalizePhoneKey(senderPhone)
+        if (k1.isNotEmpty()) db.getContactProfile(k1)?.let { return it }
+        val k2 = normalizePhoneKey(senderJid)
+        if (k2.isNotEmpty()) db.getContactProfile(k2)?.let { return it }
+        return null
     }
 
-    fun getContactPolicies(): List<ContactPolicy> = synchronized(lock) {
-        val raw = prefs.getString("contact_policies_json", null) ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            val list = ArrayList<ContactPolicy>(arr.length())
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                list.add(
-                    ContactPolicy(
-                        key = o.optString("k", ""),
-                        name = o.optString("n", ""),
-                        mode = o.optString("m", "normal"),
-                        note = o.optString("note", "")
-                    )
-                )
-            }
-            list
-        } catch (_: Exception) {
-            emptyList()
-        }
+    fun upsertContactProfile(profile: ContactRelationshipProfile) {
+        db.upsertContactProfile(profile)
     }
 
-    fun upsertContactPolicy(phoneOrJid: String, name: String, mode: String, note: String = "") = synchronized(lock) {
+    fun getAllContactProfiles(limit: Int = 80): List<ContactRelationshipProfile> = db.getAllContactProfiles(limit)
+
+    fun setManualHonorificAndCategory(phoneOrJid: String, name: String, category: String, honorific: String) {
         val normKey = normalizePhoneKey(phoneOrJid)
-        if (normKey.isEmpty()) return@synchronized
-        val list = getContactPolicies().filterNot { it.key == normKey }.toMutableList()
-        if (mode != "normal") {
-            list.add(ContactPolicy(key = normKey, name = name.ifEmpty { normKey }, mode = mode, note = note))
+        if (normKey.isEmpty()) return
+        val prev = db.getContactProfile(normKey)
+        val finalJid = if (phoneOrJid.contains("@")) phoneOrJid else (prev?.chatJid ?: "$normKey@s.whatsapp.net")
+        db.upsertContactProfile(
+            ContactRelationshipProfile(
+                phoneKey = normKey,
+                chatJid = finalJid,
+                contactName = name.ifBlank { prev?.contactName ?: "+$normKey" },
+                category = category.ifBlank { prev?.category ?: "public_friendly" },
+                honorific = honorific.ifBlank { prev?.honorific ?: "আপনি" },
+                manualLock = true,
+                detectedDialect = prev?.detectedDialect ?: "Standard",
+                moodTags = "Manual:$category | সম্বোধন:$honorific",
+                lastSummary = prev?.lastSummary ?: "",
+                officialScore = if (category == "official") 12.0 else (prev?.officialScore ?: 0.0),
+                flirtScore = if (category == "flirt") 12.0 else (prev?.flirtScore ?: 0.0),
+                casualScore = if (category == "public_friendly") 12.0 else (prev?.casualScore ?: 0.0),
+                apuScore = if (honorific == "আপু") 12.0 else (prev?.apuScore ?: 0.0),
+                bonScore = if (honorific == "বোন") 12.0 else (prev?.bonScore ?: 0.0),
+                msgCount = prev?.msgCount ?: 0,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    fun getDialectEntries(): List<DialectEntry> = db.getAllDialectEntries()
+
+    fun addDialectEntry(term: String, meaning: String, district: String, language: String = "bn_dialect", replyHint: String = ""): Boolean =
+        db.addDialectEntry(term, meaning, district, language, replyHint)
+
+    fun addInboxNote(contactJid: String, contactName: String, summary: String, urgency: String = "important") {
+        db.addInboxNote(contactJid, contactName, summary, urgency)
+    }
+
+    fun getUnresolvedInboxNotes(limit: Int = 25): List<InboxNoteRecord> = db.getUnresolvedInboxNotes(limit)
+
+    fun clearInboxNotes(): Int = db.markAllInboxNotesResolved()
+
+    fun getDbStats(): DbStats = db.getDbStats()
+
+    fun upsertSkill(skill: SkillRecord): Boolean = db.upsertSkill(skill)
+
+    fun getAllSkills(limit: Int = 300): List<SkillRecord> = db.getAllSkills(limit)
+
+    fun getEnabledSkills(limit: Int = 200): List<SkillRecord> = db.getEnabledSkills(limit)
+
+    fun setSkillEnabled(query: String, enabled: Boolean): Int = db.setSkillEnabled(query, enabled)
+
+    fun recordImportHistory(rec: ImportHistoryRecord) = db.recordImportHistory(rec)
+
+    fun getRecentImports(limit: Int = 15): List<ImportHistoryRecord> = db.getRecentImports(limit)
+
+    fun matchRelevantSkills(
+        incomingText: String,
+        isVoiceNote: Boolean = false,
+        category: String = "",
+        maxSkills: Int = 2
+    ): List<SkillRecord> {
+        val enabled = db.getEnabledSkills(200)
+        if (enabled.isEmpty()) return emptyList()
+        val lower = incomingText.lowercase()
+        val tokens = lower.split(Regex("""[\s,.!?;:'"()\[\]{}<>/\\|@#$%^&*+=~`-]+"""))
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+            .toSet()
+
+        val scored = mutableListOf<Pair<SkillRecord, Int>>()
+        for (sk in enabled) {
+            var score = 0
+            if (isVoiceNote && (sk.category == "voice" || sk.skillKey.contains("voice", true))) {
+                score += 12
+            }
+            if (category.isNotBlank() && sk.category.equals(category, true)) {
+                score += 6
+            }
+            val kws = sk.triggerKeywords.split(',', '|', ';', ' ').map { it.trim().lowercase() }.filter { it.length >= 2 }
+            for (kw in kws) {
+                if (lower.contains(kw)) score += if (kw.length >= 4) 5 else 3
+            }
+            val nameTokens = (sk.skillName + " " + sk.description).lowercase()
+                .split(Regex("""[\s,._-]+""")).filter { it.length >= 3 }
+            for (nt in nameTokens) {
+                if (nt in tokens) score += 2
+            }
+            if (sk.skillKey == "builtin_bangla_64_dialect_skill" && Regex("""[\u0980-\u09FF]""").containsMatchIn(incomingText)) {
+                score += 2
+            }
+            if (score > 0) scored.add(sk to score)
         }
-        val arr = JSONArray()
-        for (p in list.takeLast(200)) {
-            arr.put(JSONObject().put("k", p.key).put("n", p.name).put("m", p.mode).put("note", p.note))
-        }
-        prefs.edit().putString("contact_policies_json", arr.toString()).apply()
+        return scored.sortedByDescending { it.second }.take(maxSkills).map { it.first }
+    }
+
+    fun getContactPolicies(): List<ContactPolicy> = db.getContactPolicies()
+
+    fun upsertContactPolicy(phoneOrJid: String, name: String, mode: String, note: String = "") {
+        val normKey = normalizePhoneKey(phoneOrJid)
+        if (normKey.isEmpty()) return
+        db.upsertContactPolicy(
+            ContactPolicy(
+                key = normKey,
+                name = name.ifEmpty { normKey },
+                mode = mode,
+                note = note.trim()
+            )
+        )
     }
 
     fun findContactPolicy(senderJid: String, senderPhone: String): ContactPolicy? {
         val keyA = normalizePhoneKey(senderPhone)
         val keyB = normalizePhoneKey(senderJid)
-        return getContactPolicies().firstOrNull {
+        return db.getContactPolicies().firstOrNull {
             (keyA.isNotEmpty() && it.key == keyA) || (keyB.isNotEmpty() && it.key == keyB)
         }
     }
+
+    fun getSavedContacts(): List<SavedContact> = db.getSavedContacts()
+
+    fun saveOrUpdateContact(phoneOrJid: String, name: String, explicitJid: String = ""): SavedContact? {
+        val normKey = normalizePhoneKey(phoneOrJid.ifBlank { explicitJid })
+        if (normKey.isEmpty()) return null
+        val prev = db.getSavedContacts().firstOrNull { it.phoneKey == normKey }
+        val resolvedJid = when {
+            explicitJid.contains("@") -> explicitJid
+            phoneOrJid.contains("@") -> phoneOrJid
+            prev != null && prev.jid.isNotBlank() -> prev.jid
+            else -> {
+                val digits = phoneOrJid.filter { it.isDigit() }.let {
+                    if (it.startsWith("01") && it.length == 11) "88$it"
+                    else if (it.startsWith("1") && it.length == 10) "880$it"
+                    else it
+                }
+                if (digits.length >= 10) "$digits@s.whatsapp.net" else "$normKey@s.whatsapp.net"
+            }
+        }
+        val cleanName = name.trim().take(60)
+        val finalName = when {
+            cleanName.isNotEmpty() && cleanName != "Friend" -> cleanName
+            prev != null && prev.name.isNotBlank() -> prev.name
+            else -> "+${resolvedJid.substringBefore('@')}"
+        }
+        val entry = SavedContact(
+            phoneKey = normKey,
+            jid = resolvedJid,
+            name = finalName,
+            lastSeenMs = System.currentTimeMillis()
+        )
+        db.upsertSavedContact(entry)
+        return entry
+    }
+
+    fun recordKnownContact(chatJid: String, senderPhone: String, senderName: String) {
+        if (chatJid.endsWith("@g.us") || chatJid == "status@broadcast" || chatJid.isBlank()) return
+        val keySource = senderPhone.ifBlank { chatJid }
+        val normKey = normalizePhoneKey(keySource)
+        if (normKey.isEmpty()) return
+        val existing = db.getSavedContacts().firstOrNull { it.phoneKey == normKey }
+        val cleanName = senderName.trim()
+        val needsWrite = existing == null ||
+            (cleanName.isNotEmpty() && cleanName != "Friend" && !cleanName.startsWith("+") && existing.name != cleanName) ||
+            (System.currentTimeMillis() - existing.lastSeenMs > 300_000L)
+        if (needsWrite) {
+            saveOrUpdateContact(keySource, cleanName, chatJid)
+        }
+    }
+
+    fun findContactByNameOrPhone(query: String): SavedContact? {
+        val clean = query.trim().lowercase()
+        if (clean.isEmpty()) return null
+        val norm = normalizePhoneKey(clean)
+        val list = db.getSavedContacts()
+        if (norm.isNotEmpty()) {
+            list.firstOrNull { it.phoneKey == norm }?.let { return it }
+        }
+        return list.firstOrNull { it.name.lowercase() == clean }
+            ?: list.firstOrNull { it.name.isNotBlank() && (it.name.lowercase().contains(clean) || clean.contains(it.name.lowercase())) }
+    }
+
+    fun getAllKnownRecipientJids(excludeSelfJid: String = ""): List<Pair<String, String>> {
+        val selfKey = normalizePhoneKey(excludeSelfJid)
+        val byKey = LinkedHashMap<String, Pair<String, String>>()
+        for (c in db.getSavedContacts()) {
+            if (c.phoneKey.isEmpty() || c.phoneKey == selfKey) continue
+            if (c.jid.endsWith("@s.whatsapp.net") || c.jid.endsWith("@lid")) {
+                byKey[c.phoneKey] = c.jid to c.name
+            }
+        }
+        for (p in db.getContactPolicies()) {
+            if (p.key.isEmpty() || p.key == selfKey || p.mode == "mute_ai") continue
+            if (!byKey.containsKey(p.key)) {
+                val jid = if (p.key.length == 10 && !p.key.startsWith("0")) "880${p.key}@s.whatsapp.net" else "${p.key}@s.whatsapp.net"
+                byKey[p.key] = jid to p.name
+            }
+        }
+        for (jid in db.getDistinctChatJidsFromArchive()) {
+            val pk = normalizePhoneKey(jid)
+            if (pk.isNotEmpty() && pk != selfKey && !byKey.containsKey(pk)) {
+                byKey[pk] = jid to "+${jid.substringBefore('@')}"
+            }
+        }
+        return byKey.values.toList()
+    }
+
+    fun setGroupFocusRule(
+        groupJid: String,
+        targetKey: String,
+        targetName: String,
+        excludeOthers: Boolean,
+        ruleText: String,
+        preferredTone: String = ""
+    ) {
+        db.upsertGroupFocusRule(
+            GroupFocusRule(
+                groupJid = groupJid,
+                targetKey = normalizePhoneKey(targetKey).ifEmpty { targetKey.trim().lowercase() },
+                targetName = targetName.trim(),
+                excludeOthers = excludeOthers,
+                ruleText = ruleText.trim(),
+                preferredTone = preferredTone.trim()
+            )
+        )
+    }
+
+    fun getGroupFocusRule(groupJid: String): GroupFocusRule? = db.getGroupFocusRule(groupJid)
+
+    fun clearGroupFocusRule(groupJid: String) = db.clearGroupFocusRule(groupJid)
+
+    fun clearAllGroupFocusRules(): Int = db.clearAllGroupFocusRules()
 
     fun getTakeoverUntil(chatJid: String): Long = synchronized(lock) {
         prefs.getLong("takeover_$chatJid", 0L)

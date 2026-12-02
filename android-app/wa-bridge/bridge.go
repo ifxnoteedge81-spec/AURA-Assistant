@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,9 +66,13 @@ type incomingPayload struct {
 	SenderPhone         string `json:"senderPhone"`
 	SenderName          string `json:"senderName"`
 	GroupName           string `json:"groupName"`
-	Text                string `json:"text"`
-	MatchedURL          string `json:"matchedUrl"`
-	MediaKind           string `json:"mediaKind"`
+	Text                string   `json:"text"`
+	MatchedURL          string   `json:"matchedUrl"`
+	MediaKind           string   `json:"mediaKind"`
+	AudioPath           string   `json:"audioPath"`
+	AudioMime           string   `json:"audioMime"`
+	AudioSeconds        uint32   `json:"audioSeconds"`
+	IsPtt               bool     `json:"isPtt"`
 	IsGroup             bool     `json:"isGroup"`
 	IsStory             bool     `json:"isStory"`
 	IsSelfChat          bool     `json:"isSelfChat"`
@@ -96,7 +102,117 @@ var (
 	sentMsgIDs       = make(map[string]int64)
 	sentMsgList      []string
 	lastForceReconn  atomic.Int64
+	mediaCacheDir    string
 )
+
+func SetMediaCacheDir(dir string) {
+	clean := strings.TrimSpace(dir)
+	if clean != "" {
+		_ = os.MkdirAll(clean, 0755)
+	}
+	mu.Lock()
+	mediaCacheDir = clean
+	mu.Unlock()
+}
+
+func sanitizeFileID(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	res := b.String()
+	if res == "" {
+		return fmt.Sprintf("%d", time.Now().UnixMilli())
+	}
+	if len(res) > 48 {
+		return res[:48]
+	}
+	return res
+}
+
+func pruneMediaCacheDir(dir string, maxFiles int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) <= maxFiles {
+		return
+	}
+	type fileAge struct {
+		path    string
+		modTime time.Time
+	}
+	var items []fileAge
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			items = append(items, fileAge{path: filepath.Join(dir, e.Name()), modTime: info.ModTime()})
+		}
+	}
+	if len(items) <= maxFiles {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].modTime.Before(items[j].modTime)
+	})
+	removeCount := len(items) - maxFiles
+	for i := 0; i < removeCount; i++ {
+		_ = os.Remove(items[i].path)
+	}
+}
+
+func tryDownloadIncomingAudio(cli *whatsmeow.Client, raw *waE2E.Message, msgID string) (audioPath, audioMime string, audioSeconds uint32, isPtt bool) {
+	msg := unwrapMessage(raw)
+	if msg == nil {
+		return "", "", 0, false
+	}
+	aud := msg.GetAudioMessage()
+	if aud == nil {
+		return "", "", 0, false
+	}
+	audioMime = aud.GetMimetype()
+	if audioMime == "" {
+		audioMime = "audio/ogg; codecs=opus"
+	}
+	audioSeconds = aud.GetSeconds()
+	isPtt = aud.GetPTT()
+
+	mu.Lock()
+	cacheDir := mediaCacheDir
+	mu.Unlock()
+	if cacheDir == "" || cli == nil {
+		return "", audioMime, audioSeconds, isPtt
+	}
+	if aud.GetFileLength() > 6*1024*1024 {
+		return "", audioMime, audioSeconds, isPtt
+	}
+	dlCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	bytes, err := cli.Download(dlCtx, aud)
+	if err != nil || len(bytes) == 0 {
+		if err != nil {
+			emitLog("WARN", "Voice download note: "+err.Error())
+		}
+		return "", audioMime, audioSeconds, isPtt
+	}
+	ext := ".ogg"
+	lowerMime := strings.ToLower(audioMime)
+	switch {
+	case strings.Contains(lowerMime, "mpeg") || strings.Contains(lowerMime, "mp3"):
+		ext = ".mp3"
+	case strings.Contains(lowerMime, "mp4") || strings.Contains(lowerMime, "m4a") || strings.Contains(lowerMime, "aac"):
+		ext = ".m4a"
+	case strings.Contains(lowerMime, "wav"):
+		ext = ".wav"
+	}
+	outPath := filepath.Join(cacheDir, "voice_"+sanitizeFileID(msgID)+ext)
+	if writeErr := os.WriteFile(outPath, bytes, 0600); writeErr != nil {
+		return "", audioMime, audioSeconds, isPtt
+	}
+	pruneMediaCacheDir(cacheDir, 25)
+	return outPath, audioMime, audioSeconds, isPtt
+}
 
 func emitLog(level, msg string) {
 	mu.Lock()
@@ -213,7 +329,7 @@ func extractTextAndMedia(raw *waE2E.Message) (text, matchedURL, mediaKind, react
 		return conv, "", "text", "", nil
 	}
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
-		extraURL := strings.TrimSpace(strings.Join([]string{ext.GetMatchedText(), ext.GetCanonicalURL()}, " "))
+		extraURL := strings.TrimSpace(strings.Join([]string{ext.GetMatchedText(), ext.GetTitle(), ext.GetDescription()}, " "))
 		return ext.GetText(), extraURL, "text", "", ext.GetContextInfo()
 	}
 	if img := msg.GetImageMessage(); img != nil {
@@ -429,6 +545,13 @@ func handleWhatsAppEvent(rawEvt any) {
 			}
 		}
 
+		var audioPath, audioMime string
+		var audioSeconds uint32
+		var isPtt bool
+		if mediaKind == "audio" && (!evt.Info.IsFromMe || isSelfChat) && !isStory {
+			audioPath, audioMime, audioSeconds, isPtt = tryDownloadIncomingAudio(cli, evt.Message, msgID)
+		}
+
 		payload := incomingPayload{
 			MsgID:               msgID,
 			ChatJid:             chat.String(),
@@ -440,6 +563,10 @@ func handleWhatsAppEvent(rawEvt any) {
 			Text:                text,
 			MatchedURL:          matchedURL,
 			MediaKind:           mediaKind,
+			AudioPath:           audioPath,
+			AudioMime:           audioMime,
+			AudioSeconds:        audioSeconds,
+			IsPtt:               isPtt,
 			IsGroup:             evt.Info.IsGroup,
 			IsStory:             isStory,
 			IsSelfChat:          isSelfChat,
@@ -963,6 +1090,59 @@ func SendText(chatJid, text, quoteMsgID, quoteSenderJid, quoteText, mentionJidsC
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	resp, err := cli.SendMessage(ctx, chat, msg)
+	if err != nil {
+		return "", err
+	}
+	rememberSentMsgID(string(resp.ID))
+	return string(resp.ID), nil
+}
+
+func SendAudioFile(chatJid string, filePath string, mimeType string, seconds int32, ptt bool) (string, error) {
+	mu.Lock()
+	cli := client
+	mu.Unlock()
+	if cli == nil {
+		return "", fmt.Errorf("client not connected")
+	}
+	chat, err := types.ParseJID(chatJid)
+	if err != nil {
+		return "", fmt.Errorf("invalid chat JID: %w", err)
+	}
+	audioBytes, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", fmt.Errorf("audio read failed: %w", err)
+	}
+	if len(audioBytes) == 0 || len(audioBytes) > 8*1024*1024 {
+		return "", fmt.Errorf("invalid audio size (%d bytes)", len(audioBytes))
+	}
+	finalMime := strings.TrimSpace(mimeType)
+	if finalMime == "" {
+		finalMime = "audio/ogg; codecs=opus"
+	}
+	secVal := uint32(1)
+	if seconds > 0 {
+		secVal = uint32(seconds)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	up, err := cli.Upload(ctx, audioBytes, whatsmeow.MediaAudio)
+	if err != nil {
+		return "", fmt.Errorf("audio upload failed: %w", err)
+	}
+	msg := &waE2E.Message{
+		AudioMessage: &waE2E.AudioMessage{
+			URL:           proto.String(up.URL),
+			DirectPath:    proto.String(up.DirectPath),
+			MediaKey:      up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256,
+			FileSHA256:    up.FileSHA256,
+			FileLength:    proto.Uint64(up.FileLength),
+			Mimetype:      proto.String(finalMime),
+			Seconds:       proto.Uint32(secVal),
+			PTT:           proto.Bool(ptt),
+		},
+	}
 	resp, err := cli.SendMessage(ctx, chat, msg)
 	if err != nil {
 		return "", err

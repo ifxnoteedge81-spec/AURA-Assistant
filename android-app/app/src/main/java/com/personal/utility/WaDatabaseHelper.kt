@@ -1,0 +1,822 @@
+package com.personal.utility
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+
+data class ContactRelationshipProfile(
+    val phoneKey: String,
+    val chatJid: String,
+    val contactName: String,
+    val category: String, // official, client_business, flirt, sister_apu, sister_bon, elder_respect, debate_logic, public_friendly
+    val honorific: String, // স্যার, ভাই, আপু, বোন, তুমি, আপনি
+    val manualLock: Boolean,
+    val detectedDialect: String,
+    val moodTags: String,
+    val lastSummary: String,
+    val officialScore: Double,
+    val flirtScore: Double,
+    val casualScore: Double,
+    val apuScore: Double,
+    val bonScore: Double,
+    val msgCount: Int,
+    val updatedAtMs: Long
+)
+
+data class DialectEntry(
+    val id: Long,
+    val term: String,
+    val meaning: String,
+    val district: String,
+    val language: String,
+    val replyHint: String
+)
+
+data class InboxNoteRecord(
+    val id: Long,
+    val contactJid: String,
+    val contactName: String,
+    val summary: String,
+    val urgency: String,
+    val resolved: Boolean,
+    val createdAtMs: Long
+)
+
+data class SkillRecord(
+    val skillKey: String,
+    val sourceLabel: String,
+    val skillName: String,
+    val description: String,
+    val triggerKeywords: String,
+    val content: String,
+    val category: String,
+    val enabled: Boolean,
+    val updatedAtMs: Long
+)
+
+data class ImportHistoryRecord(
+    val id: Long,
+    val sourceType: String,
+    val sourceLabel: String,
+    val skillsAdded: Int,
+    val memoriesAdded: Int,
+    val dictAdded: Int,
+    val keysFound: Int,
+    val filesScanned: Int,
+    val summary: String,
+    val importedAtMs: Long
+)
+
+data class DbStats(
+    val totalArchiveTurns: Int,
+    val profileCount: Int,
+    val officialCount: Int,
+    val flirtCount: Int,
+    val publicCount: Int,
+    val apuCount: Int,
+    val bonCount: Int,
+    val savedContactCount: Int,
+    val policyCount: Int,
+    val dialectCount: Int,
+    val unresolvedNoteCount: Int,
+    val skillCount: Int = 0,
+    val enabledSkillCount: Int = 0
+)
+
+class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
+    context.applicationContext,
+    DB_NAME,
+    null,
+    DB_VERSION
+) {
+    private val dbLock = Any()
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        try {
+            db.enableWriteAheadLogging()
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS chat_archive (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_jid TEXT NOT NULL,
+                role TEXT NOT NULL,
+                text TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                dedupe_key TEXT UNIQUE
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_archive_chat_ts ON chat_archive(chat_jid, timestamp_ms)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS contact_profiles (
+                phone_key TEXT PRIMARY KEY,
+                chat_jid TEXT NOT NULL,
+                contact_name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                honorific TEXT NOT NULL,
+                manual_lock INTEGER NOT NULL DEFAULT 0,
+                detected_dialect TEXT NOT NULL DEFAULT 'Standard',
+                mood_tags TEXT NOT NULL DEFAULT 'Casual/Natural',
+                last_summary TEXT NOT NULL DEFAULT '',
+                official_score REAL NOT NULL DEFAULT 0,
+                flirt_score REAL NOT NULL DEFAULT 0,
+                casual_score REAL NOT NULL DEFAULT 0,
+                apu_score REAL NOT NULL DEFAULT 0,
+                bon_score REAL NOT NULL DEFAULT 0,
+                msg_count INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS saved_contacts (
+                phone_key TEXT PRIMARY KEY,
+                jid TEXT NOT NULL,
+                name TEXT NOT NULL,
+                last_seen_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS contact_policies (
+                phone_key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS group_focus_rules (
+                group_jid TEXT PRIMARY KEY,
+                target_key TEXT NOT NULL,
+                target_name TEXT NOT NULL,
+                exclude_others INTEGER NOT NULL DEFAULT 0,
+                rule_text TEXT NOT NULL DEFAULT '',
+                preferred_tone TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS dialect_dictionary (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                term TEXT UNIQUE NOT NULL,
+                meaning TEXT NOT NULL,
+                district TEXT NOT NULL,
+                language TEXT NOT NULL,
+                reply_hint TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS inbox_notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                contact_jid TEXT NOT NULL,
+                contact_name TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                urgency TEXT NOT NULL DEFAULT 'normal',
+                resolved INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS skills (
+                skill_key TEXT PRIMARY KEY,
+                source_label TEXT NOT NULL,
+                skill_name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                trigger_keywords TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'general',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS import_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_type TEXT NOT NULL,
+                source_label TEXT NOT NULL,
+                skills_added INTEGER NOT NULL DEFAULT 0,
+                memories_added INTEGER NOT NULL DEFAULT 0,
+                dict_added INTEGER NOT NULL DEFAULT 0,
+                keys_found INTEGER NOT NULL DEFAULT 0,
+                files_scanned INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT '',
+                imported_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+
+        seedStarterDictionary(db)
+        seedStarterSkills(db)
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        onCreate(db)
+    }
+
+    private fun seedStarterSkills(db: SQLiteDatabase) {
+        val now = System.currentTimeMillis()
+        val starters = listOf(
+            arrayOf(
+                "builtin_voice_note_bn_reader",
+                "built-in",
+                "WhatsApp Voice Note & Regional Bangla Reader",
+                "Understands Bengali, Banglish, and English voice transcripts with emotional & dialect context.",
+                "voice,audio,ptt,transcript,ভয়েস,ভয়েস,অডিও,শুন,কথা",
+                "When replying to a WhatsApp voice note transcript:\n" +
+                    "1. Focus on core intent, emotional tone, and urgent requests rather than minor speech-to-text typos.\n" +
+                    "2. Normalize phonetic Banglish/regional speech clues using the SQLite 64-district dialect dictionary.\n" +
+                    "3. Acknowledge naturally that you heard their voice note without sounding robotic, and answer concisely in matching language & honorific.",
+                "voice"
+            ),
+            arrayOf(
+                "builtin_bangla_64_dialect_skill",
+                "built-in",
+                "Bangladesh 64-District Dialect & Cultural Etiquette",
+                "Interprets regional Bangla phrasing (Chattogram, Sylhet, Noakhali, Barisal, Rangpur, Cumilla, Rajshahi).",
+                "চট্টগ্রাম,সিলেট,নোয়াখালী,বরিশাল,রংপুর,রাজশাহী,কুমিল্লা,খুলনা,আঞ্চলিক,dialect,বাহে,কিতা,গম,মুই",
+                "Respect and mirror warm Bangladeshi conversational rhythm:\n" +
+                    "- Catch regional pronouns/verbs (আঁই/গম/কেনে=Chattogram, কিতা/ভালা=Sylhet, মুই/মোরা=Barisal, বাহে=Rangpur, হিয়ানে=Noakhali).\n" +
+                    "- Keep replies culturally respectful with correct honorifics (স্যার/আপু/বোন/ভাই/তুমি).",
+                "dialect"
+            ),
+            arrayOf(
+                "builtin_whatsapp_smart_chat",
+                "built-in",
+                "Natural Humanized WhatsApp Chat & Continuity",
+                "Zero-token guideline for keeping WhatsApp DMs and groups natural, short, and context-aware.",
+                "chat,whatsapp,dm,group,reply,হাই,কেমন,কথা,মেসেজ",
+                "Keep WhatsApp replies crisp (1-3 lines), avoid repeating prior lines, respect owner boundaries, and continue directly from remembered history.",
+                "chat"
+            )
+        )
+        for (row in starters) {
+            val cv = ContentValues().apply {
+                put("skill_key", row[0])
+                put("source_label", row[1])
+                put("skill_name", row[2])
+                put("description", row[3])
+                put("trigger_keywords", row[4])
+                put("content", row[5])
+                put("category", row[6])
+                put("enabled", 1)
+                put("updated_at_ms", now)
+            }
+            db.insertWithOnConflict("skills", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+        }
+    }
+
+    private fun seedStarterDictionary(db: SQLiteDatabase) {
+        val starters = listOf(
+            arrayOf("কেমন আছো / কেমন আছেন", "How are you?", "Dhaka", "bn_dialect", "আছি আলহামদুলিল্লাহ বিন্দাস!"),
+            arrayOf("কই / কই গেলা / কই আছো", "Where are you?", "Dhaka", "bn_dialect", "কাজের চাপে ডুবে আছেন, তবে আমি রেডি!"),
+            arrayOf("কেনে আছো / কেনে আছেন / গম আছোনি / আঁই", "How are you? (Chattogram)", "Chattogram", "bn_dialect", "গম আছি, একদম ফিট! চট্টগ্রামের টানে আন্তরিক উত্তর দিন।"),
+            arrayOf("কিতা খবর / ভালা আছইন নি / কিতা কররা / আইজ", "How are you? (Sylhet)", "Sylhet", "bn_dialect", "আলহামদুলিল্লাহ ভালা আছি! সিলেটি সুরে ভদ্র উত্তর দিন।"),
+            arrayOf("কেন আছেন / ভালা আছেন নি / হিয়ানে / আইজগো", "How are you? (Noakhali)", "Noakhali", "bn_dialect", "হ্যাঁ, আলহামদুলিল্লাহ অনেক ভালা আছি! আন্তরিকভাবে কথা বলুন।"),
+            arrayOf("মোরা / হেইয়া / ক্যামন আছো / ক্যাডা / মুই", "We/That/How are you (Barisal)", "Barisal", "bn_dialect", "মুই তো ভালোই আছি! বরিশালি মজার টানে উত্তর দিন।"),
+            arrayOf("কী অবস্থা / বাহে / কেমন আছেন বাহে", "How is it going? (Rangpur)", "Rangpur", "bn_dialect", "খুব ভালো আছি বাহে! মিষ্টি ভাষায় উত্তর দিন।"),
+            arrayOf("লিছো / হামি / কী কইছো", "Taken/I/What did you say (Rajshahi)", "Rajshahi", "bn_dialect", "সব ঠিকঠাক! গুছিয়ে উত্তর দিন।"),
+            arrayOf("ক্যাঁ / ক্যামনে / এক্কেরে", "Why/How/Totally (Cumilla)", "Cumilla", "bn_dialect", "এক্কেরে জমে ক্ষীর! স্বাভাবিক টানে কথা বলুন।"),
+            arrayOf("ভালো নাই / মন খারাপ / বোরিং", "Feeling down or bored", "Khulna", "bn_en", "মন খারাপ কেন! একটু মন ভালো করার মতো করে পাশে দাঁড়ান।"),
+            arrayOf("ফ্ল্যাট / রুম / বাসা ভাড়া / মেস", "Asking for flat or room rent", "All Districts", "bn_en", "স্যার বাসা বা ফ্ল্যাট সংক্রান্ত কোনো কাজ করেন না—ভদ্রভাবে না করে দিন।"),
+            arrayOf("good night / shokal hoy nai / ghum", "Playful morning/night banter", "All Districts", "en_slang", "হাহা, কারো সকাল হয় আর কারো রাত—হালকা মজা করে রিপ্লাই দিন।")
+        )
+        for (row in starters) {
+            val cv = ContentValues().apply {
+                put("term", row[0])
+                put("meaning", row[1])
+                put("district", row[2])
+                put("language", row[3])
+                put("reply_hint", row[4])
+            }
+            db.insertWithOnConflict("dialect_dictionary", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+        }
+    }
+
+    fun insertArchiveTurn(chatJid: String, role: String, text: String, timestampMs: Long): Boolean = synchronized(dbLock) {
+        val clean = text.trim().take(2000)
+        if (chatJid.isBlank() || clean.isEmpty()) return@synchronized false
+        val bucketMin = timestampMs / 60_000L
+        val dedupe = "${chatJid}|$role|${clean.take(160)}|$bucketMin"
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("chat_jid", chatJid)
+            put("role", if (role == "assistant") "assistant" else "user")
+            put("text", clean)
+            put("timestamp_ms", timestampMs)
+            put("dedupe_key", dedupe)
+        }
+        val rowId = db.insertWithOnConflict("chat_archive", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+        if (rowId != -1L) {
+            db.execSQL(
+                """
+                DELETE FROM chat_archive
+                WHERE chat_jid = ? AND id NOT IN (
+                    SELECT id FROM chat_archive WHERE chat_jid = ? ORDER BY timestamp_ms DESC, id DESC LIMIT 2000
+                )
+                """.trimIndent(),
+                arrayOf(chatJid, chatJid)
+            )
+            return@synchronized true
+        }
+        false
+    }
+
+    fun getTurnsForChat(chatJid: String, limit: Int): List<ChatTurn> = synchronized(dbLock) {
+        val list = ArrayList<ChatTurn>()
+        readableDatabase.rawQuery(
+            "SELECT role, text, timestamp_ms FROM chat_archive WHERE chat_jid = ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?",
+            arrayOf(chatJid, limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    ChatTurn(
+                        role = c.getString(0),
+                        text = c.getString(1),
+                        timestampMs = c.getLong(2)
+                    )
+                )
+            }
+        }
+        list.reverse()
+        list
+    }
+
+    fun getDistinctChatJidsFromArchive(): List<String> = synchronized(dbLock) {
+        val out = ArrayList<String>()
+        readableDatabase.rawQuery(
+            "SELECT DISTINCT chat_jid FROM chat_archive WHERE chat_jid LIKE '%@s.whatsapp.net' OR chat_jid LIKE '%@lid'",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val j = c.getString(0)
+                if (!j.isNullOrBlank()) out.add(j)
+            }
+        }
+        out
+    }
+
+    fun getArchiveCount(chatJid: String): Int = synchronized(dbLock) {
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM chat_archive WHERE chat_jid = ?",
+            arrayOf(chatJid)
+        ).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun getContactProfile(phoneKey: String): ContactRelationshipProfile? = synchronized(dbLock) {
+        if (phoneKey.isBlank()) return@synchronized null
+        readableDatabase.rawQuery(
+            """
+            SELECT phone_key, chat_jid, contact_name, category, honorific, manual_lock,
+                   detected_dialect, mood_tags, last_summary, official_score, flirt_score,
+                   casual_score, apu_score, bon_score, msg_count, updated_at_ms
+            FROM contact_profiles WHERE phone_key = ? LIMIT 1
+            """.trimIndent(),
+            arrayOf(phoneKey)
+        ).use { c ->
+            if (!c.moveToFirst()) return@synchronized null
+            ContactRelationshipProfile(
+                phoneKey = c.getString(0),
+                chatJid = c.getString(1),
+                contactName = c.getString(2),
+                category = c.getString(3),
+                honorific = c.getString(4),
+                manualLock = c.getInt(5) != 0,
+                detectedDialect = c.getString(6),
+                moodTags = c.getString(7),
+                lastSummary = c.getString(8),
+                officialScore = c.getDouble(9),
+                flirtScore = c.getDouble(10),
+                casualScore = c.getDouble(11),
+                apuScore = c.getDouble(12),
+                bonScore = c.getDouble(13),
+                msgCount = c.getInt(14),
+                updatedAtMs = c.getLong(15)
+            )
+        }
+    }
+
+    fun upsertContactProfile(p: ContactRelationshipProfile) = synchronized(dbLock) {
+        if (p.phoneKey.isBlank()) return@synchronized
+        val cv = ContentValues().apply {
+            put("phone_key", p.phoneKey)
+            put("chat_jid", p.chatJid)
+            put("contact_name", p.contactName)
+            put("category", p.category)
+            put("honorific", p.honorific)
+            put("manual_lock", if (p.manualLock) 1 else 0)
+            put("detected_dialect", p.detectedDialect)
+            put("mood_tags", p.moodTags)
+            put("last_summary", p.lastSummary.take(900))
+            put("official_score", p.officialScore)
+            put("flirt_score", p.flirtScore)
+            put("casual_score", p.casualScore)
+            put("apu_score", p.apuScore)
+            put("bon_score", p.bonScore)
+            put("msg_count", p.msgCount)
+            put("updated_at_ms", p.updatedAtMs)
+        }
+        writableDatabase.insertWithOnConflict("contact_profiles", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getAllContactProfiles(limit: Int = 100): List<ContactRelationshipProfile> = synchronized(dbLock) {
+        val list = ArrayList<ContactRelationshipProfile>()
+        readableDatabase.rawQuery(
+            """
+            SELECT phone_key, chat_jid, contact_name, category, honorific, manual_lock,
+                   detected_dialect, mood_tags, last_summary, official_score, flirt_score,
+                   casual_score, apu_score, bon_score, msg_count, updated_at_ms
+            FROM contact_profiles ORDER BY updated_at_ms DESC LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    ContactRelationshipProfile(
+                        phoneKey = c.getString(0),
+                        chatJid = c.getString(1),
+                        contactName = c.getString(2),
+                        category = c.getString(3),
+                        honorific = c.getString(4),
+                        manualLock = c.getInt(5) != 0,
+                        detectedDialect = c.getString(6),
+                        moodTags = c.getString(7),
+                        lastSummary = c.getString(8),
+                        officialScore = c.getDouble(9),
+                        flirtScore = c.getDouble(10),
+                        casualScore = c.getDouble(11),
+                        apuScore = c.getDouble(12),
+                        bonScore = c.getDouble(13),
+                        msgCount = c.getInt(14),
+                        updatedAtMs = c.getLong(15)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun upsertSavedContact(c: SavedContact) = synchronized(dbLock) {
+        val cv = ContentValues().apply {
+            put("phone_key", c.phoneKey)
+            put("jid", c.jid)
+            put("name", c.name)
+            put("last_seen_ms", c.lastSeenMs)
+        }
+        writableDatabase.insertWithOnConflict("saved_contacts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getSavedContacts(): List<SavedContact> = synchronized(dbLock) {
+        val list = ArrayList<SavedContact>()
+        readableDatabase.rawQuery(
+            "SELECT phone_key, jid, name, last_seen_ms FROM saved_contacts ORDER BY last_seen_ms ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    SavedContact(
+                        phoneKey = c.getString(0),
+                        jid = c.getString(1),
+                        name = c.getString(2),
+                        lastSeenMs = c.getLong(3)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun upsertContactPolicy(policy: ContactPolicy) = synchronized(dbLock) {
+        val db = writableDatabase
+        if (policy.mode == "normal" && policy.note.isBlank()) {
+            db.delete("contact_policies", "phone_key = ?", arrayOf(policy.key))
+        } else {
+            val cv = ContentValues().apply {
+                put("phone_key", policy.key)
+                put("name", policy.name)
+                put("mode", policy.mode)
+                put("note", policy.note)
+                put("updated_at_ms", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("contact_policies", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    fun getContactPolicies(): List<ContactPolicy> = synchronized(dbLock) {
+        val list = ArrayList<ContactPolicy>()
+        readableDatabase.rawQuery(
+            "SELECT phone_key, name, mode, note FROM contact_policies ORDER BY updated_at_ms ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    ContactPolicy(
+                        key = c.getString(0),
+                        name = c.getString(1),
+                        mode = c.getString(2),
+                        note = c.getString(3)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun upsertGroupFocusRule(rule: GroupFocusRule) = synchronized(dbLock) {
+        val cv = ContentValues().apply {
+            put("group_jid", rule.groupJid)
+            put("target_key", rule.targetKey)
+            put("target_name", rule.targetName)
+            put("exclude_others", if (rule.excludeOthers) 1 else 0)
+            put("rule_text", rule.ruleText)
+            put("preferred_tone", rule.preferredTone)
+        }
+        writableDatabase.insertWithOnConflict("group_focus_rules", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getGroupFocusRule(groupJid: String): GroupFocusRule? = synchronized(dbLock) {
+        fun queryOne(gJid: String): GroupFocusRule? {
+            readableDatabase.rawQuery(
+                "SELECT group_jid, target_key, target_name, exclude_others, rule_text, preferred_tone FROM group_focus_rules WHERE group_jid = ? LIMIT 1",
+                arrayOf(gJid)
+            ).use { c ->
+                if (!c.moveToFirst()) return null
+                return GroupFocusRule(
+                    groupJid = groupJid,
+                    targetKey = c.getString(1),
+                    targetName = c.getString(2),
+                    excludeOthers = c.getInt(3) != 0,
+                    ruleText = c.getString(4),
+                    preferredTone = c.getString(5)
+                )
+            }
+        }
+        queryOne(groupJid) ?: if (groupJid != "GLOBAL") queryOne("GLOBAL") else null
+    }
+
+    fun clearGroupFocusRule(groupJid: String) = synchronized(dbLock) {
+        writableDatabase.delete("group_focus_rules", "group_jid = ?", arrayOf(groupJid))
+        Unit
+    }
+
+    fun clearAllGroupFocusRules(): Int = synchronized(dbLock) {
+        writableDatabase.delete("group_focus_rules", null, null)
+    }
+
+    fun getAllDialectEntries(): List<DialectEntry> = synchronized(dbLock) {
+        val list = ArrayList<DialectEntry>()
+        readableDatabase.rawQuery(
+            "SELECT id, term, meaning, district, language, reply_hint FROM dialect_dictionary ORDER BY id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    DialectEntry(
+                        id = c.getLong(0),
+                        term = c.getString(1),
+                        meaning = c.getString(2),
+                        district = c.getString(3),
+                        language = c.getString(4),
+                        replyHint = c.getString(5)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun addDialectEntry(term: String, meaning: String, district: String, language: String, replyHint: String): Boolean = synchronized(dbLock) {
+        if (term.isBlank()) return@synchronized false
+        val cv = ContentValues().apply {
+            put("term", term.trim())
+            put("meaning", meaning.trim().ifBlank { term.trim() })
+            put("district", district.trim().ifBlank { "General" })
+            put("language", language.trim().ifBlank { "bn_dialect" })
+            put("reply_hint", replyHint.trim())
+        }
+        writableDatabase.insertWithOnConflict("dialect_dictionary", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L
+    }
+
+    fun addInboxNote(contactJid: String, contactName: String, summary: String, urgency: String) = synchronized(dbLock) {
+        val cleanSum = summary.trim().take(400)
+        if (cleanSum.isEmpty()) return@synchronized
+        val dupCutoff = System.currentTimeMillis() - 10 * 60_000L
+        var duplicate = false
+        readableDatabase.rawQuery(
+            "SELECT id FROM inbox_notes WHERE contact_jid = ? AND summary = ? AND created_at_ms >= ? LIMIT 1",
+            arrayOf(contactJid, cleanSum, dupCutoff.toString())
+        ).use { c ->
+            if (c.moveToFirst()) duplicate = true
+        }
+        if (duplicate) return@synchronized
+        val cv = ContentValues().apply {
+            put("contact_jid", contactJid)
+            put("contact_name", contactName.ifBlank { "+${contactJid.substringBefore('@')}" })
+            put("summary", cleanSum)
+            put("urgency", if (urgency == "important") "important" else "normal")
+            put("resolved", 0)
+            put("created_at_ms", System.currentTimeMillis())
+        }
+        writableDatabase.insert("inbox_notes", null, cv)
+    }
+
+    fun getUnresolvedInboxNotes(limit: Int = 25): List<InboxNoteRecord> = synchronized(dbLock) {
+        val list = ArrayList<InboxNoteRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, contact_jid, contact_name, summary, urgency, resolved, created_at_ms FROM inbox_notes WHERE resolved = 0 ORDER BY created_at_ms DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    InboxNoteRecord(
+                        id = c.getLong(0),
+                        contactJid = c.getString(1),
+                        contactName = c.getString(2),
+                        summary = c.getString(3),
+                        urgency = c.getString(4),
+                        resolved = c.getInt(5) != 0,
+                        createdAtMs = c.getLong(6)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun markAllInboxNotesResolved(): Int = synchronized(dbLock) {
+        val cv = ContentValues().apply { put("resolved", 1) }
+        writableDatabase.update("inbox_notes", cv, "resolved = 0", null)
+    }
+
+    fun upsertSkill(skill: SkillRecord): Boolean = synchronized(dbLock) {
+        if (skill.skillKey.isBlank() || skill.content.isBlank()) return@synchronized false
+        val cv = ContentValues().apply {
+            put("skill_key", skill.skillKey.take(180))
+            put("source_label", skill.sourceLabel.take(120))
+            put("skill_name", skill.skillName.take(140))
+            put("description", skill.description.take(400))
+            put("trigger_keywords", skill.triggerKeywords.take(600))
+            put("content", skill.content.take(4500))
+            put("category", skill.category.ifBlank { "general" }.take(40))
+            put("enabled", if (skill.enabled) 1 else 0)
+            put("updated_at_ms", skill.updatedAtMs)
+        }
+        writableDatabase.insertWithOnConflict("skills", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L
+    }
+
+    fun getAllSkills(limit: Int = 300): List<SkillRecord> = synchronized(dbLock) {
+        val list = ArrayList<SkillRecord>()
+        readableDatabase.rawQuery(
+            "SELECT skill_key, source_label, skill_name, description, trigger_keywords, content, category, enabled, updated_at_ms FROM skills ORDER BY updated_at_ms DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    SkillRecord(
+                        skillKey = c.getString(0),
+                        sourceLabel = c.getString(1),
+                        skillName = c.getString(2),
+                        description = c.getString(3),
+                        triggerKeywords = c.getString(4),
+                        content = c.getString(5),
+                        category = c.getString(6),
+                        enabled = c.getInt(7) != 0,
+                        updatedAtMs = c.getLong(8)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun getEnabledSkills(limit: Int = 200): List<SkillRecord> = synchronized(dbLock) {
+        val list = ArrayList<SkillRecord>()
+        readableDatabase.rawQuery(
+            "SELECT skill_key, source_label, skill_name, description, trigger_keywords, content, category, enabled, updated_at_ms FROM skills WHERE enabled = 1 ORDER BY updated_at_ms DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    SkillRecord(
+                        skillKey = c.getString(0),
+                        sourceLabel = c.getString(1),
+                        skillName = c.getString(2),
+                        description = c.getString(3),
+                        triggerKeywords = c.getString(4),
+                        content = c.getString(5),
+                        category = c.getString(6),
+                        enabled = c.getInt(7) != 0,
+                        updatedAtMs = c.getLong(8)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun setSkillEnabled(query: String, enabled: Boolean): Int = synchronized(dbLock) {
+        val clean = query.trim().lowercase()
+        if (clean.isEmpty()) return@synchronized 0
+        val cv = ContentValues().apply { put("enabled", if (enabled) 1 else 0) }
+        val exact = writableDatabase.update("skills", cv, "LOWER(skill_key) = ? OR LOWER(skill_name) = ?", arrayOf(clean, clean))
+        if (exact > 0) return@synchronized exact
+        writableDatabase.update("skills", cv, "LOWER(skill_name) LIKE ? OR LOWER(skill_key) LIKE ?", arrayOf("%$clean%", "%$clean%"))
+    }
+
+    fun recordImportHistory(rec: ImportHistoryRecord) = synchronized(dbLock) {
+        val cv = ContentValues().apply {
+            put("source_type", rec.sourceType.take(40))
+            put("source_label", rec.sourceLabel.take(200))
+            put("skills_added", rec.skillsAdded)
+            put("memories_added", rec.memoriesAdded)
+            put("dict_added", rec.dictAdded)
+            put("keys_found", rec.keysFound)
+            put("files_scanned", rec.filesScanned)
+            put("summary", rec.summary.take(500))
+            put("imported_at_ms", rec.importedAtMs)
+        }
+        writableDatabase.insert("import_history", null, cv)
+    }
+
+    fun getRecentImports(limit: Int = 15): List<ImportHistoryRecord> = synchronized(dbLock) {
+        val list = ArrayList<ImportHistoryRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, source_type, source_label, skills_added, memories_added, dict_added, keys_found, files_scanned, summary, imported_at_ms FROM import_history ORDER BY imported_at_ms DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    ImportHistoryRecord(
+                        id = c.getLong(0),
+                        sourceType = c.getString(1),
+                        sourceLabel = c.getString(2),
+                        skillsAdded = c.getInt(3),
+                        memoriesAdded = c.getInt(4),
+                        dictAdded = c.getInt(5),
+                        keysFound = c.getInt(6),
+                        filesScanned = c.getInt(7),
+                        summary = c.getString(8),
+                        importedAtMs = c.getLong(9)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun getDbStats(): DbStats = synchronized(dbLock) {
+        fun countSql(sql: String, args: Array<String>? = null): Int =
+            readableDatabase.rawQuery(sql, args).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+        DbStats(
+            totalArchiveTurns = countSql("SELECT COUNT(*) FROM chat_archive"),
+            profileCount = countSql("SELECT COUNT(*) FROM contact_profiles"),
+            officialCount = countSql("SELECT COUNT(*) FROM contact_profiles WHERE category IN ('official','client_business')"),
+            flirtCount = countSql("SELECT COUNT(*) FROM contact_profiles WHERE category = 'flirt'"),
+            publicCount = countSql("SELECT COUNT(*) FROM contact_profiles WHERE category IN ('public_friendly','debate_logic')"),
+            apuCount = countSql("SELECT COUNT(*) FROM contact_profiles WHERE honorific = 'আপু'"),
+            bonCount = countSql("SELECT COUNT(*) FROM contact_profiles WHERE honorific = 'বোন'"),
+            savedContactCount = countSql("SELECT COUNT(*) FROM saved_contacts"),
+            policyCount = countSql("SELECT COUNT(*) FROM contact_policies"),
+            dialectCount = countSql("SELECT COUNT(*) FROM dialect_dictionary"),
+            unresolvedNoteCount = countSql("SELECT COUNT(*) FROM inbox_notes WHERE resolved = 0"),
+            skillCount = countSql("SELECT COUNT(*) FROM skills"),
+            enabledSkillCount = countSql("SELECT COUNT(*) FROM skills WHERE enabled = 1")
+        )
+    }
+
+    companion object {
+        private const val DB_NAME = "wanexus_brain.db"
+        private const val DB_VERSION = 2
+    }
+}

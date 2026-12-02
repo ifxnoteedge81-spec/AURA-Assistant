@@ -140,6 +140,10 @@ class WhatsAppBotService : Service() {
         super.onCreate()
         store = BotConfigStore(this)
         audioKeepAlive = KeepAliveAudioEngine(this)
+        try {
+            Wabridge.setMediaCacheDir(File(filesDir, "wa_voice_cache").absolutePath)
+        } catch (_: Exception) {
+        }
         createNotificationChannel()
         acquireWakeLock()
         registerNetworkWatchdog()
@@ -384,6 +388,9 @@ class WhatsAppBotService : Service() {
         val matchedUrl = data.optString("matchedUrl", "")
         val linkInspectText = listOf(rawText, matchedUrl).filter { it.isNotBlank() }.joinToString(" ")
         val mediaKind = data.optString("mediaKind", "text")
+        val audioPath = data.optString("audioPath", "")
+        val audioMime = data.optString("audioMime", "audio/ogg")
+        val audioSeconds = data.optInt("audioSeconds", 0)
         val isGroup = data.optBoolean("isGroup", false)
         val isStory = data.optBoolean("isStory", false)
         val isSelfChat = data.optBoolean("isSelfChat", false)
@@ -395,14 +402,31 @@ class WhatsAppBotService : Service() {
         val quotedSenderJid = data.optString("quotedSenderJid", "")
         val mentionedJids = parseStringArray(data.optJSONArray("mentionedJids"))
 
-        // 1. Self-Chat Copilot (works directly from your own WhatsApp number chat — with or without '.')
+        if (!isFromMe && !isSelfChat && !isStory) {
+            if (!isGroup) {
+                store.recordKnownContact(chatJid, senderPhone, senderName)
+            } else if (senderPhone.isNotBlank()) {
+                store.recordKnownContact("$senderPhone@s.whatsapp.net", senderPhone, senderName)
+            }
+        }
+
+        // 1. Self-Chat Copilot (supports text or transcribed voice commands)
         if (isSelfChat) {
-            if (!settings.selfChatEnabled || rawText.isBlank()) return
-            val reply = SelfChatCopilot.handleCommand(rawText, store, currentStatus) { updated ->
+            if (!settings.selfChatEnabled) return
+            var selfInput = rawText
+            if (selfInput.isBlank() && mediaKind == "audio" && settings.voiceReadEnabled && audioPath.isNotBlank()) {
+                val vr = VoiceEngine.readIncomingVoiceNote(store, settings, store.getGeminiKeys(), audioPath, audioMime, audioSeconds, senderName)
+                if (vr.transcript.isNotBlank()) {
+                    selfInput = vr.transcript
+                    appendLog("Self-Chat Voice (${audioSeconds}s · ${vr.method}): ${selfInput.take(60)}")
+                }
+            }
+            if (selfInput.isBlank()) return
+            val reply = SelfChatCopilot.handleCommand(selfInput, store, currentStatus, contextChatJid = "", contextGroupName = "") { updated ->
                 appendLog("Settings updated via Self-Chat.")
                 ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
             }
-            sendHumanizedText(chatJid, rawSenderJid, msgId, reply, msgId, rawSenderJid, rawText, settings, markReadFirst = false, useHumanDelay = false)
+            sendHumanizedText(chatJid, rawSenderJid, msgId, reply, msgId, rawSenderJid, selfInput, settings, markReadFirst = false, useHumanDelay = false)
             appendLog("Self-Chat handled command.")
             return
         }
@@ -478,14 +502,27 @@ class WhatsAppBotService : Service() {
             storyCooldowns[senderJid] = System.currentTimeMillis()
             val captionDesc = if (rawText.isNotBlank()) "[Story ($mediaKind): $rawText]" else "[Story ($mediaKind) from $senderName]"
             val turns = store.getTurns(senderJid)
+            val storyPolicy = store.findContactPolicy(senderJid, senderPhone)
+            val storyAnalysis = ConversationAlgorithmEngine.analyzeAndPersist(
+                store = store,
+                settings = settings,
+                chatJid = senderJid,
+                senderJid = rawSenderJid,
+                senderPhone = senderPhone,
+                contactName = senderName,
+                incomingText = captionDesc,
+                policy = storyPolicy,
+                isGroup = false
+            )
             val dmRes = AiBrainEngine.generateDmReply(
                 settings = settings,
                 geminiKeys = store.getGeminiKeys(),
                 contactName = senderName,
                 incomingText = captionDesc,
                 turns = turns,
-                policy = store.findContactPolicy(senderJid, senderPhone),
-                isStoryReply = true
+                policy = storyPolicy,
+                isStoryReply = true,
+                analysis = storyAnalysis
             )
             if (dmRes.replyText.isNotBlank()) {
                 try {
@@ -610,9 +647,17 @@ class WhatsAppBotService : Service() {
             }
         }
 
-        // Effective text (supports media tags too)
+        // Effective text (transcribes incoming WhatsApp voice notes when Voice Reader is enabled)
+        var voiceReadResult: VoiceReadResult? = null
         val effectiveText = when {
             rawText.isNotBlank() && mediaKind == "text" -> rawText
+            mediaKind == "audio" && settings.voiceReadEnabled && audioPath.isNotBlank() -> {
+                val vr = VoiceEngine.readIncomingVoiceNote(store, settings, store.getGeminiKeys(), audioPath, audioMime, audioSeconds, senderName)
+                voiceReadResult = vr
+                val preview = if (vr.transcript.isNotBlank()) vr.transcript.take(55) else "offline metadata"
+                appendLog("Voice Note (${audioSeconds}s · ${vr.method}): $preview")
+                vr.effectivePromptText
+            }
             rawText.isNotBlank() -> "[$mediaKind: $rawText]"
             mediaKind == "reaction" -> return
             else -> "[$mediaKind message from $senderName]"
@@ -638,12 +683,27 @@ class WhatsAppBotService : Service() {
             return
         }
 
-        // 5. Group AI Clone (per-member cooldown + active speaker cap + custom group rule)
+        // 5. Group AI Clone (per-member cooldown + active speaker cap + group focus + custom group rule)
         if (isGroup) {
             if (!store.isGroupAiEnabledForChat(chatJid, settings.groupAiEnabled)) {
                 store.appendTurn(chatJid, "user", "$senderName: $effectiveText")
                 return
             }
+            val focusRule = store.getGroupFocusRule(chatJid)
+            val senderMatchesFocus = if (focusRule != null) {
+                val tk = focusRule.targetKey.lowercase()
+                val tn = focusRule.targetName.lowercase()
+                val sNameLower = senderName.lowercase()
+                val sKey = BotConfigStore.normalizePhoneKey(senderPhone.ifBlank { rawSenderJid })
+                (tk.isNotEmpty() && (sKey == tk || rawSenderJid.lowercase().contains(tk) || (sNameLower.isNotBlank() && sNameLower.contains(tk)))) ||
+                    (tn.isNotEmpty() && sNameLower.isNotBlank() && (sNameLower.contains(tn) || tn.contains(sNameLower)))
+            } else false
+
+            if (focusRule != null && focusRule.excludeOthers && !senderMatchesFocus && !isDirectlyAddressed) {
+                store.appendTurn(chatJid, "user", "$senderName: $effectiveText")
+                return
+            }
+
             val now = System.currentTimeMillis()
             val maxPeople = store.getGroupMaxPeople(chatJid, settings)
             val speakerMap = groupActiveSpeakers.computeIfAbsent(chatJid) { ConcurrentHashMap() }
@@ -651,15 +711,27 @@ class WhatsAppBotService : Service() {
             val withinPeopleCap = maxPeople <= 0 ||
                 speakerMap.containsKey(senderWarnKey) ||
                 speakerMap.size < maxPeople ||
-                isDirectlyAddressed
+                isDirectlyAddressed ||
+                senderMatchesFocus
 
             val memberCooldownKey = "$chatJid::$senderWarnKey"
             val lastMemberReply = groupCooldowns[memberCooldownKey] ?: 0L
             val cooldownPassed = settings.groupCooldownSec <= 0 || (now - lastMemberReply >= settings.groupCooldownSec * 1000L)
-            val canTextReply = withinPeopleCap && (cooldownPassed || isDirectlyAddressed)
+            val canTextReply = withinPeopleCap && (cooldownPassed || isDirectlyAddressed || senderMatchesFocus)
 
-            val effectiveGroupRule = store.getGroupCustomRule(chatJid, settings)
+            val baseGroupRule = store.getGroupCustomRule(chatJid, settings)
+            val effectiveGroupRule = if (focusRule != null && focusRule.ruleText.isNotBlank()) {
+                "$baseGroupRule\nFOCUS DIRECTIVE (${focusRule.targetName}): ${focusRule.ruleText}"
+            } else {
+                baseGroupRule
+            }
+            val preferredTone = if (focusRule != null && senderMatchesFocus) focusRule.preferredTone else ""
             val turns = store.getTurns(chatJid)
+            val memberHonorific = ConversationAlgorithmEngine.inferGroupMemberHonorific(senderName, effectiveText, turns)
+            val groupSkills = if (settings.skillsEnabled) {
+                voiceReadResult?.matchedSkills?.takeIf { it.isNotEmpty() }
+                    ?: store.matchRelevantSkills(effectiveText, isVoiceNote = (mediaKind == "audio"), category = "", maxSkills = 2)
+            } else emptyList()
             val decision = AiBrainEngine.generateGroupAction(
                 settings = settings,
                 geminiKeys = store.getGeminiKeys(),
@@ -669,7 +741,10 @@ class WhatsAppBotService : Service() {
                 turns = turns,
                 isDirectlyAddressed = isDirectlyAddressed,
                 canTextReply = canTextReply,
-                effectiveGroupRule = effectiveGroupRule
+                effectiveGroupRule = effectiveGroupRule,
+                preferredTone = preferredTone,
+                memberHonorific = memberHonorific,
+                matchedSkills = groupSkills
             )
 
             store.appendTurn(chatJid, "user", "$senderName: $effectiveText")
@@ -704,7 +779,7 @@ class WhatsAppBotService : Service() {
             return
         }
 
-        val effectiveCooldownMs = if (policy?.mode == "long_engage") 2000L else settings.dmCooldownSec * 1000L
+        val effectiveCooldownMs = if (policy?.mode in setOf("long_engage", "flirt", "debate", "polite", "formal", "sharp")) minOf(settings.dmCooldownSec * 1000L, 2000L) else settings.dmCooldownSec * 1000L
         val lastDm = dmCooldowns[chatJid] ?: 0L
         if (System.currentTimeMillis() - lastDm < effectiveCooldownMs) {
             store.appendTurn(chatJid, "user", effectiveText)
@@ -724,13 +799,33 @@ class WhatsAppBotService : Service() {
             return
         }
 
+        val dmAnalysis = ConversationAlgorithmEngine.analyzeAndPersist(
+            store = store,
+            settings = settings,
+            chatJid = chatJid,
+            senderJid = rawSenderJid,
+            senderPhone = senderPhone,
+            contactName = senderName,
+            incomingText = effectiveText,
+            policy = policy,
+            isGroup = false
+        )
+
+        val dmSkills = if (settings.skillsEnabled) {
+            voiceReadResult?.matchedSkills?.takeIf { it.isNotEmpty() }
+                ?: store.matchRelevantSkills(effectiveText, isVoiceNote = (mediaKind == "audio"), category = dmAnalysis.category, maxSkills = 2)
+        } else emptyList()
+
         val aiRes = AiBrainEngine.generateDmReply(
             settings = settings,
             geminiKeys = store.getGeminiKeys(),
             contactName = senderName,
             incomingText = effectiveText,
             turns = turns,
-            policy = policy
+            policy = policy,
+            isStoryReply = false,
+            analysis = dmAnalysis,
+            matchedSkills = dmSkills
         )
 
         store.appendTurn(chatJid, "user", effectiveText)
@@ -740,20 +835,39 @@ class WhatsAppBotService : Service() {
             try { Wabridge.sendReaction(chatJid, rawSenderJid, msgId, aiRes.reactionEmoji) } catch (_: Exception) {}
         }
 
-        val shouldQuote = Random.nextFloat() < 0.45f && rawText.isNotBlank()
-        sendHumanizedText(
-            chatJid = chatJid,
-            senderJid = rawSenderJid,
-            incomingMsgId = msgId,
-            replyText = aiRes.replyText,
-            quoteMsgId = if (shouldQuote) msgId else "",
-            quoteSender = if (shouldQuote) rawSenderJid else "",
-            quoteText = if (shouldQuote) rawText else "",
-            settings = settings
-        )
+        var sentAsVoice = false
+        if (settings.voiceReplyEnabled && VoiceEngine.canSynthesizeClonedVoice(settings)) {
+            val synth = VoiceEngine.synthesizeVoiceReplyIfConfigured(this, settings, aiRes.replyText)
+            if (synth != null) {
+                try {
+                    if (settings.humanTypingEnabled) {
+                        Wabridge.markRead(chatJid, rawSenderJid, msgId)
+                        Thread.sleep(Random.nextLong(900L, 1700L))
+                    }
+                    Wabridge.sendAudioFile(chatJid, synth.file.absolutePath, synth.mimeType, synth.estimatedSeconds, true)
+                    sentAsVoice = true
+                } catch (e: Exception) {
+                    appendLog("Voice send fallback to text: ${e.message}")
+                }
+            }
+        }
+
+        if (!sentAsVoice) {
+            val shouldQuote = Random.nextFloat() < 0.45f && rawText.isNotBlank()
+            sendHumanizedText(
+                chatJid = chatJid,
+                senderJid = rawSenderJid,
+                incomingMsgId = msgId,
+                replyText = aiRes.replyText,
+                quoteMsgId = if (shouldQuote) msgId else "",
+                quoteSender = if (shouldQuote) rawSenderJid else "",
+                quoteText = if (shouldQuote) rawText else "",
+                settings = settings
+            )
+        }
         store.appendTurn(chatJid, "assistant", aiRes.replyText)
         store.incrementDailyReplyCount()
-        appendLog("DM reply -> $senderName (${aiRes.providerUsed})")
+        appendLog("DM ${if (sentAsVoice) "Voice " else ""}reply -> $senderName [${dmAnalysis.confidenceLabel}] (${aiRes.providerUsed})")
     }
 
     private fun parseStringArray(arr: JSONArray?): List<String> {
@@ -1423,6 +1537,19 @@ class WhatsAppBotService : Service() {
                 }
                 return true
             }
+        }
+        if (isSelfChat || isFromMe) {
+            val universalReply = SelfChatCopilot.handleCommand(
+                rawText = rawText,
+                store = store,
+                statusLabel = currentStatus,
+                contextChatJid = if (isGroup) chatJid else "",
+                contextGroupName = if (isGroup) groupName else ""
+            ) { updated ->
+                ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
+            }
+            replyCmd(universalReply)
+            return true
         }
         return false
     }

@@ -33,6 +33,9 @@ import java.util.concurrent.Executors
 class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
 
     companion object {
+        private const val REQ_PICK_ZIP_OR_BACKUP = 301
+        private const val REQ_PICK_VOICE_SAMPLE = 302
+
         @Volatile
         private var activeRef: WeakReference<MainActivity>? = null
 
@@ -95,6 +98,21 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var switchSelfChat: Switch
     private lateinit var currentVersionText: TextView
     private lateinit var githubRepoInput: EditText
+    private lateinit var skillImportStatusText: TextView
+    private lateinit var skillRepoUrlInput: EditText
+    private lateinit var btnImportRepoSkills: Button
+    private lateinit var btnImportZipFile: Button
+    private lateinit var btnViewAbsorbedSkills: Button
+    private lateinit var switchSkillsEnabled: Switch
+    private lateinit var switchVoiceRead: Switch
+    private lateinit var switchVoiceReply: Switch
+    private lateinit var voiceSampleBadge: TextView
+    private lateinit var btnImportVoiceSample: Button
+    private lateinit var btnPreviewVoiceTts: Button
+    private lateinit var customSttUrlInput: EditText
+    private lateinit var voiceCloneUrlInput: EditText
+    private lateinit var voiceCloneKeyInput: EditText
+    private lateinit var voiceCloneIdInput: EditText
     private lateinit var logText: TextView
 
     private val modelOptions = listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-pro")
@@ -178,6 +196,21 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         switchSelfChat = findViewById(R.id.switchSelfChat)
         currentVersionText = findViewById(R.id.currentVersionText)
         githubRepoInput = findViewById(R.id.githubRepoInput)
+        skillImportStatusText = findViewById(R.id.skillImportStatusText)
+        skillRepoUrlInput = findViewById(R.id.skillRepoUrlInput)
+        btnImportRepoSkills = findViewById(R.id.btnImportRepoSkills)
+        btnImportZipFile = findViewById(R.id.btnImportZipFile)
+        btnViewAbsorbedSkills = findViewById(R.id.btnViewAbsorbedSkills)
+        switchSkillsEnabled = findViewById(R.id.switchSkillsEnabled)
+        switchVoiceRead = findViewById(R.id.switchVoiceRead)
+        switchVoiceReply = findViewById(R.id.switchVoiceReply)
+        voiceSampleBadge = findViewById(R.id.voiceSampleBadge)
+        btnImportVoiceSample = findViewById(R.id.btnImportVoiceSample)
+        btnPreviewVoiceTts = findViewById(R.id.btnPreviewVoiceTts)
+        customSttUrlInput = findViewById(R.id.customSttUrlInput)
+        voiceCloneUrlInput = findViewById(R.id.voiceCloneUrlInput)
+        voiceCloneKeyInput = findViewById(R.id.voiceCloneKeyInput)
+        voiceCloneIdInput = findViewById(R.id.voiceCloneIdInput)
         logText = findViewById(R.id.logText)
     }
 
@@ -355,7 +388,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         val allInputs = listOf(
             phoneInput, geminiKey1Input, geminiKey2Input, geminiKey3Input, geminiKey4Input,
             openRouterKeyInput, ownerNameInput, ownerBioInput, ownerBoundariesInput,
-            dailyLimitInput, dmCooldownSecInput, takeoverPauseMinInput, githubRepoInput
+            dailyLimitInput, dmCooldownSecInput, takeoverPauseMinInput, githubRepoInput,
+            skillRepoUrlInput, customSttUrlInput, voiceCloneUrlInput, voiceCloneKeyInput, voiceCloneIdInput
         )
         val focusScroll = View.OnFocusChangeListener { focused, hasFocus ->
             if (hasFocus) {
@@ -425,6 +459,22 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         switchSelfChat.isChecked = s.selfChatEnabled
         githubRepoInput.setText(s.githubRepo)
 
+        skillRepoUrlInput.setText(s.skillRepoUrl)
+        switchSkillsEnabled.isChecked = s.skillsEnabled
+        switchVoiceRead.isChecked = s.voiceReadEnabled
+        switchVoiceReply.isChecked = s.voiceReplyEnabled
+        customSttUrlInput.setText(s.customSttUrl)
+        voiceCloneUrlInput.setText(s.voiceCloneApiUrl)
+        voiceCloneKeyInput.setText(s.voiceCloneApiKey)
+        voiceCloneIdInput.setText(s.voiceCloneVoiceId)
+        voiceSampleBadge.text = if (s.voiceSampleName.isNotBlank()) {
+            "Owner Voice Sample: ${s.voiceSampleName}"
+        } else {
+            "Owner Voice Sample: Not imported"
+        }
+        val dbStats = store.getDbStats()
+        skillImportStatusText.text = "Skills: ${dbStats.enabledSkillCount}/${dbStats.skillCount} active | Dialect: ${dbStats.dialectCount} | Chat DB: ${dbStats.totalArchiveTurns}"
+
         val (vCode, vName) = UpdateHelper.getInstalledVersionInfo(this)
         currentVersionText.text = "Installed: v$vName (build $vCode)"
         isBindingUi = false
@@ -468,7 +518,15 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             antiStickerEnabled = switchAntiSticker.isChecked,
             humanTypingEnabled = switchHumanTyping.isChecked,
             selfChatEnabled = switchSelfChat.isChecked,
-            githubRepo = githubRepoInput.text.toString().trim().ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" }
+            githubRepo = githubRepoInput.text.toString().trim().ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" },
+            skillsEnabled = switchSkillsEnabled.isChecked,
+            skillRepoUrl = skillRepoUrlInput.text.toString().trim(),
+            voiceReadEnabled = switchVoiceRead.isChecked,
+            voiceReplyEnabled = switchVoiceReply.isChecked,
+            customSttUrl = customSttUrlInput.text.toString().trim(),
+            voiceCloneApiUrl = voiceCloneUrlInput.text.toString().trim(),
+            voiceCloneApiKey = voiceCloneKeyInput.text.toString().trim(),
+            voiceCloneVoiceId = voiceCloneIdInput.text.toString().trim()
         )
         store.saveSettings(updated)
         updateApiBadge(updated)
@@ -496,7 +554,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
 
         val immediateSwitches = listOf(
             masterSwitch, switchAutoReply, switchGroupAi, switchReactions,
-            switchStoryAuto, switchAntiLink, switchAntiSticker, switchHumanTyping, switchSelfChat, switchOwnerPause
+            switchStoryAuto, switchAntiLink, switchAntiSticker, switchHumanTyping,
+            switchSelfChat, switchOwnerPause, switchSkillsEnabled, switchVoiceRead, switchVoiceReply
         )
         for (sw in immediateSwitches) {
             sw.setOnCheckedChangeListener { _, isChecked ->
@@ -597,6 +656,134 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                 return@setOnClickListener
             }
             UpdateHelper.openDownloadInBrowser(this, s.githubRepo)
+        }
+
+        btnImportRepoSkills.setOnClickListener {
+            val s = saveUiToStore()
+            val target = s.skillRepoUrl
+            if (target.isBlank()) {
+                Toast.makeText(this, "Enter a GitHub repo/URL or .zip link first.", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            onProgressUpdate("skill_import", 8, 10, "Streaming skills (0-token) from $target...")
+            ioExecutor.execute {
+                val res = SkillAndBackupImporter.importFromUrlOrRepo(target, store) { pct, eta, detail ->
+                    runOnUiThread { onProgressUpdate("skill_import", pct, eta, detail) }
+                }
+                WhatsAppBotService.appendLog(res.message)
+                runOnUiThread {
+                    loadUiFromStore()
+                    Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
+                    AlertDialog.Builder(this)
+                        .setTitle(if (res.success) "Streaming Skill Import Done" else "Import Failed")
+                        .setMessage(res.message)
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
+            }
+        }
+
+        btnImportZipFile.setOnClickListener {
+            saveUiToStore()
+            val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            try {
+                startActivityForResult(picker, REQ_PICK_ZIP_OR_BACKUP)
+            } catch (_: Exception) {
+                Toast.makeText(this, "No file manager available to pick ZIP/.env/JSON.", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        btnViewAbsorbedSkills.setOnClickListener {
+            val stats = store.getDbStats()
+            val skills = store.getAllSkills(25)
+            val imports = store.getRecentImports(6)
+            val msg = buildString {
+                append("SQLite Knowledge DB:\n")
+                append("• Active Skills: ${stats.enabledSkillCount} / ${stats.skillCount}\n")
+                append("• Dialect Dictionary: ${stats.dialectCount} entries\n")
+                append("• Stored Chat Turns: ${stats.totalArchiveTurns}\n\n")
+                append("--- Absorbed Skills (Top ${skills.size}) ---\n")
+                if (skills.isEmpty()) {
+                    append("No skills yet.\n")
+                } else {
+                    for ((idx, sk) in skills.withIndex()) {
+                        val mark = if (sk.enabled) "ON" else "OFF"
+                        append("${idx + 1}. [$mark][${sk.category}] ${sk.skillName} (${sk.sourceLabel})\n")
+                    }
+                }
+                if (imports.isNotEmpty()) {
+                    append("\n--- Recent Imports ---\n")
+                    for (imp in imports) {
+                        append("• ${imp.sourceLabel}: ${imp.skillsAdded} skills, ${imp.keysFound} keys, ${imp.memoriesAdded} chats\n")
+                    }
+                }
+            }
+            AlertDialog.Builder(this)
+                .setTitle("Absorbed Skills & Backups (0-Token DB)")
+                .setMessage(msg)
+                .setPositiveButton("OK", null)
+                .show()
+        }
+
+        btnImportVoiceSample.setOnClickListener {
+            saveUiToStore()
+            val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "audio/*"
+            }
+            try {
+                startActivityForResult(picker, REQ_PICK_VOICE_SAMPLE)
+            } catch (_: Exception) {
+                Toast.makeText(this, "No audio picker found.", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        btnPreviewVoiceTts.setOnClickListener {
+            VoiceEngine.speakLocalPreview(
+                this,
+                "হ্যালো, আমি ওয়াননেক্সাস ভয়েস রিডার, বাংলা ও আঞ্চলিক কথা বুঝতে প্রস্তুত।"
+            )
+            Toast.makeText(this, "Playing local Android TTS Bangla preview...", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+
+        if (requestCode == REQ_PICK_ZIP_OR_BACKUP) {
+            onProgressUpdate("zip_import", 10, 6, "Streaming selected ZIP / .env / JSON backup...")
+            ioExecutor.execute {
+                val res = SkillAndBackupImporter.importFromLocalUri(this, uri, store) { pct, eta, detail ->
+                    runOnUiThread { onProgressUpdate("zip_import", pct, eta, detail) }
+                }
+                WhatsAppBotService.appendLog(res.message)
+                runOnUiThread {
+                    loadUiFromStore()
+                    Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
+                    AlertDialog.Builder(this)
+                        .setTitle(if (res.success) "Backup & Skills Absorbed" else "Import Failed")
+                        .setMessage(res.message)
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
+            }
+        } else if (requestCode == REQ_PICK_VOICE_SAMPLE) {
+            onProgressUpdate("voice_sample", 30, 2, "Importing owner voice sample...")
+            ioExecutor.execute {
+                val (ok, msg) = VoiceEngine.importVoiceSampleUri(this, uri, store)
+                WhatsAppBotService.appendLog(msg)
+                runOnUiThread {
+                    onProgressUpdate("voice_sample", if (ok) 100 else 0, 0, msg)
+                    loadUiFromStore()
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
