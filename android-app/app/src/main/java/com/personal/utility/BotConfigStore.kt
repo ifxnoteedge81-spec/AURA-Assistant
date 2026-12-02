@@ -46,6 +46,9 @@ data class BotSettings(
     val reactionsEnabled: Boolean = true,
     val storyAutoEnabled: Boolean = true,
     val antiLinkEnabled: Boolean = false,
+    val antiLinkAction: String = "delete", // delete, warn, kick
+    val antiStickerEnabled: Boolean = false,
+    val antiStickerAction: String = "delete", // delete, warn, kick
     val humanTypingEnabled: Boolean = true,
     val selfChatEnabled: Boolean = true,
     val dailyLimit: Int = 120,
@@ -99,6 +102,9 @@ class BotConfigStore(context: Context) {
             reactionsEnabled = prefs.getBoolean("reactionsEnabled", true),
             storyAutoEnabled = prefs.getBoolean("storyAutoEnabled", true),
             antiLinkEnabled = prefs.getBoolean("antiLinkEnabled", false),
+            antiLinkAction = (prefs.getString("antiLinkAction", "delete") ?: "delete").ifBlank { "delete" },
+            antiStickerEnabled = prefs.getBoolean("antiStickerEnabled", false),
+            antiStickerAction = (prefs.getString("antiStickerAction", "delete") ?: "delete").ifBlank { "delete" },
             humanTypingEnabled = prefs.getBoolean("humanTypingEnabled", true),
             selfChatEnabled = prefs.getBoolean("selfChatEnabled", true),
             dailyLimit = prefs.getInt("dailyLimit", 120).coerceIn(5, 2000),
@@ -139,6 +145,9 @@ class BotConfigStore(context: Context) {
             .putBoolean("reactionsEnabled", s.reactionsEnabled)
             .putBoolean("storyAutoEnabled", s.storyAutoEnabled)
             .putBoolean("antiLinkEnabled", s.antiLinkEnabled)
+            .putString("antiLinkAction", s.antiLinkAction)
+            .putBoolean("antiStickerEnabled", s.antiStickerEnabled)
+            .putString("antiStickerAction", s.antiStickerAction)
             .putBoolean("humanTypingEnabled", s.humanTypingEnabled)
             .putBoolean("selfChatEnabled", s.selfChatEnabled)
             .putInt("dailyLimit", s.dailyLimit.coerceIn(5, 2000))
@@ -274,7 +283,9 @@ class BotConfigStore(context: Context) {
     }
 
     fun isGroupAntilinkEnabled(groupJid: String, globalDefault: Boolean): Boolean = synchronized(lock) {
-        if (prefs.contains("antilink_$groupJid")) {
+        if (prefs.contains("antilink_mode_$groupJid")) {
+            prefs.getString("antilink_mode_$groupJid", "off") != "off"
+        } else if (prefs.contains("antilink_$groupJid")) {
             prefs.getBoolean("antilink_$groupJid", globalDefault)
         } else {
             globalDefault
@@ -282,7 +293,97 @@ class BotConfigStore(context: Context) {
     }
 
     fun setGroupAntilink(groupJid: String, enabled: Boolean) = synchronized(lock) {
-        prefs.edit().putBoolean("antilink_$groupJid", enabled).apply()
+        setGroupAntilinkMode(groupJid, if (enabled) "delete" else "off")
+    }
+
+    fun getGroupAntilinkMode(groupJid: String, settings: BotSettings): String = synchronized(lock) {
+        val explicit = prefs.getString("antilink_mode_$groupJid", null)
+        if (!explicit.isNullOrBlank()) return@synchronized explicit
+        if (prefs.contains("antilink_$groupJid")) {
+            return@synchronized if (prefs.getBoolean("antilink_$groupJid", false)) settings.antiLinkAction else "off"
+        }
+        return@synchronized if (settings.antiLinkEnabled) settings.antiLinkAction else "off"
+    }
+
+    fun setGroupAntilinkMode(groupJid: String, mode: String) = synchronized(lock) {
+        val clean = when (mode.lowercase()) {
+            "delete", "warn", "kick", "off" -> mode.lowercase()
+            else -> "delete"
+        }
+        prefs.edit()
+            .putString("antilink_mode_$groupJid", clean)
+            .putBoolean("antilink_$groupJid", clean != "off")
+            .apply()
+    }
+
+    fun getGroupAntiStickerMode(groupJid: String, settings: BotSettings): String = synchronized(lock) {
+        val explicit = prefs.getString("antisticker_mode_$groupJid", null)
+        if (!explicit.isNullOrBlank()) return@synchronized explicit
+        return@synchronized if (settings.antiStickerEnabled) settings.antiStickerAction else "off"
+    }
+
+    fun setGroupAntiStickerMode(groupJid: String, mode: String) = synchronized(lock) {
+        val clean = when (mode.lowercase()) {
+            "delete", "warn", "kick", "off" -> mode.lowercase()
+            else -> "delete"
+        }
+        prefs.edit()
+            .putString("antisticker_mode_$groupJid", clean)
+            .apply()
+    }
+
+    fun getGroupAntiBadMode(groupJid: String): String = synchronized(lock) {
+        prefs.getString("antibad_mode_$groupJid", "off") ?: "off"
+    }
+
+    fun setGroupAntiBadMode(groupJid: String, mode: String) = synchronized(lock) {
+        val clean = when (mode.lowercase()) {
+            "delete", "warn", "kick", "off" -> mode.lowercase()
+            else -> "delete"
+        }
+        prefs.edit().putString("antibad_mode_$groupJid", clean).apply()
+    }
+
+    fun getBadWords(): List<String> = synchronized(lock) {
+        val raw = prefs.getString("custom_bad_words", "") ?: ""
+        raw.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+    }
+
+    fun addBadWord(word: String): Boolean = synchronized(lock) {
+        val clean = word.trim().lowercase()
+        if (clean.isEmpty()) return@synchronized false
+        val current = getBadWords().toMutableList()
+        if (clean in current) return@synchronized false
+        current.add(clean)
+        prefs.edit().putString("custom_bad_words", current.joinToString(",")).apply()
+        true
+    }
+
+    fun removeBadWord(word: String): Boolean = synchronized(lock) {
+        val clean = word.trim().lowercase()
+        val current = getBadWords().toMutableList()
+        val removed = current.remove(clean)
+        if (removed) {
+            prefs.edit().putString("custom_bad_words", current.joinToString(",")).apply()
+        }
+        removed
+    }
+
+    fun getGroupWarning(groupJid: String, userKey: String): Int = synchronized(lock) {
+        val k = normalizePhoneKey(userKey).ifEmpty { userKey.substringBefore('@') }
+        prefs.getInt("warn_${groupJid}_$k", 0)
+    }
+
+    fun incrementGroupWarning(groupJid: String, userKey: String): Int = synchronized(lock) {
+        val k = normalizePhoneKey(userKey).ifEmpty { userKey.substringBefore('@') }
+        val next = prefs.getInt("warn_${groupJid}_$k", 0) + 1
+        prefs.edit().putInt("warn_${groupJid}_$k", next).apply()
+        next
+    }
+
+    fun resetGroupWarning(groupJid: String, userKey: String) = synchronized(lock) {
+        val k = normalizePhoneKey(userKey).ifEmpty { userKey.substringBefore('@') }
+        prefs.edit().remove("warn_${groupJid}_$k").apply()
     }
 
     fun isGroupAiEnabledForChat(groupJid: String, globalEnabled: Boolean): Boolean = synchronized(lock) {

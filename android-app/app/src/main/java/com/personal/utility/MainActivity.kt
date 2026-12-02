@@ -213,8 +213,45 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
     }
 
+    private fun isTranssionDevice(): Boolean {
+        val id = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
+        return id.contains("infinix") || id.contains("tecno") || id.contains("itel")
+    }
+
+    private fun launchTranssionAutoStartOrPhoneMaster(): Boolean {
+        try {
+            val autoStart = Intent().apply {
+                component = ComponentName(
+                    "com.transsion.phonemaster",
+                    "com.cyin.himgr.autostart.AutoStartActivity"
+                )
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(autoStart)
+            Toast.makeText(this, "Auto-start থেকে WaNexus ON করে দিন", Toast.LENGTH_LONG).show()
+            return true
+        } catch (_: Exception) {
+        }
+        try {
+            val phoneMaster = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                setPackage("com.transsion.phonemaster")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(phoneMaster)
+            Toast.makeText(this, "Phone Master -> App management / Auto-start থেকে WaNexus ON করুন", Toast.LENGTH_LONG).show()
+            return true
+        } catch (_: Exception) {
+        }
+        return false
+    }
+
     private fun openOemAutostartOrAppInfo() {
+        if (isTranssionDevice() && launchTranssionAutoStartOrPhoneMaster()) {
+            return
+        }
         val candidates = listOf(
+            Intent().setComponent(ComponentName("com.transsion.phonemaster", "com.cyin.himgr.autostart.AutoStartActivity")),
             Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
             Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity")),
             Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startupapp.StartupAppListActivity")),
@@ -232,7 +269,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
         try {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-            Toast.makeText(this, "Open Battery usage -> Allow background activity + Auto-launch", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Open Battery usage -> Unrestricted + Phone Master Auto-start ON", Toast.LENGTH_LONG).show()
         } catch (_: Exception) {}
     }
 
@@ -259,11 +296,11 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                 } catch (_: Exception) {}
             }
         }
-        AlertDialog.Builder(this)
-            .setTitle("24/7 Background Checklist (Realme/ColorOS)")
+        val builder = AlertDialog.Builder(this)
+            .setTitle("24/7 Background Checklist (XOS / ColorOS)")
             .setMessage(
                 "ব্যাকগ্রাউন্ড সকেট ১০০% অবিচ্ছিন্ন রাখতে নিচের ৩টি বিষয় নিশ্চিত করুন:\n\n" +
-                    "1. Autostart / App Info -> Battery usage -> Allow background activity ও Auto-launch ON রাখুন।\n" +
+                    "1. Infinix XOS (Phone Master): Phone Master -> App management / Auto-start থেকে WaNexus ON করুন এবং App Info -> App battery usage -> Unrestricted দিন।\n" +
                     "2. App Info -> Mobile data & Wi-Fi -> Background data ON রাখুন।\n" +
                     "3. Recent Apps (মিনিমাইজ স্ক্রিন)-এ WaNexus কার্ডের মেনু থেকে 'Lock' করে দিন।"
             )
@@ -273,7 +310,16 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                 } catch (_: Exception) {}
             }
             .setNegativeButton("OK", null)
-            .show()
+        if (isTranssionDevice()) {
+            builder.setNeutralButton("Phone Master") { _, _ ->
+                if (!launchTranssionAutoStartOrPhoneMaster()) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+        builder.show()
     }
 
     private fun setupKeyboardSafeInsets() {

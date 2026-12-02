@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import org.json.JSONArray
 import org.json.JSONObject
 import wabridge.EventCallback
 import wabridge.Wabridge
@@ -382,24 +383,46 @@ class WhatsAppBotService : Service() {
         val isGroup = data.optBoolean("isGroup", false)
         val isStory = data.optBoolean("isStory", false)
         val isSelfChat = data.optBoolean("isSelfChat", false)
+        val isFromMe = data.optBoolean("isFromMe", false)
         val isDirectlyAddressed = data.optBoolean("isDirectlyAddressed", false)
         val senderIsAdmin = data.optBoolean("senderIsAdmin", false)
         val botIsAdmin = data.optBoolean("botIsAdmin", false)
+        val quotedStanzaID = data.optString("quotedStanzaId", "")
+        val quotedSenderJid = data.optString("quotedSenderJid", "")
+        val mentionedJids = parseStringArray(data.optJSONArray("mentionedJids"))
 
-        // 1. Self-Chat Copilot (works directly from your own WhatsApp chat!)
+        // 1. Self-Chat Copilot (works directly from your own WhatsApp number chat — with or without '.')
         if (isSelfChat) {
             if (!settings.selfChatEnabled || rawText.isBlank()) return
-            if (rawText.startsWith(".")) {
-                if (handleDotCommand(rawText, chatJid, rawSenderJid, msgId, false, senderIsAdmin, botIsAdmin, isSelfChat = true, settings = settings)) {
-                    return
-                }
-            }
             val reply = SelfChatCopilot.handleCommand(rawText, store, currentStatus) { updated ->
                 appendLog("Settings updated via Self-Chat.")
                 ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
             }
             sendHumanizedText(chatJid, rawSenderJid, msgId, reply, msgId, rawSenderJid, rawText, settings, markReadFirst = false, useHumanDelay = false)
             appendLog("Self-Chat handled command.")
+            return
+        }
+
+        // 1b. Owner '.' commands typed inside any Group or DM (never treat owner's normal chats as bot targets)
+        if (isFromMe) {
+            if (rawText.trim().startsWith(".")) {
+                handleDotCommand(
+                    rawText = rawText,
+                    chatJid = chatJid,
+                    senderJid = rawSenderJid,
+                    msgId = msgId,
+                    isGroup = isGroup,
+                    senderIsAdmin = senderIsAdmin,
+                    botIsAdmin = botIsAdmin,
+                    isSelfChat = false,
+                    isFromMe = true,
+                    quotedStanzaID = quotedStanzaID,
+                    quotedSenderJid = quotedSenderJid,
+                    mentionedJids = mentionedJids,
+                    groupName = groupName,
+                    settings = settings
+                )
+            }
             return
         }
 
@@ -477,34 +500,101 @@ class WhatsAppBotService : Service() {
             return
         }
 
-        // 3. Group Anti-Link Protection
-        if (isGroup && linkInspectText.isNotBlank() && !rawText.startsWith(".antilink", true)) {
-            if (store.isGroupAntilinkEnabled(chatJid, settings.antiLinkEnabled) && AiBrainEngine.containsLink(linkInspectText)) {
-                if (!botIsAdmin) {
-                    appendLog("Anti-Link skipped in $groupName: Make this WhatsApp account a Group Admin to delete links.")
-                } else if (senderIsAdmin) {
+        val senderWarnKey = senderPhone.ifBlank { rawSenderJid.substringBefore('@') }
+
+        // 3. Group Anti-Link Protection (delete / warn / kick)
+        if (isGroup && linkInspectText.isNotBlank() && !rawText.trim().startsWith(".")) {
+            val linkMode = store.getGroupAntilinkMode(chatJid, settings)
+            if (linkMode != "off" && AiBrainEngine.containsLink(linkInspectText)) {
+                if (senderIsAdmin) {
                     appendLog("Anti-Link allowed link from group admin $senderName in $groupName.")
                 } else {
-                    try {
-                        Wabridge.deleteMessage(chatJid, rawSenderJid, msgId)
-                        val tag = senderPhone.ifBlank { rawSenderJid.substringBefore('@') }
-                        Wabridge.sendText(
-                            chatJid,
-                            "🚫 *Anti-Link Protection*\n@$tag, এই গ্রুপে লিংক দেওয়া নিষেধ। আপনার মেসেজ ডিলিট করা হয়েছে।",
-                            "", "", "", rawSenderJid
-                        )
-                        appendLog("Anti-Link deleted message in $groupName from $senderName")
-                    } catch (e: Exception) {
-                        appendLog("Anti-Link delete error: ${e.message}")
-                    }
+                    enforceGroupViolation(
+                        ruleTitle = "Anti-Link Protection",
+                        reasonText = "links are not allowed in this group",
+                        mode = linkMode,
+                        chatJid = chatJid,
+                        groupName = groupName,
+                        rawSenderJid = rawSenderJid,
+                        senderWarnKey = senderWarnKey,
+                        senderName = senderName,
+                        msgId = msgId,
+                        botIsAdmin = botIsAdmin
+                    )
                     return
                 }
             }
         }
 
+        // 3b. Group Anti-Sticker Protection (delete / warn / kick)
+        if (isGroup && mediaKind == "sticker") {
+            val stickerMode = store.getGroupAntiStickerMode(chatJid, settings)
+            if (stickerMode != "off") {
+                if (senderIsAdmin) {
+                    appendLog("Anti-Sticker allowed sticker from group admin $senderName in $groupName.")
+                } else {
+                    enforceGroupViolation(
+                        ruleTitle = "Anti-Sticker Protection",
+                        reasonText = "stickers are not allowed in this group",
+                        mode = stickerMode,
+                        chatJid = chatJid,
+                        groupName = groupName,
+                        rawSenderJid = rawSenderJid,
+                        senderWarnKey = senderWarnKey,
+                        senderName = senderName,
+                        msgId = msgId,
+                        botIsAdmin = botIsAdmin
+                    )
+                    return
+                }
+            }
+        }
+
+        // 3c. Group Anti-Badword Protection (delete / warn / kick)
+        if (isGroup && rawText.isNotBlank() && !rawText.trim().startsWith(".")) {
+            val badMode = store.getGroupAntiBadMode(chatJid)
+            if (badMode != "off") {
+                val badWords = store.getBadWords()
+                val lowerMsg = rawText.lowercase()
+                if (badWords.any { w -> lowerMsg.contains(w) }) {
+                    if (!senderIsAdmin) {
+                        enforceGroupViolation(
+                            ruleTitle = "Anti-Badword Protection",
+                            reasonText = "restricted words are not allowed here",
+                            mode = badMode,
+                            chatJid = chatJid,
+                            groupName = groupName,
+                            rawSenderJid = rawSenderJid,
+                            senderWarnKey = senderWarnKey,
+                            senderName = senderName,
+                            msgId = msgId,
+                            botIsAdmin = botIsAdmin
+                        )
+                        return
+                    }
+                }
+            }
+        }
+
         // 4. Dot Commands (.)
-        if (rawText.startsWith(".")) {
-            if (handleDotCommand(rawText, chatJid, rawSenderJid, msgId, isGroup, senderIsAdmin, botIsAdmin, isSelfChat = false, settings = settings)) {
+        if (rawText.trim().startsWith(".")) {
+            if (handleDotCommand(
+                    rawText = rawText,
+                    chatJid = chatJid,
+                    senderJid = rawSenderJid,
+                    msgId = msgId,
+                    isGroup = isGroup,
+                    senderIsAdmin = senderIsAdmin,
+                    botIsAdmin = botIsAdmin,
+                    isSelfChat = false,
+                    isFromMe = false,
+                    quotedStanzaID = quotedStanzaID,
+                    quotedSenderJid = quotedSenderJid,
+                    mentionedJids = mentionedJids,
+                    groupName = groupName,
+                    settings = settings
+                )
+            ) {
                 return
             }
         }
@@ -641,6 +731,84 @@ class WhatsAppBotService : Service() {
         appendLog("DM reply -> $senderName (${aiRes.providerUsed})")
     }
 
+    private fun parseStringArray(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val list = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val v = arr.optString(i, "")
+            if (v.isNotBlank()) list.add(v)
+        }
+        return list
+    }
+
+    private fun enforceGroupViolation(
+        ruleTitle: String,
+        reasonText: String,
+        mode: String,
+        chatJid: String,
+        groupName: String,
+        rawSenderJid: String,
+        senderWarnKey: String,
+        senderName: String,
+        msgId: String,
+        botIsAdmin: Boolean
+    ) {
+        val tag = senderWarnKey.ifBlank { rawSenderJid.substringBefore('@') }
+        if ((mode == "delete" || mode == "kick") && botIsAdmin) {
+            try {
+                Wabridge.deleteMessage(chatJid, rawSenderJid, msgId)
+            } catch (e: Exception) {
+                appendLog("$ruleTitle delete error ($groupName): ${e.message}")
+            }
+        } else if ((mode == "delete" || mode == "kick") && !botIsAdmin) {
+            appendLog("$ruleTitle delete skipped in $groupName: Make bot Group Admin.")
+        }
+
+        if (mode == "kick") {
+            if (botIsAdmin) {
+                try {
+                    Wabridge.kickGroupMember(chatJid, rawSenderJid)
+                    store.resetGroupWarning(chatJid, senderWarnKey)
+                    Wabridge.sendText(chatJid, "💥 *$ruleTitle*\n@$tag removed because $reasonText.", "", "", "", rawSenderJid)
+                    appendLog("$ruleTitle kicked $senderName in $groupName")
+                } catch (e: Exception) {
+                    appendLog("$ruleTitle kick error: ${e.message}")
+                }
+            } else {
+                Wabridge.sendText(chatJid, "⚠️ *$ruleTitle*\n@$tag, $reasonText! (Make bot admin to auto-remove)", msgId, rawSenderJid, "", rawSenderJid)
+            }
+            return
+        }
+
+        val warns = store.incrementGroupWarning(chatJid, senderWarnKey)
+        if (warns >= 3 && botIsAdmin) {
+            try {
+                Wabridge.kickGroupMember(chatJid, rawSenderJid)
+                store.resetGroupWarning(chatJid, senderWarnKey)
+                Wabridge.sendText(chatJid, "🚫 *$ruleTitle (Warning 3/3)*\n@$tag reached 3 warnings and was removed!", "", "", "", rawSenderJid)
+                appendLog("$ruleTitle kicked $senderName after 3 warnings in $groupName")
+                return
+            } catch (e: Exception) {
+                appendLog("$ruleTitle 3/3 kick error: ${e.message}")
+            }
+        }
+
+        val statusLine = if (mode == "delete" && botIsAdmin) "Message deleted!" else "Please stop!"
+        try {
+            Wabridge.sendText(
+                chatJid,
+                "⚠️ *$ruleTitle*\n@$tag, $reasonText. $statusLine (Warning $warns/3)",
+                if (mode == "warn") msgId else "",
+                if (mode == "warn") rawSenderJid else "",
+                "",
+                rawSenderJid
+            )
+            appendLog("$ruleTitle ($mode, warn $warns/3) in $groupName -> $senderName")
+        } catch (e: Exception) {
+            appendLog("$ruleTitle warn send error: ${e.message}")
+        }
+    }
+
     private fun handleDotCommand(
         rawText: String,
         chatJid: String,
@@ -650,92 +818,471 @@ class WhatsAppBotService : Service() {
         senderIsAdmin: Boolean,
         botIsAdmin: Boolean,
         isSelfChat: Boolean,
+        isFromMe: Boolean,
+        quotedStanzaID: String,
+        quotedSenderJid: String,
+        mentionedJids: List<String>,
+        groupName: String,
         settings: BotSettings
     ): Boolean {
         val parts = rawText.trim().drop(1).split(Regex("""\s+"""), limit = 2)
         val cmd = parts.getOrNull(0)?.lowercase().orEmpty()
         val arg = parts.getOrNull(1)?.trim().orEmpty()
+        val argLower = arg.lowercase()
+        val authorizedControl = isSelfChat || isFromMe || (isGroup && senderIsAdmin)
+
+        fun replyCmd(text: String) {
+            sendHumanizedText(
+                chatJid, senderJid, msgId, text,
+                msgId, senderJid, rawText, settings,
+                markReadFirst = !isSelfChat && !isFromMe,
+                useHumanDelay = false
+            )
+        }
+
+        fun resolveTargetMemberJid(): String {
+            val firstMention = mentionedJids.firstOrNull { it.isNotBlank() }
+            if (!firstMention.isNullOrBlank()) return firstMention
+            if (quotedSenderJid.isNotBlank()) return quotedSenderJid
+            val digits = SelfChatCopilot.normalizePhoneDigits(arg)
+            if (digits.length >= 10) return "$digits@s.whatsapp.net"
+            return ""
+        }
 
         when (cmd) {
+            "help", "menu", "commands", "cmds" -> {
+                if (!authorizedControl && isGroup) return false
+                replyCmd(SelfChatCopilot.buildFullEnglishCommandList(settings, store, currentStatus))
+                return true
+            }
             "ping" -> {
-                sendHumanizedText(chatJid, senderJid, msgId, "🏓 Pong! WaNexus Mobile is active.", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                replyCmd("🏓 Pong! WaNexus 24/7 is active ($currentStatus).")
+                return true
+            }
+            "status" -> {
+                if (!authorizedControl) return false
+                val msg = SelfChatCopilot.handleCommand("status", store, currentStatus) { updated ->
+                    ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
+                }
+                replyCmd(msg)
+                return true
+            }
+            "groupinfo", "ginfo" -> {
+                if (!isGroup) return false
+                val alMode = store.getGroupAntilinkMode(chatJid, settings)
+                val asMode = store.getGroupAntiStickerMode(chatJid, settings)
+                val abMode = store.getGroupAntiBadMode(chatJid)
+                val gaiOn = store.isGroupAiEnabledForChat(chatJid, settings.groupAiEnabled)
+                replyCmd(
+                    "ℹ️ *Group Status: ${groupName.ifBlank { "WhatsApp Group" }}*\n" +
+                        "• Bot is Admin: *${if (botIsAdmin) "YES" else "NO"}*\n" +
+                        "• Anti-Link: *${alMode.uppercase()}*\n" +
+                        "• Anti-Sticker: *${asMode.uppercase()}*\n" +
+                        "• Anti-Badword: *${abMode.uppercase()}*\n" +
+                        "• Group AI: *${if (gaiOn) "ON (${settings.groupAiMode})" else "OFF"}*"
+                )
                 return true
             }
             "ai", "gemini" -> {
-                val reply = if (arg.isBlank()) "ব্যবহার: *.ai আপনার প্রশ্ন লিখুন*" else AiBrainEngine.askDirectAi(settings, store.getGeminiKeys(), arg)
-                sendHumanizedText(chatJid, senderJid, msgId, reply, msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                val reply = if (arg.isBlank()) "Usage: *.ai <your question>*" else AiBrainEngine.askDirectAi(settings, store.getGeminiKeys(), arg)
+                replyCmd(reply)
+                return true
+            }
+            "bot", "master" -> {
+                if (!authorizedControl) return false
+                when (argLower) {
+                    "on" -> {
+                        store.saveSettings(settings.copy(masterEnabled = true))
+                        ensureForeground("WaNexus: Active")
+                        replyCmd("✅ *Master Bot ON*.")
+                    }
+                    "off" -> {
+                        store.saveSettings(settings.copy(masterEnabled = false))
+                        ensureForeground("WaNexus: Paused")
+                        replyCmd("🛑 *Master Bot OFF*.")
+                    }
+                    else -> replyCmd("Usage: *.bot on* | *.bot off*")
+                }
                 return true
             }
             "autoreply" -> {
-                if (!isSelfOrAdminAllowed(isSelfChat, isGroup, senderIsAdmin)) return false
-                when (arg.lowercase()) {
+                if (!authorizedControl) return false
+                when (argLower) {
                     "on" -> {
                         store.saveSettings(settings.copy(autoReplyEnabled = true))
-                        sendHumanizedText(chatJid, senderJid, msgId, "✅ Private Auto-Reply ON.", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                        replyCmd("✅ *Private DM Auto-Reply ON*.")
                     }
                     "off" -> {
                         store.saveSettings(settings.copy(autoReplyEnabled = false))
-                        sendHumanizedText(chatJid, senderJid, msgId, "🛑 Private Auto-Reply OFF.", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                        replyCmd("🛑 *Private DM Auto-Reply OFF*.")
                     }
-                    else -> sendHumanizedText(chatJid, senderJid, msgId, "Usage: *.autoreply on* | *.autoreply off*", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                    else -> replyCmd("Usage: *.autoreply on* | *.autoreply off*")
                 }
+                return true
+            }
+            "react", "reactions" -> {
+                if (!authorizedControl) return false
+                when (argLower) {
+                    "on" -> { store.saveSettings(settings.copy(reactionsEnabled = true)); replyCmd("✅ *Emoji Reactions ON*.") }
+                    "off" -> { store.saveSettings(settings.copy(reactionsEnabled = false)); replyCmd("🛑 *Emoji Reactions OFF*.") }
+                    else -> replyCmd("Usage: *.react on* | *.react off*")
+                }
+                return true
+            }
+            "story" -> {
+                if (!authorizedControl) return false
+                when (argLower) {
+                    "on" -> { store.saveSettings(settings.copy(storyAutoEnabled = true)); replyCmd("✅ *Story Automation ON*.") }
+                    "off" -> { store.saveSettings(settings.copy(storyAutoEnabled = false)); replyCmd("🛑 *Story Automation OFF*.") }
+                    else -> replyCmd("Usage: *.story on* | *.story off*")
+                }
+                return true
+            }
+            "typing" -> {
+                if (!authorizedControl) return false
+                when (argLower) {
+                    "on" -> { store.saveSettings(settings.copy(humanTypingEnabled = true)); replyCmd("✅ *Human Typing Delay ON*.") }
+                    "off" -> { store.saveSettings(settings.copy(humanTypingEnabled = false)); replyCmd("🛑 *Human Typing Delay OFF*.") }
+                    else -> replyCmd("Usage: *.typing on* | *.typing off*")
+                }
+                return true
+            }
+            "clearpause", "resumeall" -> {
+                if (!authorizedControl) return false
+                val c = store.clearAllTakeovers()
+                replyCmd("✅ Cleared $c active Owner Takeover Pause(s).")
+                return true
+            }
+            "takeover" -> {
+                if (!authorizedControl) return false
+                val mins = argLower.toIntOrNull()
+                when {
+                    argLower == "on" -> { store.saveSettings(settings.copy(ownerTakeoverEnabled = true)); replyCmd("✅ *Owner Pause ON* (${settings.takeoverPauseMin}m).") }
+                    argLower == "off" -> { store.saveSettings(settings.copy(ownerTakeoverEnabled = false)); store.clearAllTakeovers(); replyCmd("🛑 *Owner Pause OFF*.") }
+                    mins != null -> { val m = mins.coerceIn(1, 1440); store.saveSettings(settings.copy(ownerTakeoverEnabled = true, takeoverPauseMin = m)); replyCmd("⏱️ *Owner Pause* set to *$m min*.") }
+                    else -> replyCmd("Usage: *.takeover on|off|<minutes>*")
+                }
+                return true
+            }
+            "tone" -> {
+                if (!authorizedControl) return false
+                val tone = when {
+                    argLower.contains("formal") -> "executive_formal"
+                    argLower.contains("polite") || argLower.contains("warm") -> "warm_polite"
+                    argLower.contains("flirty") || argLower.contains("witty") -> "witty_flirty"
+                    argLower.contains("sharp") || argLower.contains("shut") -> "sharp_shut_down"
+                    else -> ""
+                }
+                if (tone.isEmpty()) replyCmd("Usage: *.tone formal|polite|flirty|sharp*")
+                else { store.saveSettings(settings.copy(assistantTone = tone)); replyCmd("🎭 AI Tone set to *$tone*.") }
+                return true
+            }
+            "model" -> {
+                if (!authorizedControl) return false
+                val mod = when {
+                    argLower.contains("pro") -> "gemini-2.5-pro"
+                    argLower.contains("2.0") -> "gemini-2.0-flash"
+                    argLower.contains("flash") || argLower.contains("2.5") -> "gemini-2.5-flash"
+                    else -> ""
+                }
+                if (mod.isEmpty()) replyCmd("Usage: *.model flash|2.0|pro*")
+                else { store.saveSettings(settings.copy(geminiModel = mod)); replyCmd("🧠 Model set to *$mod*.") }
+                return true
+            }
+            "limit" -> {
+                if (!authorizedControl) return false
+                val cap = argLower.toIntOrNull()?.coerceIn(5, 2000)
+                if (cap == null) replyCmd("Usage: *.limit <5-2000>*")
+                else { store.saveSettings(settings.copy(dailyLimit = cap)); replyCmd("✅ Daily limit set to *$cap*.") }
+                return true
+            }
+            "cooldown" -> {
+                if (!authorizedControl) return false
+                val sec = argLower.toIntOrNull()?.coerceIn(0, 120)
+                if (sec == null) replyCmd("Usage: *.cooldown <0-120>*")
+                else { store.saveSettings(settings.copy(dmCooldownSec = sec)); replyCmd("⏳ DM cooldown set to *${sec}s*.") }
                 return true
             }
             "antilink" -> {
-                if (!isGroup || !senderIsAdmin) return false
-                when (arg.lowercase()) {
-                    "delete on", "on" -> {
-                        store.setGroupAntilink(chatJid, true)
-                        val note = if (botIsAdmin) "" else "\n⚠️ বটকে গ্রুপ অ্যাডমিন বানালে তবেই লিংক ডিলিট করতে পারবে।"
-                        sendHumanizedText(chatJid, senderJid, msgId, "🛡️ *Anti-Link Delete ON* এই গ্রুপের জন্য।$note", msgId, senderJid, rawText, settings)
-                    }
-                    "delete off", "off" -> {
-                        store.setGroupAntilink(chatJid, false)
-                        sendHumanizedText(chatJid, senderJid, msgId, "🛑 *Anti-Link Delete OFF*।", msgId, senderJid, rawText, settings)
-                    }
-                    else -> sendHumanizedText(chatJid, senderJid, msgId, "Usage: *.antilink delete on* | *.antilink delete off*", msgId, senderJid, rawText, settings)
+                if (!authorizedControl) return false
+                val mode = when {
+                    argLower in setOf("off", "delete off", "warn off", "kick off", "disable") -> "off"
+                    argLower in setOf("warn", "warn on", "warning", "warning on") -> "warn"
+                    argLower in setOf("kick", "kick on") -> "kick"
+                    argLower in setOf("on", "delete", "delete on", "enable") -> "delete"
+                    else -> ""
+                }
+                if (mode.isEmpty()) {
+                    replyCmd("Usage:\n*.antilink delete on* | *.antilink warn* | *.antilink kick* | *.antilink off*")
+                    return true
+                }
+                if (isGroup) {
+                    store.setGroupAntilinkMode(chatJid, mode)
+                    val adminNote = if (!botIsAdmin && (mode == "delete" || mode == "kick")) "\n⚠️ Make this bot account a Group Admin so it can delete/kick." else ""
+                    replyCmd(
+                        when (mode) {
+                            "off" -> "🛑 *Anti-Link OFF* for this group."
+                            "warn" -> "⚠️ *Anti-Link WARN Mode ON* (warns link senders, 3/3 = kick)."
+                            "kick" -> "💥 *Anti-Link KICK Mode ON* (deletes link + kicks sender).$adminNote"
+                            else -> "🛡️ *Anti-Link DELETE Mode ON* (deletes links + warns sender).$adminNote"
+                        }
+                    )
+                } else {
+                    val updated = if (mode == "off") settings.copy(antiLinkEnabled = false) else settings.copy(antiLinkEnabled = true, antiLinkAction = mode)
+                    store.saveSettings(updated)
+                    replyCmd("🛡️ Global Anti-Link: *${mode.uppercase()}*")
                 }
                 return true
             }
+            "antisticker" -> {
+                if (!authorizedControl) return false
+                val mode = when {
+                    argLower in setOf("off", "delete off", "warn off", "kick off", "disable") -> "off"
+                    argLower in setOf("warn", "warn on", "warning", "warning on") -> "warn"
+                    argLower in setOf("kick", "kick on") -> "kick"
+                    argLower in setOf("on", "delete", "delete on", "enable") -> "delete"
+                    else -> ""
+                }
+                if (mode.isEmpty()) {
+                    replyCmd("Usage:\n*.antisticker delete on* | *.antisticker warn* | *.antisticker kick* | *.antisticker off*")
+                    return true
+                }
+                if (isGroup) {
+                    store.setGroupAntiStickerMode(chatJid, mode)
+                    val adminNote = if (!botIsAdmin && (mode == "delete" || mode == "kick")) "\n⚠️ Make this bot account a Group Admin so it can delete/kick." else ""
+                    replyCmd(
+                        when (mode) {
+                            "off" -> "🛑 *Anti-Sticker OFF* for this group."
+                            "warn" -> "⚠️ *Anti-Sticker WARN Mode ON* (warns sticker senders, 3/3 = kick)."
+                            "kick" -> "💥 *Anti-Sticker KICK Mode ON* (deletes stickers + kicks sender).$adminNote"
+                            else -> "🛡️ *Anti-Sticker DELETE Mode ON* (deletes stickers + warns sender).$adminNote"
+                        }
+                    )
+                } else {
+                    val updated = if (mode == "off") settings.copy(antiStickerEnabled = false) else settings.copy(antiStickerEnabled = true, antiStickerAction = mode)
+                    store.saveSettings(updated)
+                    replyCmd("🛡️ Global Anti-Sticker: *${mode.uppercase()}*")
+                }
+                return true
+            }
+            "antibad" -> {
+                if (!isGroup || !authorizedControl) return false
+                val mode = when {
+                    argLower in setOf("off", "delete off", "warn off", "disable") -> "off"
+                    argLower in setOf("warn", "warn on") -> "warn"
+                    argLower in setOf("kick", "kick on") -> "kick"
+                    argLower in setOf("on", "delete", "delete on", "enable") -> "delete"
+                    else -> ""
+                }
+                if (mode.isEmpty()) replyCmd("Usage: *.antibad delete on* | *.antibad warn* | *.antibad kick* | *.antibad off*")
+                else {
+                    store.setGroupAntiBadMode(chatJid, mode)
+                    replyCmd(if (mode == "off") "🛑 *Anti-Badword OFF*." else "🛡️ *Anti-Badword ($mode)* enabled. Add words via *.addbadword <word>*.")
+                }
+                return true
+            }
+            "addbadword" -> {
+                if (!authorizedControl) return false
+                if (arg.isBlank()) replyCmd("Usage: *.addbadword <word>*")
+                else replyCmd(if (store.addBadWord(arg)) "✅ Added *$arg* to blocked words." else "⚠️ Already exists or invalid.")
+                return true
+            }
+            "delbadword" -> {
+                if (!authorizedControl) return false
+                if (arg.isBlank()) replyCmd("Usage: *.delbadword <word>*")
+                else replyCmd(if (store.removeBadWord(arg)) "✅ Removed *$arg*." else "⚠️ Not found.")
+                return true
+            }
+            "badwords" -> {
+                if (!authorizedControl) return false
+                val list = store.getBadWords()
+                replyCmd(if (list.isEmpty()) "No blocked words set." else "🚫 Blocked words: ${list.joinToString(", ")}")
+                return true
+            }
             "groupai" -> {
-                if (!isSelfOrAdminAllowed(isSelfChat, isGroup, senderIsAdmin)) return false
-                when (arg.lowercase()) {
+                if (!authorizedControl) return false
+                when (argLower) {
                     "on" -> {
                         store.saveSettings(settings.copy(groupAiEnabled = true))
                         if (isGroup) store.setGroupAiForChat(chatJid, true)
-                        sendHumanizedText(chatJid, senderJid, msgId, "✅ *Group AI ON* (${settings.groupAiMode})।", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                        replyCmd("✅ *Group AI ON* (${settings.groupAiMode}).")
                     }
                     "off" -> {
                         if (isGroup) {
                             store.setGroupAiForChat(chatJid, false)
-                            sendHumanizedText(chatJid, senderJid, msgId, "🛑 *Group AI OFF* এই গ্রুপের জন্য।", msgId, senderJid, rawText, settings)
+                            replyCmd("🛑 *Group AI OFF* for this group.")
                         } else {
                             store.saveSettings(settings.copy(groupAiEnabled = false))
-                            sendHumanizedText(chatJid, senderJid, msgId, "🛑 *Group AI OFF* গ্লোবালি।", msgId, senderJid, rawText, settings, markReadFirst = false, useHumanDelay = false)
+                            replyCmd("🛑 *Group AI OFF* globally.")
                         }
                     }
-                    "mode smart", "smart" -> {
-                        store.saveSettings(settings.copy(groupAiMode = "smart_blend"))
-                        sendHumanizedText(chatJid, senderJid, msgId, "🎭 Group AI mode: *smart_blend*", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                    "mode smart", "smart" -> { store.saveSettings(settings.copy(groupAiEnabled = true, groupAiMode = "smart_blend")); replyCmd("🎭 Group AI mode: *smart_blend*") }
+                    "mode mention", "mention" -> { store.saveSettings(settings.copy(groupAiEnabled = true, groupAiMode = "mention_only")); replyCmd("🏷️ Group AI mode: *mention_only*") }
+                    "mode active", "active" -> { store.saveSettings(settings.copy(groupAiEnabled = true, groupAiMode = "active_chat")); replyCmd("⚡ Group AI mode: *active_chat*") }
+                    else -> replyCmd("Usage: *.groupai on|off|mode smart|mention|active*")
+                }
+                return true
+            }
+            "kick", "remove" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                val target = resolveTargetMemberJid()
+                if (target.isBlank()) { replyCmd("Usage: Reply/Mention a member or type *.kick 017...*"); return true }
+                if (!botIsAdmin) { replyCmd("⚠️ Make this account a Group Admin first."); return true }
+                try {
+                    Wabridge.kickGroupMember(chatJid, target)
+                    Wabridge.sendText(chatJid, "✅ Removed @${target.substringBefore('@')} from group.", "", "", "", target)
+                } catch (e: Exception) {
+                    replyCmd("⚠️ Kick failed: ${e.message}")
+                }
+                return true
+            }
+            "add" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                val digits = SelfChatCopilot.normalizePhoneDigits(arg)
+                if (digits.length < 10) { replyCmd("Usage: *.add 8801711223344*"); return true }
+                if (!botIsAdmin) { replyCmd("⚠️ Make this account a Group Admin first."); return true }
+                try {
+                    Wabridge.addGroupMember(chatJid, "$digits@s.whatsapp.net")
+                    replyCmd("✅ Added *+$digits* to group.")
+                } catch (e: Exception) {
+                    replyCmd("⚠️ Add failed: ${e.message}")
+                }
+                return true
+            }
+            "promote" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                val target = resolveTargetMemberJid()
+                if (target.isBlank()) { replyCmd("Usage: Reply/Mention a member or type *.promote 017...*"); return true }
+                if (!botIsAdmin) { replyCmd("⚠️ Make this account a Group Admin first."); return true }
+                try {
+                    Wabridge.promoteGroupMember(chatJid, target)
+                    Wabridge.sendText(chatJid, "👑 Promoted @${target.substringBefore('@')} to Group Admin!", "", "", "", target)
+                } catch (e: Exception) {
+                    replyCmd("⚠️ Promote failed: ${e.message}")
+                }
+                return true
+            }
+            "demote" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                val target = resolveTargetMemberJid()
+                if (target.isBlank()) { replyCmd("Usage: Reply/Mention a member or type *.demote 017...*"); return true }
+                if (!botIsAdmin) { replyCmd("⚠️ Make this account a Group Admin first."); return true }
+                try {
+                    Wabridge.demoteGroupMember(chatJid, target)
+                    Wabridge.sendText(chatJid, "⬇️ Demoted @${target.substringBefore('@')} from Admin.", "", "", "", target)
+                } catch (e: Exception) {
+                    replyCmd("⚠️ Demote failed: ${e.message}")
+                }
+                return true
+            }
+            "warn" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                val target = resolveTargetMemberJid()
+                if (target.isBlank()) { replyCmd("Usage: Reply/Mention a member or type *.warn 017...*"); return true }
+                val count = store.incrementGroupWarning(chatJid, target)
+                if (count >= 3 && botIsAdmin) {
+                    try {
+                        Wabridge.kickGroupMember(chatJid, target)
+                        store.resetGroupWarning(chatJid, target)
+                        Wabridge.sendText(chatJid, "🚫 @${target.substringBefore('@')} reached 3/3 warnings and was removed!", "", "", "", target)
+                    } catch (e: Exception) {
+                        replyCmd("⚠️ 3/3 kick failed: ${e.message}")
                     }
-                    "mode mention", "mention" -> {
-                        store.saveSettings(settings.copy(groupAiMode = "mention_only"))
-                        sendHumanizedText(chatJid, senderJid, msgId, "🏷️ Group AI mode: *mention_only*", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
-                    }
-                    "mode active", "active" -> {
-                        store.saveSettings(settings.copy(groupAiMode = "active_chat"))
-                        sendHumanizedText(chatJid, senderJid, msgId, "⚡ Group AI mode: *active_chat*", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
-                    }
-                    else -> sendHumanizedText(chatJid, senderJid, msgId, "Usage: *.groupai on|off|mode smart|mention|active*", msgId, senderJid, rawText, settings, markReadFirst = !isSelfChat, useHumanDelay = !isSelfChat)
+                } else {
+                    Wabridge.sendText(chatJid, "⚠️ Warning *$count/3* issued to @${target.substringBefore('@')}!", "", "", "", target)
+                }
+                return true
+            }
+            "resetwarn" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                val target = resolveTargetMemberJid()
+                if (target.isBlank()) { replyCmd("Usage: Reply/Mention a member or type *.resetwarn 017...*"); return true }
+                store.resetGroupWarning(chatJid, target)
+                Wabridge.sendText(chatJid, "✅ Warnings cleared for @${target.substringBefore('@')}.", "", "", "", target)
+                return true
+            }
+            "del", "delete" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                if (quotedStanzaID.isBlank()) {
+                    replyCmd("Reply to any message with *.del* to delete it.")
+                    return true
+                }
+                if (!botIsAdmin) {
+                    replyCmd("⚠️ Make this account a Group Admin to delete others' messages.")
+                    return true
+                }
+                try {
+                    Wabridge.deleteMessage(chatJid, quotedSenderJid, quotedStanzaID)
+                    try { Wabridge.deleteMessage(chatJid, senderJid, msgId) } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    replyCmd("⚠️ Delete failed: ${e.message}")
+                }
+                return true
+            }
+            "tagall", "hidetag" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                val csv = Wabridge.getGroupParticipantsCSV(chatJid)
+                if (csv.isBlank()) { replyCmd("⚠️ Could not load group members."); return true }
+                val body = if (cmd == "hidetag") {
+                    arg.ifBlank { "📢 Important Group Notice!" }
+                } else {
+                    val tags = csv.split(',').joinToString(" ") { "@${it.substringBefore('@')}" }
+                    "${arg.ifBlank { "📢 Attention Everyone!" }}\n\n$tags"
+                }
+                try {
+                    Wabridge.sendText(chatJid, body, "", "", "", csv)
+                } catch (e: Exception) {
+                    replyCmd("⚠️ Tag failed: ${e.message}")
+                }
+                return true
+            }
+            "mute", "close" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                if (!botIsAdmin) { replyCmd("⚠️ Make this account a Group Admin first."); return true }
+                try {
+                    Wabridge.setGroupAnnounce(chatJid, true)
+                    replyCmd("🔒 Group closed (Admins only can send messages).")
+                } catch (e: Exception) {
+                    replyCmd("⚠️ Failed: ${e.message}")
+                }
+                return true
+            }
+            "unmute", "open" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                if (!botIsAdmin) { replyCmd("⚠️ Make this account a Group Admin first."); return true }
+                try {
+                    Wabridge.setGroupAnnounce(chatJid, false)
+                    replyCmd("🔓 Group opened (All members can send messages).")
+                } catch (e: Exception) {
+                    replyCmd("⚠️ Failed: ${e.message}")
+                }
+                return true
+            }
+            "lock" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                if (!botIsAdmin) { replyCmd("⚠️ Make this account a Group Admin first."); return true }
+                try {
+                    Wabridge.setGroupLocked(chatJid, true)
+                    replyCmd("🔐 Group info locked (Admins only can edit).")
+                } catch (e: Exception) {
+                    replyCmd("⚠️ Failed: ${e.message}")
+                }
+                return true
+            }
+            "unlock" -> {
+                if (!isGroup || (!senderIsAdmin && !isFromMe)) return false
+                if (!botIsAdmin) { replyCmd("⚠️ Make this account a Group Admin first."); return true }
+                try {
+                    Wabridge.setGroupLocked(chatJid, false)
+                    replyCmd("🔓 Group info unlocked (All members can edit).")
+                } catch (e: Exception) {
+                    replyCmd("⚠️ Failed: ${e.message}")
                 }
                 return true
             }
         }
         return false
     }
-
-    private fun isSelfOrAdminAllowed(isSelfChat: Boolean, isGroup: Boolean, senderIsAdmin: Boolean): Boolean =
-        isSelfChat || (isGroup && senderIsAdmin)
 
     private fun sendHumanizedText(
         chatJid: String,

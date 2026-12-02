@@ -67,16 +67,18 @@ type incomingPayload struct {
 	Text                string `json:"text"`
 	MatchedURL          string `json:"matchedUrl"`
 	MediaKind           string `json:"mediaKind"`
-	IsGroup             bool   `json:"isGroup"`
-	IsStory             bool   `json:"isStory"`
-	IsSelfChat          bool   `json:"isSelfChat"`
-	IsDirectlyAddressed bool   `json:"isDirectlyAddressed"`
-	SenderIsAdmin       bool   `json:"senderIsAdmin"`
-	BotIsAdmin          bool   `json:"botIsAdmin"`
-	QuotedStanzaID      string `json:"quotedStanzaId"`
-	QuotedSenderJid     string `json:"quotedSenderJid"`
-	QuotedText          string `json:"quotedText"`
-	ReactionEmoji       string `json:"reactionEmoji"`
+	IsGroup             bool     `json:"isGroup"`
+	IsStory             bool     `json:"isStory"`
+	IsSelfChat          bool     `json:"isSelfChat"`
+	IsFromMe            bool     `json:"isFromMe"`
+	IsDirectlyAddressed bool     `json:"isDirectlyAddressed"`
+	SenderIsAdmin       bool     `json:"senderIsAdmin"`
+	BotIsAdmin          bool     `json:"botIsAdmin"`
+	QuotedStanzaID      string   `json:"quotedStanzaId"`
+	QuotedSenderJid     string   `json:"quotedSenderJid"`
+	QuotedText          string   `json:"quotedText"`
+	ReactionEmoji       string   `json:"reactionEmoji"`
+	MentionedJids       []string `json:"mentionedJids"`
 }
 
 type groupSummary struct {
@@ -327,12 +329,21 @@ func handleWhatsAppEvent(rawEvt any) {
 
 		isSelfChat := !evt.Info.IsGroup && !isStory && !selfID.IsEmpty() &&
 			(chat.User == selfID.User || (!selfLID.IsEmpty() && chat.User == selfLID.User))
-
-		if evt.Info.IsFromMe && !isSelfChat {
-			if !isStory && strings.TrimSpace(text) != "" && !strings.HasPrefix(strings.TrimSpace(text), ".") {
-				cb.OnOwnerManualMessage(chat.String(), text)
+		if !isSelfChat && !evt.Info.IsGroup && !isStory && chat.Server == types.HiddenUserServer && !selfID.IsEmpty() && cli.Store != nil && cli.Store.LIDs != nil {
+			if chatPN, err := cli.Store.LIDs.GetPNForLID(ctx, chat.ToNonAD()); err == nil && !chatPN.IsEmpty() && chatPN.User == selfID.User {
+				isSelfChat = true
 			}
-			return
+		}
+
+		trimmedText := strings.TrimSpace(text)
+		if evt.Info.IsFromMe && !isSelfChat {
+			if !isStory && trimmedText != "" && !strings.HasPrefix(trimmedText, ".") {
+				cb.OnOwnerManualMessage(chat.String(), text)
+				return
+			}
+			if isStory || !strings.HasPrefix(trimmedText, ".") {
+				return
+			}
 		}
 
 		resolvedSender := resolveSenderPhoneJID(ctx, cli, evt.Info)
@@ -368,11 +379,15 @@ func handleWhatsAppEvent(rawEvt any) {
 					}
 				}
 			}
+			if evt.Info.IsFromMe && botIsAdmin {
+				senderIsAdmin = true
+			}
 		}
 
 		quotedStanzaID := ""
 		quotedSenderJid := ""
 		quotedText := ""
+		var mentionedJids []string
 		if ctxInfo != nil {
 			quotedStanzaID = ctxInfo.GetStanzaID()
 			quotedSenderJid = ctxInfo.GetParticipant()
@@ -380,19 +395,22 @@ func handleWhatsAppEvent(rawEvt any) {
 				qt, _, _, _, _ := extractTextAndMedia(qm)
 				quotedText = qt
 			}
-			if !selfID.IsEmpty() {
-				if quotedSenderJid != "" {
-					if qJID, err := types.ParseJID(quotedSenderJid); err == nil {
-						if qJID.User == selfID.User || (!selfLID.IsEmpty() && qJID.User == selfLID.User) {
-							isDirectlyAddressed = true
-						}
-					}
+			for _, m := range ctxInfo.GetMentionedJID() {
+				if m != "" {
+					mentionedJids = append(mentionedJids, m)
 				}
-				for _, m := range ctxInfo.GetMentionedJID() {
+				if !selfID.IsEmpty() {
 					if mJID, err := types.ParseJID(m); err == nil {
 						if mJID.User == selfID.User || (!selfLID.IsEmpty() && mJID.User == selfLID.User) {
 							isDirectlyAddressed = true
 						}
+					}
+				}
+			}
+			if !selfID.IsEmpty() && quotedSenderJid != "" {
+				if qJID, err := types.ParseJID(quotedSenderJid); err == nil {
+					if qJID.User == selfID.User || (!selfLID.IsEmpty() && qJID.User == selfLID.User) {
+						isDirectlyAddressed = true
 					}
 				}
 			}
@@ -412,6 +430,7 @@ func handleWhatsAppEvent(rawEvt any) {
 			IsGroup:             evt.Info.IsGroup,
 			IsStory:             isStory,
 			IsSelfChat:          isSelfChat,
+			IsFromMe:            evt.Info.IsFromMe,
 			IsDirectlyAddressed: isDirectlyAddressed,
 			SenderIsAdmin:       senderIsAdmin,
 			BotIsAdmin:          botIsAdmin,
@@ -419,6 +438,7 @@ func handleWhatsAppEvent(rawEvt any) {
 			QuotedSenderJid:     quotedSenderJid,
 			QuotedText:          quotedText,
 			ReactionEmoji:       reactionEmoji,
+			MentionedJids:       mentionedJids,
 		}
 		rawBytes, err := json.Marshal(payload)
 		if err != nil {
@@ -994,7 +1014,7 @@ func DeleteMessage(chatJid string, senderJid string, msgID string) error {
 	return nil
 }
 
-func KickGroupMember(groupJid string, memberJid string) error {
+func updateGroupParticipant(groupJid string, memberJid string, action whatsmeow.ParticipantChange) error {
 	mu.Lock()
 	cli := client
 	mu.Unlock()
@@ -1011,8 +1031,93 @@ func KickGroupMember(groupJid string, memberJid string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, err = cli.UpdateGroupParticipants(ctx, grp, []types.JID{mem}, whatsmeow.ParticipantChangeRemove)
+	_, err = cli.UpdateGroupParticipants(ctx, grp, []types.JID{mem}, action)
 	return err
+}
+
+func KickGroupMember(groupJid string, memberJid string) error {
+	return updateGroupParticipant(groupJid, memberJid, whatsmeow.ParticipantChangeRemove)
+}
+
+func AddGroupMember(groupJid string, memberJid string) error {
+	return updateGroupParticipant(groupJid, memberJid, whatsmeow.ParticipantChangeAdd)
+}
+
+func PromoteGroupMember(groupJid string, memberJid string) error {
+	return updateGroupParticipant(groupJid, memberJid, whatsmeow.ParticipantChangePromote)
+}
+
+func DemoteGroupMember(groupJid string, memberJid string) error {
+	return updateGroupParticipant(groupJid, memberJid, whatsmeow.ParticipantChangeDemote)
+}
+
+func SetGroupAnnounce(groupJid string, adminOnly bool) error {
+	mu.Lock()
+	cli := client
+	mu.Unlock()
+	if cli == nil {
+		return fmt.Errorf("client not connected")
+	}
+	grp, err := types.ParseJID(groupJid)
+	if err != nil {
+		return fmt.Errorf("invalid group JID: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return cli.SetGroupAnnounce(ctx, grp, adminOnly)
+}
+
+func SetGroupLocked(groupJid string, locked bool) error {
+	mu.Lock()
+	cli := client
+	mu.Unlock()
+	if cli == nil {
+		return fmt.Errorf("client not connected")
+	}
+	grp, err := types.ParseJID(groupJid)
+	if err != nil {
+		return fmt.Errorf("invalid group JID: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return cli.SetGroupLocked(ctx, grp, locked)
+}
+
+func GetGroupParticipantsCSV(groupJid string) string {
+	mu.Lock()
+	cli := client
+	mu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return ""
+	}
+	grp, err := types.ParseJID(groupJid)
+	if err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	gInfo, err := cli.GetGroupInfo(ctx, grp)
+	if err != nil || gInfo == nil {
+		return ""
+	}
+	var selfUser string
+	var selfLidUser string
+	if cli.Store != nil && cli.Store.ID != nil {
+		selfUser = cli.Store.ID.User
+		selfLidUser = cli.Store.LID.User
+	}
+	out := make([]string, 0, len(gInfo.Participants))
+	for _, p := range gInfo.Participants {
+		j := p.JID.ToNonAD()
+		if j.IsEmpty() {
+			continue
+		}
+		if j.User == selfUser || (selfLidUser != "" && j.User == selfLidUser) {
+			continue
+		}
+		out = append(out, j.String())
+	}
+	return strings.Join(out, ",")
 }
 
 func GetJoinedGroupsJSON() string {
