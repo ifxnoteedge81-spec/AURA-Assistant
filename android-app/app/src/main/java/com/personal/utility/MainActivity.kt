@@ -2,9 +2,11 @@ package com.personal.utility
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -109,6 +111,9 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         wireActions()
         requestNotificationPermissionIfNeeded()
         refreshBatteryStatus()
+        if (store.loadSettings().serviceShouldRun && WhatsAppBotService.currentStatus == "Disconnected") {
+            startForegroundService(Intent(this, WhatsAppBotService::class.java).setAction(WhatsAppBotService.ACTION_START))
+        }
     }
 
     override fun onStart() {
@@ -174,11 +179,13 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
 
     private fun refreshBatteryStatus() {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val ignoring = pm?.isIgnoringBatteryOptimizations(packageName) == true
-        batteryStatusText.text = if (ignoring) {
-            "24/7 Screen-Off Mode: Battery Unrestricted ✅"
-        } else {
-            "24/7 Warning: Tap 'Allow 24/7 Battery' so lock-screen never kills bot!"
+        val ignoringBattery = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val bgDataRestricted = cm?.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+        batteryStatusText.text = buildString {
+            append(if (ignoringBattery) "Battery: Unrestricted ✅" else "Battery: Restricted ⚠️ (Tap Allow 24/7)")
+            append("  |  ")
+            append(if (!bgDataRestricted) "Bg Data: Unrestricted ✅" else "Bg Data: Restricted ⚠️")
         }
     }
 
@@ -197,6 +204,38 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         } catch (_: Exception) {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
+    }
+
+    private fun openUnrestrictedDataAndShowChecklist() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val restricted = cm?.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+        if (restricted) {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+                return
+            } catch (_: Exception) {
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("24/7 Background Socket Checklist")
+            .setMessage(
+                "Realme / ColorOS / Android 14-16 ফোনে মিনিমাইজ করলেও WebSocket বন্ধ না হতে চাইলে এই ৩টি সেটিং নিশ্চিত করুন:\n\n" +
+                    "1. Autostart / App Info -> Battery usage -> Allow background activity + Allow auto-launch ON দিন।\n" +
+                    "2. App Info -> Mobile data & Wi-Fi -> Background data + Unrestricted data usage ON দিন।\n" +
+                    "3. Recent Apps (মিনিমাইজ স্ক্রিন) এ WaNexus কার্ডের ওপর ৩-ডট/মেনু থেকে 'Lock' করে রাখুন।"
+            )
+            .setPositiveButton("Open App Info") { _, _ ->
+                try {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                } catch (_: Exception) {}
+            }
+            .setNegativeButton("OK", null)
+            .show()
     }
 
     private fun setupKeyboardSafeInsets() {
@@ -357,8 +396,12 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             try {
                 val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
                 startActivity(i)
-                Toast.makeText(this, "Enable Autostart / Background Activity -> Unrestricted", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Turn ON: Allow background activity + Allow auto-launch + Background data", Toast.LENGTH_LONG).show()
             } catch (_: Exception) {}
+        }
+
+        findViewById<Button>(R.id.btnUnrestrictedData).setOnClickListener {
+            openUnrestrictedDataAndShowChecklist()
         }
 
         findViewById<Button>(R.id.btnSaveConfig).setOnClickListener {

@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -39,9 +40,11 @@ class WhatsAppBotService : Service() {
         const val ACTION_PAIR = "com.personal.utility.ACTION_PAIR"
         const val ACTION_LOGOUT = "com.personal.utility.ACTION_LOGOUT"
         const val ACTION_RESET_SESSION = "com.personal.utility.ACTION_RESET_SESSION"
+        const val ACTION_HEARTBEAT = "com.personal.utility.ACTION_HEARTBEAT"
         const val EXTRA_PHONE = "extra_phone"
-        private const val CHANNEL_ID = "wanexus_wa_channel"
+        private const val CHANNEL_ID = "wanexus_wa_channel_v2"
         private const val NOTIF_ID = 1001
+        private const val HEARTBEAT_REQ_CODE = 2003
 
         @Volatile
         var currentStatus: String = "Disconnected"
@@ -124,6 +127,7 @@ class WhatsAppBotService : Service() {
     private val seenIncomingIds = Collections.synchronizedSet(LinkedHashSet<String>())
     private val seenStoryIds = Collections.synchronizedSet(LinkedHashSet<String>())
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
     private var stopRequested = false
@@ -141,12 +145,14 @@ class WhatsAppBotService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        ensureForeground("WaNexus 24/7 Active (Screen-Off Safe)")
+        val fgLabel = if (currentStatus == "Disconnected") "WaNexus 24/7 Active (Screen-Off Safe)" else "WaNexus 24/7 · $currentStatus"
+        ensureForeground(fgLabel)
         val dbFile = File(filesDir, "whatsmeow_session.db").absolutePath
 
         when (intent?.action) {
             ACTION_STOP -> {
                 stopRequested = true
+                cancelWatchdogPulse()
                 val cur = store.loadSettings()
                 store.saveSettings(cur.copy(serviceShouldRun = false))
                 workerExecutor.execute {
@@ -177,6 +183,7 @@ class WhatsAppBotService : Service() {
             }
             ACTION_LOGOUT -> {
                 stopRequested = true
+                cancelWatchdogPulse()
                 val cur = store.loadSettings()
                 store.saveSettings(cur.copy(serviceShouldRun = false))
                 workerExecutor.execute {
@@ -190,17 +197,34 @@ class WhatsAppBotService : Service() {
                 }
                 return START_STICKY
             }
+            ACTION_HEARTBEAT -> {
+                stopRequested = false
+                acquireWakeLock()
+                scheduleWatchdogPulse()
+                workerExecutor.execute {
+                    if (hasInternetConnection()) {
+                        try {
+                            Wabridge.reconnectIfNeeded(dbFile)
+                        } catch (_: Exception) {}
+                    } else {
+                        updateStatus("Waiting for Data (24/7 Standby)", lastPairingCode)
+                        ensureForeground("WaNexus 24/7 Standby · Waiting for Data")
+                    }
+                }
+                return START_STICKY
+            }
             ACTION_PAIR -> {
                 stopRequested = false
                 val cur = store.loadSettings()
                 store.saveSettings(cur.copy(serviceShouldRun = true))
                 acquireWakeLock()
+                scheduleWatchdogPulse()
                 val phone = intent.getStringExtra(EXTRA_PHONE)?.trim().orEmpty()
                 workerExecutor.execute {
                     if (!hasInternetConnection()) {
-                        updateStatus("Waiting for Mobile Data", "")
-                        emitProgress("error", 0, 0, "No active internet connection")
-                        appendLog("No active internet/mobile data connection.")
+                        updateStatus("Waiting for Data (24/7 Standby)", "")
+                        emitProgress("error", 0, 0, "No active internet connection (service stays active)")
+                        appendLog("No internet connection right now; service stays active waiting for data.")
                         return@execute
                     }
                     lastPairingCode = ""
@@ -225,6 +249,7 @@ class WhatsAppBotService : Service() {
                     store.saveSettings(cur.copy(serviceShouldRun = true))
                 }
                 acquireWakeLock()
+                scheduleWatchdogPulse()
                 workerExecutor.execute {
                     startBridgeIfNeeded()
                 }
@@ -234,10 +259,12 @@ class WhatsAppBotService : Service() {
     }
 
     private fun startBridgeIfNeeded() {
+        Wabridge.setCallback(bridgeCallback)
         if (!hasInternetConnection()) {
-            updateStatus("Waiting for Mobile Data", lastPairingCode)
-            emitProgress("error", 0, 0, "No active internet/mobile data")
-            appendLog("No active internet/mobile data connection.")
+            updateStatus("Waiting for Data (24/7 Standby)", lastPairingCode)
+            ensureForeground("WaNexus 24/7 Standby · Waiting for Data")
+            emitProgress("idle", 0, 0, "No internet right now · Service stays active 24/7")
+            appendLog("No internet connection; staying active in background waiting for data.")
             return
         }
         val dbFile = File(filesDir, "whatsmeow_session.db").absolutePath
@@ -748,35 +775,66 @@ class WhatsAppBotService : Service() {
 
     private fun createNotificationChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val ch = NotificationChannel(CHANNEL_ID, "WaNexus WhatsApp Engine", NotificationManager.IMPORTANCE_LOW)
+        val ch = NotificationChannel(CHANNEL_ID, "WaNexus 24/7 Engine", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
         nm.createNotificationChannel(ch)
     }
 
     private fun ensureForeground(contentText: String) {
         val openIntent = Intent(this, MainActivity::class.java)
         val pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE)
-        val notif = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("WaNexus WhatsApp")
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("WaNexus WhatsApp 24/7")
             .setContentText(contentText)
             .setSmallIcon(R.drawable.ic_wa_shield)
             .setContentIntent(pi)
             .setOngoing(true)
-            .build()
+            .setOnlyAlertOnce(true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        val notif = builder.build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            }
+            else -> {
+                startForeground(NOTIF_ID, notif)
+            }
         }
     }
 
     private fun acquireWakeLock() {
         try {
-            if (wakeLock?.isHeld == true) return
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WaNexus:KeepAliveLock").apply {
-                setReferenceCounted(false)
-                acquire()
+            if (wakeLock?.isHeld != true) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WaNexus:KeepAliveLock")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            if (wifiLock?.isHeld != true) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "WaNexus:WifiKeepAlive")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
         } catch (_: Exception) {
         }
@@ -788,6 +846,11 @@ class WhatsAppBotService : Service() {
         } catch (_: Exception) {
         }
         wakeLock = null
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {
+        }
+        wifiLock = null
     }
 
     private fun registerNetworkWatchdog() {
@@ -798,8 +861,17 @@ class WhatsAppBotService : Service() {
                     if (!stopRequested) {
                         val dbFile = File(filesDir, "whatsmeow_session.db").absolutePath
                         workerExecutor.execute {
-                            try { Wabridge.reconnectIfNeeded(dbFile) } catch (_: Exception) {}
+                            try {
+                                Wabridge.forceReconnect(dbFile)
+                            } catch (_: Exception) {}
                         }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (!stopRequested && !hasInternetConnection()) {
+                        updateStatus("Waiting for Data (24/7 Standby)", lastPairingCode)
+                        ensureForeground("WaNexus 24/7 Standby · Waiting for Data")
                     }
                 }
             }
@@ -813,13 +885,68 @@ class WhatsAppBotService : Service() {
         watchdogExecutor.scheduleWithFixedDelay({
             if (stopRequested) return@scheduleWithFixedDelay
             try {
+                acquireWakeLock()
                 if (hasInternetConnection()) {
                     val dbFile = File(filesDir, "whatsmeow_session.db").absolutePath
                     Wabridge.reconnectIfNeeded(dbFile)
                 }
             } catch (_: Exception) {
             }
-        }, 45L, 45L, TimeUnit.SECONDS)
+        }, 20L, 20L, TimeUnit.SECONDS)
+    }
+
+    private fun scheduleWatchdogPulse() {
+        if (stopRequested) return
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pulseIntent = Intent(applicationContext, WhatsAppBotService::class.java).setAction(ACTION_HEARTBEAT)
+            val pi = PendingIntent.getForegroundService(
+                applicationContext,
+                HEARTBEAT_REQ_CODE,
+                pulseIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            am.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 90_000L,
+                pi
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun cancelWatchdogPulse() {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pulseIntent = Intent(applicationContext, WhatsAppBotService::class.java).setAction(ACTION_HEARTBEAT)
+            val pi = PendingIntent.getForegroundService(
+                applicationContext,
+                HEARTBEAT_REQ_CODE,
+                pulseIntent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (pi != null) am.cancel(pi)
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        val s = store.loadSettings()
+        if (!stopRequested && s.serviceShouldRun) {
+            try {
+                val restartIntent = Intent(applicationContext, WhatsAppBotService::class.java).setAction(ACTION_START)
+                val pi = PendingIntent.getForegroundService(
+                    applicationContext,
+                    2004,
+                    restartIntent,
+                    PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                am?.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1500L, pi)
+            } catch (_: Exception) {
+            }
+        }
+        stopSelf(startId)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {

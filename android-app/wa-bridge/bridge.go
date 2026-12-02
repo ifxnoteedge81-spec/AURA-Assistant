@@ -2,11 +2,13 @@ package wabridge
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -84,13 +86,14 @@ type groupSummary struct {
 }
 
 var (
-	mu          sync.Mutex
-	client      *whatsmeow.Client
-	container   *sqlstore.Container
-	callback    EventCallback
-	pairCancel  context.CancelFunc
-	sentMsgIDs  = make(map[string]int64)
-	sentMsgList []string
+	mu               sync.Mutex
+	client           *whatsmeow.Client
+	container        *sqlstore.Container
+	callback         EventCallback
+	pairCancel       context.CancelFunc
+	sentMsgIDs       = make(map[string]int64)
+	sentMsgList      []string
+	lastForceReconn  atomic.Int64
 )
 
 func emitLog(level, msg string) {
@@ -276,6 +279,14 @@ func handleWhatsAppEvent(rawEvt any) {
 	case *events.TemporaryBan:
 		emitProgress("error", 0, 0, "Temporary ban reported by WhatsApp")
 		emitLog("ERROR", fmt.Sprintf("Temporary ban event: code=%v expire=%v", evt.Code, evt.Expire))
+	case *events.KeepAliveTimeout:
+		if evt.ErrorCount >= 2 && time.Since(evt.LastSuccess) > 25*time.Second {
+			emitLog("WARN", fmt.Sprintf("Keepalive timed out x%d; resetting WebSocket...", evt.ErrorCount))
+			go cli.ResetConnection()
+		}
+	case *events.KeepAliveRestored:
+		emitStatus("connected")
+		emitLog("INFO", "WhatsApp keepalive restored.")
 	case *events.Message:
 		if evt.Message == nil {
 			return
@@ -419,13 +430,28 @@ func handleWhatsAppEvent(rawEvt any) {
 
 func initStoreAndClient(dbPath string) (*whatsmeow.Client, error) {
 	store.DeviceProps.Os = proto.String("Chrome (Linux)")
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	whatsmeow.KeepAliveIntervalMin = 15 * time.Second
+	whatsmeow.KeepAliveIntervalMax = 25 * time.Second
+	whatsmeow.KeepAliveResponseDeadline = 8 * time.Second
+	whatsmeow.KeepAliveMaxFailTime = 45 * time.Second
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	dbLog := &bridgeLogger{module: "DB"}
-	c, err := sqlstore.New(ctx, "sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)", dbLog)
+	dsn := "file:" + dbPath + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(15000)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)"
+	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("sqlstore init failed: %w", err)
+		return nil, fmt.Errorf("sqlite open failed: %w", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	sqlDB.SetConnMaxLifetime(0)
+
+	c := sqlstore.NewWithDB(sqlDB, "sqlite", dbLog)
+	if err := c.Upgrade(ctx); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("sqlstore upgrade failed: %w", err)
 	}
 
 	deviceStore, err := c.GetFirstDevice(ctx)
@@ -462,6 +488,36 @@ func ReconnectIfNeeded(dbPath string) {
 		if err := cli.Connect(); err != nil {
 			emitLog("WARN", "Watchdog reconnect note: "+err.Error())
 		}
+	}
+}
+
+func ForceReconnect(dbPath string) {
+	now := time.Now().UnixMilli()
+	prev := lastForceReconn.Load()
+	if now-prev < 4000 || !lastForceReconn.CompareAndSwap(prev, now) {
+		return
+	}
+	mu.Lock()
+	cli := client
+	cb := callback
+	mu.Unlock()
+	if cli == nil {
+		if cb != nil {
+			_ = Start(dbPath, cb)
+		}
+		return
+	}
+	if cli.Store == nil || cli.Store.ID == nil {
+		return
+	}
+	if !cli.IsConnected() {
+		emitLog("INFO", "Network restored; reconnecting WhatsApp...")
+		if err := cli.Connect(); err != nil {
+			emitLog("WARN", "Network reconnect note: "+err.Error())
+		}
+	} else {
+		emitLog("INFO", "Network switched; refreshing WebSocket...")
+		cli.ResetConnection()
 	}
 }
 
