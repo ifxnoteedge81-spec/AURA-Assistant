@@ -8,6 +8,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Rect
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
@@ -16,7 +18,9 @@ import android.os.CountDownTimer
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -61,6 +65,20 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private var isBindingUi = false
     private var activeTabIndex = 0
 
+    private val editingSlots = mutableSetOf<String>()
+    private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+    private var lastImeBottomPx = 0
+
+    private data class KeySlotUi(
+        val slotId: String,
+        val label: String,
+        val input: EditText,
+        val enabledSwitch: Switch,
+        val editBtn: Button,
+        val delBtn: Button,
+        val statusView: TextView
+    )
+
     private lateinit var rootScrollView: ScrollView
     private lateinit var rootContainer: LinearLayout
     private lateinit var btnTabConnect: Button
@@ -84,11 +102,32 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var pairingCodeText: TextView
     private lateinit var pairingTimerText: TextView
     private lateinit var apiStatusBadge: TextView
+    private lateinit var apiDiagnosticsText: TextView
     private lateinit var geminiKey1Input: EditText
     private lateinit var geminiKey2Input: EditText
     private lateinit var geminiKey3Input: EditText
     private lateinit var geminiKey4Input: EditText
     private lateinit var openRouterKeyInput: EditText
+    private lateinit var switchGemini1Enabled: Switch
+    private lateinit var switchGemini2Enabled: Switch
+    private lateinit var switchGemini3Enabled: Switch
+    private lateinit var switchGemini4Enabled: Switch
+    private lateinit var switchOpenRouterEnabled: Switch
+    private lateinit var btnEditGemini1: Button
+    private lateinit var btnEditGemini2: Button
+    private lateinit var btnEditGemini3: Button
+    private lateinit var btnEditGemini4: Button
+    private lateinit var btnEditOpenRouter: Button
+    private lateinit var btnRemoveGemini1: Button
+    private lateinit var btnRemoveGemini2: Button
+    private lateinit var btnRemoveGemini3: Button
+    private lateinit var btnRemoveGemini4: Button
+    private lateinit var btnRemoveOpenRouter: Button
+    private lateinit var statusGemini1Text: TextView
+    private lateinit var statusGemini2Text: TextView
+    private lateinit var statusGemini3Text: TextView
+    private lateinit var statusGemini4Text: TextView
+    private lateinit var statusOpenRouterText: TextView
     private lateinit var geminiModelSpinner: Spinner
     private lateinit var toneSpinner: Spinner
     private lateinit var groupModeSpinner: Spinner
@@ -191,6 +230,13 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     }
 
     override fun onDestroy() {
+        globalLayoutListener?.let { listener ->
+            try {
+                window.decorView.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+            } catch (_: Exception) {
+            }
+        }
+        globalLayoutListener = null
         if (activeRef?.get() === this) activeRef = null
         pairingCountdown?.cancel()
         ioExecutor.shutdownNow()
@@ -220,11 +266,32 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         pairingCodeText = findViewById(R.id.pairingCodeText)
         pairingTimerText = findViewById(R.id.pairingTimerText)
         apiStatusBadge = findViewById(R.id.apiStatusBadge)
+        apiDiagnosticsText = findViewById(R.id.apiDiagnosticsText)
         geminiKey1Input = findViewById(R.id.geminiKey1Input)
         geminiKey2Input = findViewById(R.id.geminiKey2Input)
         geminiKey3Input = findViewById(R.id.geminiKey3Input)
         geminiKey4Input = findViewById(R.id.geminiKey4Input)
         openRouterKeyInput = findViewById(R.id.openRouterKeyInput)
+        switchGemini1Enabled = findViewById(R.id.switchGemini1Enabled)
+        switchGemini2Enabled = findViewById(R.id.switchGemini2Enabled)
+        switchGemini3Enabled = findViewById(R.id.switchGemini3Enabled)
+        switchGemini4Enabled = findViewById(R.id.switchGemini4Enabled)
+        switchOpenRouterEnabled = findViewById(R.id.switchOpenRouterEnabled)
+        btnEditGemini1 = findViewById(R.id.btnEditGemini1)
+        btnEditGemini2 = findViewById(R.id.btnEditGemini2)
+        btnEditGemini3 = findViewById(R.id.btnEditGemini3)
+        btnEditGemini4 = findViewById(R.id.btnEditGemini4)
+        btnEditOpenRouter = findViewById(R.id.btnEditOpenRouter)
+        btnRemoveGemini1 = findViewById(R.id.btnRemoveGemini1)
+        btnRemoveGemini2 = findViewById(R.id.btnRemoveGemini2)
+        btnRemoveGemini3 = findViewById(R.id.btnRemoveGemini3)
+        btnRemoveGemini4 = findViewById(R.id.btnRemoveGemini4)
+        btnRemoveOpenRouter = findViewById(R.id.btnRemoveOpenRouter)
+        statusGemini1Text = findViewById(R.id.statusGemini1Text)
+        statusGemini2Text = findViewById(R.id.statusGemini2Text)
+        statusGemini3Text = findViewById(R.id.statusGemini3Text)
+        statusGemini4Text = findViewById(R.id.statusGemini4Text)
+        statusOpenRouterText = findViewById(R.id.statusOpenRouterText)
         geminiModelSpinner = findViewById(R.id.geminiModelSpinner)
         toneSpinner = findViewById(R.id.toneSpinner)
         groupModeSpinner = findViewById(R.id.groupModeSpinner)
@@ -560,19 +627,21 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     }
 
     private fun setupKeyboardSafeInsets() {
-        val basePadH = (14 * resources.displayMetrics.density).toInt()
-        val basePadTop = (14 * resources.displayMetrics.density).toInt()
-        val basePadBottom = (28 * resources.displayMetrics.density).toInt()
+        val density = resources.displayMetrics.density
+        val basePadH = (14 * density).toInt()
+        val basePadTop = (14 * density).toInt()
+        val basePadBottom = (28 * density).toInt()
 
         rootScrollView.setOnApplyWindowInsetsListener { view, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val sys = insets.getInsets(WindowInsets.Type.systemBars())
                 val ime = insets.getInsets(WindowInsets.Type.ime())
+                lastImeBottomPx = ime.bottom
                 val bottomPad = maxOf(sys.bottom, ime.bottom) + basePadBottom
                 view.setPadding(sys.left, sys.top, sys.right, bottomPad)
-                currentFocus?.let { focused ->
-                    if (ime.bottom > 0) {
-                        view.postDelayed({ ensureViewVisible(focused) }, 80L)
+                if (ime.bottom > 0) {
+                    currentFocus?.let { focused ->
+                        view.postDelayed({ ensureViewVisible(focused) }, 60L)
                     }
                 }
             } else {
@@ -580,12 +649,72 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                 val bottomInset = insets.systemWindowInsetBottom
                 @Suppress("DEPRECATION")
                 val topInset = insets.systemWindowInsetTop
+                lastImeBottomPx = bottomInset
                 view.setPadding(0, topInset, 0, bottomInset + basePadBottom)
             }
             rootContainer.setPadding(basePadH, basePadTop, basePadH, basePadBottom)
             insets
         }
         rootScrollView.requestApplyInsets()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            rootScrollView.setWindowInsetsAnimationCallback(
+                object : WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                    override fun onProgress(
+                        insets: WindowInsets,
+                        runningAnimations: MutableList<WindowInsetsAnimation>
+                    ): WindowInsets {
+                        val ime = insets.getInsets(WindowInsets.Type.ime())
+                        if (ime.bottom > 0) {
+                            currentFocus?.let { ensureViewVisible(it) }
+                        }
+                        return insets
+                    }
+
+                    override fun onEnd(animation: WindowInsetsAnimation) {
+                        super.onEnd(animation)
+                        currentFocus?.let { focused ->
+                            rootScrollView.post { ensureViewVisible(focused) }
+                        }
+                    }
+                }
+            )
+        }
+
+        val listener = ViewTreeObserver.OnGlobalLayoutListener {
+            val visibleRect = Rect()
+            val decor = window.decorView
+            decor.getWindowVisibleDisplayFrame(visibleRect)
+            val decorHeight = decor.height
+            if (decorHeight <= 0) return@OnGlobalLayoutListener
+            val keypadHeight = decorHeight - visibleRect.bottom
+            if (keypadHeight > (110 * density).toInt()) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    lastImeBottomPx = keypadHeight
+                    if (rootScrollView.paddingBottom < keypadHeight + basePadBottom) {
+                        rootScrollView.setPadding(
+                            rootScrollView.paddingLeft,
+                            rootScrollView.paddingTop,
+                            rootScrollView.paddingRight,
+                            keypadHeight + basePadBottom
+                        )
+                    }
+                }
+                currentFocus?.let { focused ->
+                    rootScrollView.postDelayed({ ensureViewVisible(focused, visibleRect.bottom) }, 70L)
+                }
+            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && lastImeBottomPx > 0) {
+                lastImeBottomPx = 0
+                rootScrollView.setPadding(
+                    rootScrollView.paddingLeft,
+                    rootScrollView.paddingTop,
+                    rootScrollView.paddingRight,
+                    basePadBottom
+                )
+            }
+        }
+        globalLayoutListener = listener
+        window.decorView.viewTreeObserver.addOnGlobalLayoutListener(listener)
 
         val allInputs = listOf(
             phoneInput, geminiKey1Input, geminiKey2Input, geminiKey3Input, geminiKey4Input,
@@ -596,23 +725,39 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         )
         val focusScroll = View.OnFocusChangeListener { focused, hasFocus ->
             if (hasFocus) {
-                rootScrollView.postDelayed({ ensureViewVisible(focused) }, 260L)
+                rootScrollView.postDelayed({ ensureViewVisible(focused) }, 220L)
             }
         }
         for (input in allInputs) {
             input.onFocusChangeListener = focusScroll
+            input.setOnClickListener { clicked ->
+                rootScrollView.postDelayed({ ensureViewVisible(clicked) }, 220L)
+            }
         }
     }
 
-    private fun ensureViewVisible(target: View) {
+    private fun ensureViewVisible(target: View, overrideVisibleBottom: Int = 0) {
         if (!target.isAttachedToWindow) return
         try {
-            val rect = android.graphics.Rect()
-            target.getDrawingRect(rect)
-            rootScrollView.offsetDescendantRectToMyCoords(target, rect)
-            val extra = (90 * resources.displayMetrics.density).toInt()
-            val scrollTargetY = (rect.top - extra).coerceAtLeast(0)
-            rootScrollView.smoothScrollTo(0, scrollTargetY)
+            val visibleRect = Rect()
+            window.decorView.getWindowVisibleDisplayFrame(visibleRect)
+            val safeBottom = if (overrideVisibleBottom > 0) overrideVisibleBottom else visibleRect.bottom
+            if (safeBottom <= 0) return
+
+            val density = resources.displayMetrics.density
+            val margin = (24 * density).toInt()
+            val loc = IntArray(2)
+            target.getLocationInWindow(loc)
+            val targetTop = loc[1]
+            val targetBottom = targetTop + target.height
+
+            if (targetBottom + margin > safeBottom) {
+                val delta = (targetBottom + margin) - safeBottom
+                rootScrollView.smoothScrollBy(0, delta)
+            } else if (targetTop < visibleRect.top + margin) {
+                val delta = targetTop - (visibleRect.top + margin)
+                rootScrollView.smoothScrollBy(0, delta)
+            }
         } catch (_: Exception) {
         }
     }
@@ -629,17 +774,59 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
     }
 
+    private fun slotRows(): List<KeySlotUi> = listOf(
+        KeySlotUi("gemini_1", "Gemini Key #1", geminiKey1Input, switchGemini1Enabled, btnEditGemini1, btnRemoveGemini1, statusGemini1Text),
+        KeySlotUi("gemini_2", "Gemini Key #2", geminiKey2Input, switchGemini2Enabled, btnEditGemini2, btnRemoveGemini2, statusGemini2Text),
+        KeySlotUi("gemini_3", "Gemini Key #3", geminiKey3Input, switchGemini3Enabled, btnEditGemini3, btnRemoveGemini3, statusGemini3Text),
+        KeySlotUi("gemini_4", "Gemini Key #4", geminiKey4Input, switchGemini4Enabled, btnEditGemini4, btnRemoveGemini4, statusGemini4Text),
+        KeySlotUi("openrouter", "OpenRouter Key", openRouterKeyInput, switchOpenRouterEnabled, btnEditOpenRouter, btnRemoveOpenRouter, statusOpenRouterText)
+    )
+
+    private fun storedKeyForSlot(s: BotSettings, slotId: String): String = when (slotId) {
+        "gemini_1" -> s.geminiKey1
+        "gemini_2" -> s.geminiKey2
+        "gemini_3" -> s.geminiKey3
+        "gemini_4" -> s.geminiKey4
+        else -> s.openRouterKey
+    }
+
+    private fun isSlotEnabledInSettings(s: BotSettings, slotId: String): Boolean = when (slotId) {
+        "gemini_1" -> s.geminiKey1Enabled
+        "gemini_2" -> s.geminiKey2Enabled
+        "gemini_3" -> s.geminiKey3Enabled
+        "gemini_4" -> s.geminiKey4Enabled
+        else -> s.openRouterEnabled
+    }
+
     private fun loadUiFromStore() {
         isBindingUi = true
         val s = store.loadSettings()
         masterSwitch.isChecked = s.masterEnabled
         phoneInput.setText(s.phoneNumber)
-        geminiKey1Input.setText(s.geminiKey1)
-        geminiKey2Input.setText(s.geminiKey2)
-        geminiKey3Input.setText(s.geminiKey3)
-        geminiKey4Input.setText(s.geminiKey4)
-        openRouterKeyInput.setText(s.openRouterKey)
-        updateApiBadge(s)
+
+        for (row in slotRows()) {
+            val storedKey = storedKeyForSlot(s, row.slotId)
+            val slotEnabled = isSlotEnabledInSettings(s, row.slotId)
+            row.enabledSwitch.isChecked = slotEnabled
+            if (editingSlots.contains(row.slotId)) {
+                row.input.isEnabled = true
+                row.editBtn.visibility = View.VISIBLE
+                row.editBtn.text = "Cancel"
+                row.delBtn.visibility = if (storedKey.isNotBlank()) View.VISIBLE else View.GONE
+            } else if (storedKey.isNotBlank()) {
+                row.input.setText(ApiKeyCrypto.maskEncryptedLabel(storedKey))
+                row.input.isEnabled = false
+                row.editBtn.visibility = View.VISIBLE
+                row.editBtn.text = "Edit"
+                row.delBtn.visibility = View.VISIBLE
+            } else {
+                row.input.setText("")
+                row.input.isEnabled = true
+                row.editBtn.visibility = View.GONE
+                row.delBtn.visibility = View.GONE
+            }
+        }
+        renderApiDiagnosticsUI(s)
 
         geminiModelSpinner.setSelection(modelOptions.indexOf(s.geminiModel).coerceAtLeast(0))
         toneSpinner.setSelection(toneOptions.indexOf(s.assistantTone).coerceAtLeast(0))
@@ -688,15 +875,66 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         isBindingUi = false
     }
 
-    private fun updateApiBadge(s: BotSettings) {
-        val count = listOf(s.geminiKey1, s.geminiKey2, s.geminiKey3, s.geminiKey4).count { it.isNotBlank() }
-        val orTag = if (s.openRouterKey.isNotBlank()) " + OpenRouter Backup" else ""
+    private fun renderApiDiagnosticsUI(s: BotSettings) {
+        val activeGemCount = store.getActiveGeminiKeysWithSlots().size
+        val orReady = s.openRouterEnabled && s.openRouterKey.isNotBlank()
+        val totalActive = activeGemCount + (if (orReady) 1 else 0)
         apiStatusBadge.text = when {
-            s.zeroTokenMode && s.smartHybridAgent -> "🧠 Smart Hybrid Mode Active (0-Token Simple · Auto-API Complex: $count Key(s)$orTag)"
-            s.zeroTokenMode -> "⚡ 100% Zero-Token Offline Engine Active (0 API Tokens Used)"
-            count > 0 -> "Active AI Keys: $count Gemini Slot(s)$orTag"
-            else -> "AI Engine: Offline Smart Mode Active (Add Gemini Key for Full AI)"
+            s.zeroTokenMode -> "🔒 Bot Read-Only (AI API Replies Paused · 0 external SMS)"
+            totalActive > 0 -> "🌐 AI API Replies Active ($activeGemCount Gemini${if (orReady) " + OpenRouter" else ""} slot(s) enabled)"
+            else -> "⚠️ Bot Read-Only Idle (Add & enable an API Key for AI replies)"
         }
+        apiStatusBadge.setTextColor(
+            when {
+                s.zeroTokenMode -> Color.parseColor("#FBBF24")
+                totalActive > 0 -> Color.parseColor("#34D399")
+                else -> Color.parseColor("#F87171")
+            }
+        )
+
+        for (row in slotRows()) {
+            val storedKey = storedKeyForSlot(s, row.slotId)
+            val enabled = isSlotEnabledInSettings(s, row.slotId)
+            val health = store.getApiSlotHealth(row.slotId, storedKey, enabled)
+            when {
+                storedKey.isBlank() -> {
+                    row.statusView.text = "Empty ⚪"
+                    row.statusView.setTextColor(Color.parseColor("#94A3B8"))
+                }
+                !enabled -> {
+                    row.statusView.text = if (health.lastMessage.isNotBlank() && health.status == "FAIL") {
+                        "Disabled ⏸️ (Prev error: ${health.lastMessage})"
+                    } else {
+                        "Disabled ⏸️ (Paused by switch)"
+                    }
+                    row.statusView.setTextColor(Color.parseColor("#FBBF24"))
+                }
+                health.status == "OK" -> {
+                    row.statusView.text = "OK ✅ (${health.latencyMs}ms · Working)"
+                    row.statusView.setTextColor(Color.parseColor("#34D399"))
+                }
+                health.status == "FAIL" -> {
+                    row.statusView.text = "Failed ❌ · ${health.lastMessage}"
+                    row.statusView.setTextColor(Color.parseColor("#F87171"))
+                }
+                else -> {
+                    row.statusView.text = "Saved 🔒 · Encrypted (Tap 'Test All API Keys')"
+                    row.statusView.setTextColor(Color.parseColor("#38BDF8"))
+                }
+            }
+        }
+        apiDiagnosticsText.text = store.getAllApiDiagnostics(s)
+    }
+
+    private fun resolveEditedKey(slotId: String, rawInput: String, prevKey: String): String {
+        val trimmed = rawInput.trim()
+        if (ApiKeyCrypto.isMaskedPlaceholder(trimmed)) return prevKey
+        if (trimmed.isBlank()) {
+            // Preserve previously encrypted key unless user explicitly deletes via Del button
+            return prevKey
+        }
+        editingSlots.remove(slotId)
+        return trimmed
     }
 
     private fun saveUiToStore(): BotSettings {
@@ -704,11 +942,16 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         val updated = prev.copy(
             masterEnabled = masterSwitch.isChecked,
             phoneNumber = phoneInput.text.toString().trim(),
-            geminiKey1 = geminiKey1Input.text.toString().trim(),
-            geminiKey2 = geminiKey2Input.text.toString().trim(),
-            geminiKey3 = geminiKey3Input.text.toString().trim(),
-            geminiKey4 = geminiKey4Input.text.toString().trim(),
-            openRouterKey = openRouterKeyInput.text.toString().trim(),
+            geminiKey1 = resolveEditedKey("gemini_1", geminiKey1Input.text.toString(), prev.geminiKey1),
+            geminiKey2 = resolveEditedKey("gemini_2", geminiKey2Input.text.toString(), prev.geminiKey2),
+            geminiKey3 = resolveEditedKey("gemini_3", geminiKey3Input.text.toString(), prev.geminiKey3),
+            geminiKey4 = resolveEditedKey("gemini_4", geminiKey4Input.text.toString(), prev.geminiKey4),
+            openRouterKey = resolveEditedKey("openrouter", openRouterKeyInput.text.toString(), prev.openRouterKey),
+            geminiKey1Enabled = switchGemini1Enabled.isChecked,
+            geminiKey2Enabled = switchGemini2Enabled.isChecked,
+            geminiKey3Enabled = switchGemini3Enabled.isChecked,
+            geminiKey4Enabled = switchGemini4Enabled.isChecked,
+            openRouterEnabled = switchOpenRouterEnabled.isChecked,
             geminiModel = modelOptions[geminiModelSpinner.selectedItemPosition.coerceIn(0, modelOptions.lastIndex)],
             assistantTone = toneOptions[toneSpinner.selectedItemPosition.coerceIn(0, toneOptions.lastIndex)],
             groupAiMode = groupModeOptions[groupModeSpinner.selectedItemPosition.coerceIn(0, groupModeOptions.lastIndex)],
@@ -740,8 +983,9 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             voiceCloneVoiceId = voiceCloneIdInput.text.toString().trim()
         )
         store.saveSettings(updated)
-        updateApiBadge(updated)
-        return updated
+        val saved = store.loadSettings()
+        renderApiDiagnosticsUI(saved)
+        return saved
     }
 
     private fun wireActions() {
@@ -796,15 +1040,58 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
 
         findViewById<Button>(R.id.btnSaveConfig).setOnClickListener {
             saveUiToStore()
-            onProgressUpdate("saved", 100, 0, "All settings saved locally")
-            Toast.makeText(this, "All settings saved locally.", Toast.LENGTH_SHORT).show()
+            loadUiFromStore()
+            onProgressUpdate("saved", 100, 0, "All settings & encrypted keys saved locally")
+            Toast.makeText(this, "Settings saved & API keys encrypted.", Toast.LENGTH_SHORT).show()
+        }
+
+        for (row in slotRows()) {
+            row.editBtn.setOnClickListener {
+                if (editingSlots.contains(row.slotId)) {
+                    editingSlots.remove(row.slotId)
+                    loadUiFromStore()
+                } else {
+                    editingSlots.add(row.slotId)
+                    row.input.setText("")
+                    row.input.hint = "Paste new ${row.label}, then Save"
+                    row.input.isEnabled = true
+                    row.editBtn.text = "Cancel"
+                    row.input.requestFocus()
+                    rootScrollView.postDelayed({ ensureViewVisible(row.input) }, 180L)
+                }
+            }
+            row.delBtn.setOnClickListener {
+                AlertDialog.Builder(this)
+                    .setTitle("Remove ${row.label}?")
+                    .setMessage("This will permanently delete the encrypted API key in this slot and clear its health status.")
+                    .setPositiveButton("Remove") { _, _ ->
+                        val cur = store.loadSettings()
+                        val updated = when (row.slotId) {
+                            "gemini_1" -> cur.copy(geminiKey1 = "")
+                            "gemini_2" -> cur.copy(geminiKey2 = "")
+                            "gemini_3" -> cur.copy(geminiKey3 = "")
+                            "gemini_4" -> cur.copy(geminiKey4 = "")
+                            else -> cur.copy(openRouterKey = "")
+                        }
+                        store.saveSettings(updated)
+                        store.clearApiSlotHealth(row.slotId)
+                        editingSlots.remove(row.slotId)
+                        loadUiFromStore()
+                        WhatsAppBotService.appendLog("${row.label} removed.")
+                        Toast.makeText(this, "${row.label} removed.", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
         }
 
         val immediateSwitches = listOf(
             masterSwitch, switchAutoReply, switchGroupAi, switchReactions,
             switchStoryAuto, switchAntiLink, switchAntiSticker, switchHumanTyping,
             switchSelfChat, switchOwnerPause, switchZeroToken, switchSmartHybridAgent,
-            switchSkillsEnabled, switchVoiceRead, switchVoiceReply
+            switchSkillsEnabled, switchVoiceRead, switchVoiceReply,
+            switchGemini1Enabled, switchGemini2Enabled, switchGemini3Enabled,
+            switchGemini4Enabled, switchOpenRouterEnabled
         )
         for (sw in immediateSwitches) {
             sw.setOnCheckedChangeListener { _, isChecked ->
@@ -816,6 +1103,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                     WhatsAppBotService.appendLog("Owner Auto-Pause OFF ($cleared active pause(s) cleared).")
                 } else if (sw.id == R.id.masterSwitch) {
                     WhatsAppBotService.appendLog(if (updated.masterEnabled) "Master Bot enabled." else "Master Bot paused (OFF).")
+                } else if (sw.id == R.id.switchZeroToken) {
+                    WhatsAppBotService.appendLog(if (updated.zeroTokenMode) "AI API Replies PAUSED (Bot Read-Only)." else "AI API Replies ACTIVE.")
                 } else {
                     WhatsAppBotService.appendLog("Switch updated & saved automatically.")
                 }
@@ -875,17 +1164,18 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
 
         findViewById<Button>(R.id.btnTestApiKeys).setOnClickListener {
-            val s = saveUiToStore()
-            val keys = store.getGeminiKeys()
-            onProgressUpdate("api_test", 10, 4, "Checking configured API keys...")
+            saveUiToStore()
+            loadUiFromStore()
+            onProgressUpdate("api_test", 10, 4, "Testing all configured API slots...")
             ioExecutor.execute {
-                val report = AiBrainEngine.testApiKeys(keys, s.openRouterKey, s.geminiModel) { pct, eta, detail ->
+                val report = AiBrainEngine.testAllSlots(store) { pct, eta, detail ->
                     runOnUiThread { onProgressUpdate("api_test", pct, eta, detail) }
                 }
-                WhatsAppBotService.appendLog("API Test -> $report")
+                WhatsAppBotService.appendLog("API Health Test ->\n$report")
                 runOnUiThread {
-                    apiStatusBadge.text = report
-                    Toast.makeText(this, report, Toast.LENGTH_LONG).show()
+                    val latest = store.loadSettings()
+                    renderApiDiagnosticsUI(latest)
+                    Toast.makeText(this, "API diagnostic complete.", Toast.LENGTH_LONG).show()
                 }
             }
         }

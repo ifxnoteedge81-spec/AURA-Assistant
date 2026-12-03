@@ -63,6 +63,11 @@ object MediaAnalyzerEngine {
                 mediaPath, mediaMime, mediaWidth, mediaHeight,
                 caption, senderName, isStory
             )
+            "sticker" -> analyzeSticker(
+                store, settings, geminiKeys,
+                mediaPath, mediaMime, mediaWidth, mediaHeight, fileName,
+                caption, senderName
+            )
             "video", "gif" -> analyzeVideo(
                 context, store, settings, geminiKeys,
                 mediaKind, mediaPath, mediaMime, mediaWidth, mediaHeight, mediaDurationSec,
@@ -135,14 +140,19 @@ object MediaAnalyzerEngine {
 
         var visionNote = ""
         var method = "0token_bitmap_algo"
-        if (!settings.zeroTokenMode && geminiKeys.isNotEmpty() && file != null && file.exists() && file.length() in 1..MAX_GEMINI_VISION_BYTES) {
+        val slotKeys = store.getActiveGeminiKeysWithSlots().ifEmpty {
+            geminiKeys.mapIndexed { i, k -> (i + 1) to k }
+        }
+        if (!settings.zeroTokenMode && slotKeys.isNotEmpty() && file != null && file.exists() && file.length() in 1..MAX_GEMINI_VISION_BYTES) {
             val (vOut, vMethod) = describeImageWithGeminiVision(
-                geminiKeys = geminiKeys,
+                store = store,
+                slotKeys = slotKeys,
                 model = settings.geminiModel,
                 imageFile = file,
                 mimeType = mediaMime.ifBlank { "image/jpeg" },
                 caption = caption,
-                isStory = isStory
+                isStory = isStory,
+                isSticker = false
             )
             if (vOut.isNotBlank()) {
                 visionNote = vOut
@@ -192,6 +202,92 @@ object MediaAnalyzerEngine {
             method = method,
             beautyScore = bScore,
             moodTag = mood
+        )
+    }
+
+    private fun analyzeSticker(
+        store: BotConfigStore,
+        settings: BotSettings,
+        geminiKeys: List<String>,
+        mediaPath: String,
+        mediaMime: String,
+        mediaWidth: Int,
+        mediaHeight: Int,
+        fileName: String,
+        caption: String,
+        senderName: String
+    ): MediaAnalysisResult {
+        val isAnimated = fileName.contains("animated", ignoreCase = true)
+        val isAvatar = fileName.contains("avatar", ignoreCase = true)
+        val kindTag = when {
+            isAnimated && isAvatar -> "animated_avatar_sticker"
+            isAnimated -> "animated_sticker"
+            isAvatar -> "avatar_sticker"
+            else -> "static_sticker"
+        }
+
+        val file = mediaPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        val metrics = if (file != null && file.exists() && file.length() > 0) {
+            inspectBitmapFile(file, mediaWidth.takeIf { it > 0 } ?: 512, mediaHeight.takeIf { it > 0 } ?: 512)
+        } else {
+            val w = mediaWidth.coerceAtLeast(0)
+            val h = mediaHeight.coerceAtLeast(0)
+            BitmapVisualMetrics(w, h, kindTag, "sticker", "${w}x${h} $kindTag")
+        }
+
+        var visionNote = ""
+        var method = "0token_sticker_reader"
+        val slotKeys = store.getActiveGeminiKeysWithSlots().ifEmpty {
+            geminiKeys.mapIndexed { i, k -> (i + 1) to k }
+        }
+        if (!isAnimated && !settings.zeroTokenMode && slotKeys.isNotEmpty() && file != null && file.exists() && file.length() in 1..MAX_GEMINI_VISION_BYTES) {
+            val (vOut, vMethod) = describeImageWithGeminiVision(
+                store = store,
+                slotKeys = slotKeys,
+                model = settings.geminiModel,
+                imageFile = file,
+                mimeType = mediaMime.ifBlank { "image/webp" },
+                caption = caption,
+                isStory = false,
+                isSticker = true
+            )
+            if (vOut.isNotBlank()) {
+                visionNote = vOut
+                method = vMethod
+            }
+        }
+
+        val detailParts = mutableListOf<String>()
+        detailParts.add(kindTag)
+        if (metrics.width > 0 && metrics.height > 0) detailParts.add("${metrics.width}x${metrics.height}")
+        detailParts.add(metrics.toneDesc)
+        if (visionNote.isNotBlank()) detailParts.add("Vision: $visionNote")
+
+        val cleanCap = caption.trim()
+        val prompt = buildString {
+            append("[Sticker (${detailParts.joinToString(" · ")})")
+            if (cleanCap.isNotBlank()) append(" Caption: \"$cleanCap\"")
+            append(" from $senderName]")
+        }
+        val skills = if (settings.skillsEnabled) {
+            store.matchRelevantSkills(
+                incomingText = listOf("sticker", kindTag, visionNote, cleanCap, senderName).filter { it.isNotBlank() }.joinToString(" "),
+                isVoiceNote = false,
+                category = "",
+                maxSkills = 2
+            )
+        } else emptyList()
+
+        return MediaAnalysisResult(
+            summaryTag = "Sticker:$kindTag",
+            visualClass = kindTag,
+            spokenTranscript = "",
+            visionNote = visionNote.ifBlank { "$kindTag (${metrics.toneDesc})" },
+            effectivePromptText = prompt,
+            matchedSkills = skills,
+            method = method,
+            beautyScore = 72,
+            moodTag = if (isAnimated) "expressive" else "visual"
         )
     }
 
@@ -461,18 +557,24 @@ object MediaAnalyzerEngine {
     }
 
     private fun describeImageWithGeminiVision(
-        geminiKeys: List<String>,
+        store: BotConfigStore,
+        slotKeys: List<Pair<Int, String>>,
         model: String,
         imageFile: File,
         mimeType: String,
         caption: String,
-        isStory: Boolean
+        isStory: Boolean,
+        isSticker: Boolean = false
     ): Pair<String, String> {
         val bytes = try { imageFile.readBytes() } catch (_: Exception) { return "" to "" }
         if (bytes.isEmpty() || bytes.size > MAX_GEMINI_VISION_BYTES) return "" to ""
         val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
         val prompt = buildString {
-            append(if (isStory) "Briefly describe this WhatsApp Story image in 1-2 short Bangla/English lines (key subject, mood, and any readable text)." else "Briefly describe this WhatsApp image in 1-2 short Bangla/English lines (subject, mood, and any key text/receipt amount).")
+            when {
+                isSticker -> append("Read this WhatsApp sticker in 1 short line: mention character/emoji expression, mood, and any embedded Bangla/English text.")
+                isStory -> append("Briefly describe this WhatsApp Story image in 1-2 short Bangla/English lines (key subject, mood, and any readable text).")
+                else -> append("Briefly describe this WhatsApp image in 1-2 short Bangla/English lines (subject, mood, and any key text/receipt amount).")
+            }
             if (caption.isNotBlank()) append(" Caption: $caption")
         }
         val payload = JSONObject().apply {
@@ -494,10 +596,11 @@ object MediaAnalyzerEngine {
             })
         }
 
-        for ((idx, rawKey) in geminiKeys.withIndex()) {
+        for ((slotNum, rawKey) in slotKeys) {
             val key = rawKey.trim()
             if (key.isEmpty()) continue
             var conn: HttpURLConnection? = null
+            val t0 = System.currentTimeMillis()
             try {
                 val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key")
                 conn = (url.openConnection() as HttpURLConnection).apply {
@@ -508,7 +611,9 @@ object MediaAnalyzerEngine {
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 }
                 conn.outputStream.use { it.write(payload.toString().toByteArray(StandardCharsets.UTF_8)) }
-                if (conn.responseCode in 200..299) {
+                val code = conn.responseCode
+                val latency = System.currentTimeMillis() - t0
+                if (code in 200..299) {
                     val body = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
                     val txt = JSONObject(body)
                         .optJSONArray("candidates")
@@ -519,9 +624,21 @@ object MediaAnalyzerEngine {
                         ?.optString("text", "")
                         ?.trim()
                         .orEmpty()
-                    if (txt.isNotBlank()) return txt to "gemini_vision_slot_${idx + 1}"
+                    if (txt.isNotBlank()) {
+                        store.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${latency}ms · Vision)", latency)
+                        return txt to "gemini_vision_slot_$slotNum"
+                    }
+                    store.recordApiSlotHealth("gemini_$slotNum", "FAIL", "Empty response ($model Vision)", latency)
+                } else {
+                    val errText = try {
+                        conn.errorStream?.let { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
+                    } catch (_: Exception) { "" }
+                    val friendly = AiBrainEngine.formatHttpFailureReason(code, errText, model)
+                    store.recordApiSlotHealth("gemini_$slotNum", "FAIL", friendly, latency)
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                val latency = System.currentTimeMillis() - t0
+                store.recordApiSlotHealth("gemini_$slotNum", "FAIL", "Network error: ${e.message ?: "Timeout"}", latency)
             } finally {
                 conn?.disconnect()
             }

@@ -215,7 +215,8 @@ object VoiceEngine {
                     geminiKeys = geminiKeys,
                     model = settings.geminiModel,
                     audioBytes = audioBytes,
-                    mimeType = audioMime
+                    mimeType = audioMime,
+                    store = store
                 )
                 if (gText.isNotBlank()) {
                     transcript = gText

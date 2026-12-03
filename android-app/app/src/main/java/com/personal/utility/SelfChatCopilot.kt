@@ -343,10 +343,11 @@ object SelfChatCopilot {
             } else {
                 store.getGroupFocusRule("GLOBAL")
             }
+            val apiSummary = store.buildCompactApiAlert(settings)
             return buildString {
                 appendLine("📊 *WaNexus 24/7 Live Status*")
                 appendLine("• Connection: *$statusLabel* | BD: *${BotConfigStore.formatBdTime(System.currentTimeMillis())}*")
-                appendLine("• Master Bot: *${if (settings.masterEnabled) "ON" else "OFF"}* | Zero-Token: *${if (settings.zeroTokenMode) "ON" else "OFF"}* | Smart Hybrid API: *${if (settings.smartHybridAgent) "ON" else "OFF"}*")
+                appendLine("• Bot Engine: *${if (settings.masterEnabled) "ACTIVE (Read-Only + Rules/Vault)" else "PAUSED"}* | AI API Replies: *${if (settings.zeroTokenMode) "PAUSED ⏸️" else "ACTIVE 🌐"}*")
                 appendLine("• Auto-Reply (DM): *${if (settings.autoReplyEnabled) "ON" else "OFF"}* | Cooldown: *${settings.dmCooldownSec}s*")
                 appendLine("• Group AI: *${if (settings.groupAiEnabled) "ON" else "OFF"}* (${settings.groupAiMode})")
                 appendLine("• Reactions: *${if (settings.reactionsEnabled) "ON" else "OFF"}* | Story Auto: *${if (settings.storyAutoEnabled) "ON" else "OFF"}* (Saved: *$storyCount*)")
@@ -362,8 +363,14 @@ object SelfChatCopilot {
                 appendLine("• Autonomous Memory: *${dbStats.instructionCount}* Rules | *${dbStats.customSettingCount}* Custom Settings | *${dbStats.pendingScheduleCount}* Pending Schedules | *${dbStats.vaultItemCount}* Vault Files")
                 appendLine("• Speech Engine: *${store.getSpeechConnectionSummary().take(120)}*")
                 appendLine("• Daily Replies: *$daily / ${settings.dailyLimit}*")
-                append("• Known Contacts: *${savedContacts.size}* | Contact Rules: *${policies.size}* | Badwords: *${store.getBadWords().size}*")
+                appendLine("• Known Contacts: *${savedContacts.size}* | Contact Rules: *${policies.size}* | Badwords: *${store.getBadWords().size}*")
+                append(apiSummary)
             }
+        }
+
+        // 3a00. API Keys & Health Diagnostics from Self-Chat
+        if (Regex("""^(?:api|apikeys?|api\s*health|key\s*status|এপিআই|কি\s*অবস্থা)$""", RegexOption.IGNORE_CASE).matches(lower)) {
+            return store.getAllApiDiagnostics(settings)
         }
 
         // 3a0. Google Speech Services status from Self-Chat
@@ -591,7 +598,7 @@ object SelfChatCopilot {
         // 4. Direct AI Question (.ai <question> / ai <question>)
         Regex("""^(?:ai|gemini)\s+(.+)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(cleanText)?.let { m ->
             val q = m.groupValues[1].trim()
-            return if (q.isBlank()) "Usage: *ai <your question>*" else AiBrainEngine.askDirectAi(settings, store.getGeminiKeys(), q)
+            return if (q.isBlank()) "Usage: *ai <your question>*" else AiBrainEngine.askDirectAi(settings, store.getGeminiKeys(), q, store = store)
         }
 
         // 5. List joined groups with #numbers
@@ -1125,22 +1132,22 @@ object SelfChatCopilot {
             Regex("""^(?:zerotoken|zero[\s-]?token|জিরো\s*টোকেন)\s*(?:on|enable|অন|চালু)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
                 val updated = settings.copy(zeroTokenMode = true)
                 store.saveSettings(updated); onSettingsChanged(updated)
-                return "⚡ *Zero-Token Base Mode ON!* (Smart Hybrid Agent এখন ${if (updated.smartHybridAgent) "ON — জটিল সেলফ-চ্যাট/টাস্কে API ব্যবহার করবে" else "OFF — কঠোরভাবে ০ টোকেনে চলবে"})"
+                return "⏸️ *AI API Replies PAUSED (Bot Read-Only Mode)!*\n• বট এখন শুধু ইনকামিং SMS/স্টিকার/ভয়েস/ছবি পড়বে, ভল্ট ও সেটিংস সামলাবে—নিজে বাইরে কোনো টেক্সট বা রিপ্লাই পাঠাবে না।"
             }
             Regex("""^(?:zerotoken|zero[\s-]?token|জিরো\s*টোকেন)\s*(?:off|disable|অফ|বন্ধ)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
                 val updated = settings.copy(zeroTokenMode = false)
                 store.saveSettings(updated); onSettingsChanged(updated)
-                return "🌐 *Zero-Token Mode OFF!* কনফিগার করা Gemini/OpenRouter API ব্যবহার করে চলবে।"
+                return "🌐 *AI API Replies ACTIVE!*\n• সক্রিয় Gemini/OpenRouter API Key থাকলে কেবল AI-ই কনভারসেশনাল রিপ্লাই পাঠাবে।\n${store.buildCompactApiAlert(updated)}"
             }
             Regex("""^(?:smarthybrid|hybrid\s*agent|স্মার্ট\s*হাইব্রিড)\s*(?:on|enable|অন|চালু)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
                 val updated = settings.copy(smartHybridAgent = true)
                 store.saveSettings(updated); onSettingsChanged(updated)
-                return "🧠 *Smart Hybrid Self-Chat & Task API ON!* সহজ কমান্ড ০ টোকেনে চলবে, আর জটিল কথা/প্ল্যানিংয়ে API Key থাকলে স্বয়ংক্রিয়ভাবে AI ব্যবহার হবে।"
+                return "✅ *Self-Chat Smart AI Planner ON!* (বাইরের রিপ্লাই সবসময় কেবল সক্রিয় AI API-ই পাঠায়)।"
             }
             Regex("""^(?:smarthybrid|hybrid\s*agent|স্মার্ট\s*হাইব্রিড)\s*(?:off|disable|অফ|বন্ধ)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
                 val updated = settings.copy(smartHybridAgent = false)
                 store.saveSettings(updated); onSettingsChanged(updated)
-                return "⚡ *Smart Hybrid API OFF!* Zero-Token ON থাকলে কঠোরভাবে ০ API টোকেনে চলবে।"
+                return "⏸️ *Self-Chat Planner Direct Rule Mode ON!* (বট কখনো বাইরে টেক্সট পাঠায় না)।"
             }
         }
 
@@ -1205,12 +1212,13 @@ object SelfChatCopilot {
             return universalResult
         }
 
-        // 14. Autonomous Conversational AI Co-Pilot + Planner (runs when Zero-Token OFF OR Smart Hybrid Agent ON with keys)
+        // 14. Autonomous Conversational AI Co-Pilot + Planner (ONLY runs when AI API is active and enabled keys exist)
         val currentSettings = store.loadSettings()
         val selfHistory = store.getExtendedTurns("SELF_COPILOT", 24)
-        if ((!currentSettings.zeroTokenMode || currentSettings.smartHybridAgent) && cleanText.isNotBlank()) {
+        if (!currentSettings.zeroTokenMode && cleanText.isNotBlank()) {
             val geminiKeys = store.getGeminiKeys()
-            if (geminiKeys.isNotEmpty() || currentSettings.openRouterKey.isNotBlank()) {
+            val activeOrKey = store.getActiveOpenRouterKey()
+            if (geminiKeys.isNotEmpty() || activeOrKey.isNotBlank()) {
                 val groupsOverview = store.buildGroupModerationOverview(groupSummaries, currentSettings)
                 val contactsSummary = store.getAllUnifiedContacts(true).takeLast(30).joinToString("; ") {
                     "${it.name} (+${it.phoneKey})"
@@ -1257,7 +1265,8 @@ object SelfChatCopilot {
                     instructionsSummary = instructionsSummary,
                     customSettingsSummary = customSettingsSummary,
                     schedulesSummary = schedulesSummary,
-                    vaultSummary = vaultSummary
+                    vaultSummary = vaultSummary,
+                    store = store
                 )
                 if (plan != null) {
                     val executedSummary = executeAiActionPlan(plan, store, groups, contextChatJid, context, onSettingsChanged)
@@ -1393,11 +1402,13 @@ object SelfChatCopilot {
                             desiredStyle = clauseStyle,
                             starterHint = clauseStarter,
                             honorific = prof?.honorific.orEmpty(),
-                            customNickname = prof?.customNickname.orEmpty()
+                            customNickname = prof?.customNickname.orEmpty(),
+                            store = store
                         )
                         if (clauseStyle.isNotBlank()) {
                             store.upsertContactPolicy(canonJid, rName, clauseStyle, clause.take(160))
                         }
+                        if (msgBody.isBlank()) continue
                         store.clearTakeoverFor(canonJid)
                         Wabridge.sendPresence(canonJid, true)
                         Thread.sleep(650L)
@@ -1411,7 +1422,11 @@ object SelfChatCopilot {
                 }
                 val updated = settings.copy(masterEnabled = true, autoReplyEnabled = true)
                 store.saveSettings(updated); onSettingsChanged(updated)
-                logs.add("✅ *সবাইকে নক করা সম্পন্ন:* মোট *$sent/${recipients.take(20).size}* জনকে মেসেজ পাঠানো হয়েছে${if (clauseStyle.isNotBlank()) " (মোড: *$clauseStyle*)" else ""}।")
+                if (sent == 0) {
+                    logs.add("⚠️ *সবাইকে নক করা যায়নি:* AI API বন্ধ/অকার্যকর আছে (বট নিজে কোনো টেক্সট পাঠায় না)। কোটেশনে টেক্সট দিন অথবা API Key চালু করুন।\n${store.buildCompactApiAlert(updated)}")
+                } else {
+                    logs.add("✅ *সবাইকে নক করা সম্পন্ন:* মোট *$sent/${recipients.take(20).size}* জনকে মেসেজ পাঠানো হয়েছে${if (clauseStyle.isNotBlank()) " (মোড: *$clauseStyle*)" else ""}।")
+                }
                 continue
             }
 
@@ -1530,20 +1545,25 @@ object SelfChatCopilot {
                                 desiredStyle = clauseStyle,
                                 starterHint = clauseStarter,
                                 honorific = prof?.honorific.orEmpty(),
-                                customNickname = prof?.customNickname.orEmpty()
+                                customNickname = prof?.customNickname.orEmpty(),
+                                store = store
                             )
                         }
-                        try {
-                            Wabridge.sendPresence(targetJid, true)
-                            Thread.sleep(600L)
-                            Wabridge.sendText(targetJid, finalMsg, "", "", "", "")
-                            Wabridge.sendPresence(targetJid, false)
-                            store.appendOwnerTurn(targetJid, finalMsg)
-                            store.incrementDailyReplyCount()
-                            ctx.alreadyMessagedTarget = true
-                            logs.add("📩 *$resolvedName*-কে পাঠানো হয়েছে: \"$finalMsg\"")
-                        } catch (e: Exception) {
-                            logs.add("⚠️ মেসেজ পাঠানো যায়নি (WhatsApp কানেকশন দেখুন): ${e.message}")
+                        if (finalMsg.isBlank()) {
+                            logs.add("⚠️ *$resolvedName*-কে মেসেজ পাঠানো যায়নি—AI API বন্ধ বা ব্যর্থ (বট নিজে কোনো টেক্সট পাঠায় না)।\n${store.buildCompactApiAlert(settings)}")
+                        } else {
+                            try {
+                                Wabridge.sendPresence(targetJid, true)
+                                Thread.sleep(600L)
+                                Wabridge.sendText(targetJid, finalMsg, "", "", "", "")
+                                Wabridge.sendPresence(targetJid, false)
+                                store.appendOwnerTurn(targetJid, finalMsg)
+                                store.incrementDailyReplyCount()
+                                ctx.alreadyMessagedTarget = true
+                                logs.add("📩 *$resolvedName*-কে পাঠানো হয়েছে: \"$finalMsg\"")
+                            } catch (e: Exception) {
+                                logs.add("⚠️ মেসেজ পাঠানো যায়নি (WhatsApp কানেকশন দেখুন): ${e.message}")
+                            }
                         }
                     }
                     val updated = settings.copy(masterEnabled = true, autoReplyEnabled = true)
@@ -1791,6 +1811,11 @@ object SelfChatCopilot {
             "zerotokenmode", "zerotoken" -> saveAndNotify(cur.copy(zeroTokenMode = boolVal), "zeroTokenMode")
             "smarthybridagent", "smarthybrid", "hybridagent" -> saveAndNotify(cur.copy(smartHybridAgent = boolVal), "smartHybridAgent")
             "selfchatenabled", "selfchat" -> saveAndNotify(cur.copy(selfChatEnabled = boolVal), "selfChatEnabled")
+            "geminikey1enabled", "gemini1" -> saveAndNotify(cur.copy(geminiKey1Enabled = boolVal), "geminiKey1Enabled")
+            "geminikey2enabled", "gemini2" -> saveAndNotify(cur.copy(geminiKey2Enabled = boolVal), "geminiKey2Enabled")
+            "geminikey3enabled", "gemini3" -> saveAndNotify(cur.copy(geminiKey3Enabled = boolVal), "geminiKey3Enabled")
+            "geminikey4enabled", "gemini4" -> saveAndNotify(cur.copy(geminiKey4Enabled = boolVal), "geminiKey4Enabled")
+            "openrouterenabled", "openrouter" -> saveAndNotify(cur.copy(openRouterEnabled = boolVal), "openRouterEnabled")
             "ownername" -> saveAndNotify(cur.copy(ownerName = vTrim.ifEmpty { "Sir" }), "ownerName")
             "ownerbio" -> saveAndNotify(cur.copy(ownerBio = vTrim), "ownerBio")
             "ownerboundaries" -> saveAndNotify(cur.copy(ownerBoundaries = vTrim), "ownerBoundaries")
@@ -2063,19 +2088,24 @@ object SelfChatCopilot {
                                 starterHint = starter,
                                 honorific = honorific.ifBlank { prof?.honorific.orEmpty() },
                                 customNickname = nickname.ifBlank { prof?.customNickname.orEmpty() },
-                                dynamicDirectives = directives
+                                dynamicDirectives = directives,
+                                store = store
                             )
                         }
-                        try {
-                            Wabridge.sendPresence(jid, true)
-                            Thread.sleep(550L)
-                            Wabridge.sendText(jid, outMsg, "", "", "", "")
-                            Wabridge.sendPresence(jid, false)
-                            store.appendOwnerTurn(jid, outMsg)
-                            store.incrementDailyReplyCount()
-                            results.add("📩 *$targetLabel*-কে পাঠানো হয়েছে: \"$outMsg\"")
-                        } catch (e: Exception) {
-                            results.add("⚠️ মেসেজ পাঠানো যায়নি: ${e.message}")
+                        if (outMsg.isBlank()) {
+                            results.add("⚠️ *$targetLabel*-কে পাঠানো যায়নি—AI API বন্ধ বা ব্যর্থ (বট নিজে কোনো মেসেজ পাঠায় না)।\n${store.buildCompactApiAlert(settings)}")
+                        } else {
+                            try {
+                                Wabridge.sendPresence(jid, true)
+                                Thread.sleep(550L)
+                                Wabridge.sendText(jid, outMsg, "", "", "", "")
+                                Wabridge.sendPresence(jid, false)
+                                store.appendOwnerTurn(jid, outMsg)
+                                store.incrementDailyReplyCount()
+                                results.add("📩 *$targetLabel*-কে পাঠানো হয়েছে: \"$outMsg\"")
+                            } catch (e: Exception) {
+                                results.add("⚠️ মেসেজ পাঠানো যায়নি: ${e.message}")
+                            }
                         }
                     }
                 }
@@ -2091,8 +2121,12 @@ object SelfChatCopilot {
                     if (matchedStory == null) {
                         results.add("⚠️ এই নামে/আইডিতে কোনো সাম্প্রতিক স্ট্যাটাস/স্টোরি পাওয়া যায়নি।")
                     } else {
-                        val outReply = msg.ifBlank { matchedStory.suggestedReply }.ifBlank { "অসাধারণ স্ট্যাটাস! ✨" }
-                        results.add(sendStoryReplyAction(matchedStory, outReply, store))
+                        val outReply = msg.ifBlank { matchedStory.suggestedReply }.trim()
+                        if (outReply.isBlank()) {
+                            results.add("⚠️ *${matchedStory.senderName}*-এর স্ট্যাটাসে পাঠানোর মতো AI সাজেস্টেড রিপ্লাই নেই। সরাসরি রিপ্লাই টেক্সট লিখুন অথবা AI API চালু রাখুন।")
+                        } else {
+                            results.add(sendStoryReplyAction(matchedStory, outReply, store))
+                        }
                     }
                 }
                 "knock_all" -> {
@@ -2106,8 +2140,9 @@ object SelfChatCopilot {
                     for ((rawJid, rName) in list.take(20)) {
                         val jid = BotConfigStore.resolveCanonicalJidSafe(rawJid)
                         val outMsg = msg.ifBlank {
-                            AiBrainEngine.generateStarterMessage(settings, geminiKeys, rName, rule, style, starter, dynamicDirectives = store.buildDynamicAgentDirectivesForChat(jid, ""))
+                            AiBrainEngine.generateStarterMessage(settings, geminiKeys, rName, rule, style, starter, dynamicDirectives = store.buildDynamicAgentDirectivesForChat(jid, ""), store = store)
                         }
+                        if (outMsg.isBlank()) continue
                         try {
                             if (style.isNotBlank()) store.upsertContactPolicy(jid, rName, style, rule)
                             store.clearTakeoverFor(jid)
@@ -2118,7 +2153,11 @@ object SelfChatCopilot {
                             Thread.sleep(500L)
                         } catch (_: Exception) {}
                     }
-                    results.add("✅ মোট *$sent* জনকে নক করা হয়েছে।")
+                    if (sent == 0) {
+                        results.add("⚠️ কাউকেই নক করা যায়নি—AI API বন্ধ/ব্যর্থ (বট নিজে কোনো টেক্সট পাঠায় না)।\n${store.buildCompactApiAlert(settings)}")
+                    } else {
+                        results.add("✅ মোট *$sent* জনকে নক করা হয়েছে।")
+                    }
                 }
                 "set_contact_rule", "set_honorific" -> {
                     val savedMatch = if (phone.isBlank() && name.isNotBlank()) store.findContactByNameOrPhone(name) else null
@@ -2420,7 +2459,10 @@ object SelfChatCopilot {
                     .replace(Regex("""\s{2,}"""), " ")
                     .trim(' ', ':', '-', ',', '।', '.')
             }
-            val finalReply = if (stripped.length >= 2) stripped else target.suggestedReply.ifBlank { "অসাধারণ স্ট্যাটাস! ✨" }
+            val finalReply = if (stripped.length >= 2) stripped else target.suggestedReply.trim()
+            if (finalReply.isBlank()) {
+                return "⚠️ *${target.senderName}*-এর স্ট্যাটাসে পাঠানোর মতো AI সাজেস্টেড রিপ্লাই নেই। সরাসরি রিপ্লাই টেক্সট লিখে পাঠান (যেমন: _#1 স্টোরিতে \"দারুণ ছবি\" রিপ্লাই দাও_)।"
+            }
             return sendStoryReplyAction(target, finalReply, store)
         }
 
@@ -2492,7 +2534,7 @@ object SelfChatCopilot {
         selfHistory: List<ChatTurn>
     ): String {
         val prevAssistantMsg = selfHistory.lastOrNull { it.role == "assistant" }?.text.orEmpty()
-        val modeLabel = if (settings.zeroTokenMode && !settings.smartHybridAgent) "⚡ 0-Token Offline Co-Pilot" else "🤖 WaNexus Co-Pilot"
+        val modeLabel = if (settings.zeroTokenMode) "🔒 Bot Read-Only (AI Paused)" else "🤖 Bot + AI API Co-Pilot"
 
         // 0. Capability Honesty Check (never fake unsupported calls, SMS, OS hacks)
         if (Regex("""(?:ফোন\s*কল|ভয়েস\s*কল|ভিডিও\s*কল|অডিও\s*কল|কল\s*দাও|কল\s*করো|\bcall\s+(?:him|her|them|now)\b|জিএসএম\s*এসএমএস|send\s*sms)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
@@ -2577,7 +2619,10 @@ object SelfChatCopilot {
             }
             val matched = findStoryByQuery(cleanText, stories)
             if (matched != null && Regex("""(?:রিপ্লাই|পাঠা|দাও|send)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-                val reply = matched.suggestedReply.ifBlank { "দারুণ স্ট্যাটাস! ✨" }
+                val reply = matched.suggestedReply.trim()
+                if (reply.isBlank()) {
+                    return "⚠️ *${matched.senderName}*-এর স্ট্যাটাসের জন্য কোনো AI সাজেস্টেড রিপ্লাই নেই—বট নিজে থেকে কোনো স্টোরি রিপ্লাই পাঠায় না। সরাসরি কোটেশনে টেক্সট দিয়ে রিপ্লাই লিখুন।"
+                }
                 return sendStoryReplyAction(matched, reply, store)
             }
         }
@@ -2605,19 +2650,19 @@ object SelfChatCopilot {
         // 4. Pros / Cons / Comparison / Strategy advice
         if (Regex("""(?:ভালো\s*মন্দ|সুবিধা\s*অসুবিধা|পার্থক্য|কোনটা\s*ভালো|pros|cons|কেন\s*(?:ব্যবহার|চালু|বন্ধ)|পরামর্শ|মতামত|বুঝিয়ে\s*বল|কিভাবে\s*কাজ)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
             return when {
-                Regex("""(?:জিরো\s*টোকেন|zero|api|এপিআই|টোকেন|হাইব্রিড|hybrid)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ->
-                    "⚖️ *Smart Hybrid vs Strict Zero-Token Mode:*\n" +
-                        "• *Smart Hybrid Agent (Default ON):* সহজ কমান্ড ও সাধারণ মেসেজে ০ API টোকেন খরচ করে, আর জটিল বাংলা ইনস্ট্রাকশন, শিডিউল বা গভীর আলোচনায় Gemini/OpenRouter Key থাকলে স্বয়ংক্রিয়ভাবে AI ব্যবহার করে।\n" +
-                        "• *Strict Zero-Token (Hybrid OFF):* একদম কোনো অবস্থাতেই বাইরের AI API ব্যবহার করে না—পুরোপুরি অফলাইন।"
+                Regex("""(?:জিরো\s*টোকেন|zero|api|এপিআই|টোকেন|বট|হাইব্রিড|hybrid)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ->
+                    "⚖️ *Bot Read-Only বনাম AI API-Only Reply সিস্টেম:*\n" +
+                        "• *বটের কাজ (Read-Only + Control):* সব SMS, স্টিকার, ছবি, ভয়েস নোট পড়া, ভল্ট/মেমোরি ও ডায়ালেক্ট শেখা এবং আপনার সব সেটিংস, শিডিউল ও গ্রুপ রুল পরিচালনা করা।\n" +
+                        "• *AI-এর কাজ (External Reply):* বাইরের কোনো মানুষ বা গ্রুপে রিপ্লাই/রিয়্যাকশন কেবল সক্রিয় Gemini/OpenRouter AI API-ই পাঠায়। API বন্ধ বা ব্যর্থ থাকলে বাইরে কোনো রিপ্লাই যায় না।"
                 Regex("""(?:লিংক|স্টিকার|delete|warn|kick|মডারেশন)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ->
                     "⚖️ *গ্রুপ মডারেশনের ৩টি মোডের সুবিধা-অসুবিধা:*\n" +
                         "• *DELETE Mode:* শুধু স্প্যাম লিংক/স্টিকার নীরবে মুছে দেয়—সবচেয়ে পরিচ্ছন্ন।\n" +
                         "• *WARN Mode:* সতর্কবার্তা দিয়ে ৩ বার ভুল হলে রিমুভ করে।\n" +
                         "• *KICK Mode:* তাৎক্ষণিক মুছে কিক করে।"
                 else ->
-                    "💡 *আপনার প্রশ্নের বাস্তব বিশ্লেষণ:*\n" +
-                        "• অ্যাপে এখন লোকাল SQLite মেমোরি, পারসিসটেন্ট ফাইল ভল্ট, BD সময়ভিত্তিক শিডিউলার এবং ডায়নামিক কাস্টম ইনস্ট্রাকশন ইঞ্জিন সক্রিয় আছে।\n" +
-                        "• জটিল বাংলা কথায় AI বুদ্ধিমত্তার জন্য অ্যাপে অন্তত ১টি Gemini/OpenRouter Key সেভ করে *Smart Hybrid* চালু রাখাই সবচেয়ে কার্যকর।"
+                    "💡 *বর্তমান সিস্টেমের বাস্তব তথ্য:*\n" +
+                        "• বট লোকাল SQLite মেমোরি, পারসিসটেন্ট ফাইল/স্টিকার ভল্ট, BD সময়ভিত্তিক শিডিউলার এবং সেটিংস-রুলস নিয়ন্ত্রণ করে।\n" +
+                        "• বাইরের চ্যাটে AI রিপ্লাইয়ের জন্য অন্তত ১টি Gemini বা OpenRouter Key চালু রাখুন।"
             }
         }
 
@@ -2644,19 +2689,13 @@ object SelfChatCopilot {
             }
         }
 
-        // 7. General friendly conversational response
+        // 7. Self-Chat Bot Command Console Status (No fabricated AI conversation)
         val dbStats = store.getDbStats()
-        val apiHint = if (settings.zeroTokenMode && !settings.smartHybridAgent) {
-            "এখন *Strict Zero-Token Mode* চালু আছে; *smarthybrid on* বা *zerotoken off* লিখলে এবং API Key থাকলে মুক্ত বাংলা কথায় সম্পূর্ণ AI ব্যবহার হবে।"
-        } else if (store.getGeminiKeys().isEmpty() && settings.openRouterKey.isBlank()) {
-            "মুক্ত বাংলা আলোচনা, বুদ্ধিমান শিডিউল ও কাস্টম রুল বোঝার জন্য অ্যাপে অন্তত ১টি Gemini বা OpenRouter Key যোগ করুন।"
-        } else {
-            "API কানেকশন এই মুহূর্তে সাড়া দেয়নি, তাই অফলাইন স্মার্ট কো-পাইলট থেকে উত্তর দিচ্ছি।"
-        }
-        return "💬 বুঝতে পেরেছি! ($modeLabel)\n" +
-            "• বর্তমানে *${groupSummaries.size}*টি গ্রুপ, *${dbStats.instructionCount}*টি কাস্টম রুল, *${dbStats.pendingScheduleCount}*টি পেন্ডিং শিডিউল এবং *${dbStats.vaultItemCount}*টি ভল্ট ফাইল সংরক্ষিত আছে।\n" +
-            "• আপনি সাধারণ বাংলায় বললেই আমি সেটিংস বদলাতে, নতুন নিয়ম মনে রাখতে, নির্ধারিত সময়ে মেসেজ শিডিউল করতে বা আগের ফাইল খুঁজে দিতে পারবো।\n" +
-            "ℹ️ $apiHint"
+        val apiDiag = store.buildCompactApiAlert(settings)
+        return "🤖 *Bot Read-Only + Settings Console* ($modeLabel)\n" +
+            "• বর্তমানে *${groupSummaries.size}*টি গ্রুপ, *${dbStats.instructionCount}*টি রুল, *${dbStats.pendingScheduleCount}*টি শিডিউল এবং *${dbStats.vaultItemCount}*টি ভল্ট আইটেম (SMS/স্টিকার/মিডিয়া) সংরক্ষিত আছে।\n" +
+            "• আমি আপনার সেটিংস, রুল, শিডিউল, ভল্ট এবং API কী নিয়ন্ত্রণ করতে পারি (কমান্ড তালিকা দেখতে লিখুন: *help* বা *apikeys*)।\n" +
+            "• $apiDiag"
     }
 
     private fun fetchJoinedGroupsWithCount(): List<Triple<String, String, Int>> {
@@ -2678,22 +2717,23 @@ object SelfChatCopilot {
     fun buildFullEnglishCommandList(settings: BotSettings, store: BotConfigStore, statusLabel: String): String {
         val st = store.getDbStats()
         return """
-🤖 *WaNexus Autonomous Co-Pilot Commands*
+🤖 *WaNexus Bot & AI Control Console*
 Status: *$statusLabel* | Replies Today: *${store.getDailyReplyCount()}/${settings.dailyLimit}*
-Mode: *${if (!settings.zeroTokenMode) "🌐 Full AI API" else if (settings.smartHybridAgent) "🧠 Smart Hybrid (Auto-API on Complex)" else "⚡ Strict 0-Token Offline"}*
+Mode: *${if (settings.zeroTokenMode) "🔒 Bot Read-Only (AI Paused)" else "🌐 AI API Replies Active"}*
+${store.buildCompactApiAlert(settings)}
 
-🌟 *0. AUTONOMOUS NATURAL AGENT (বাংলা / English)*
-• সাধারণ বাংলায় যেকোনো সেটিংস পরিবর্তন বা নতুন নিয়ম/ইনস্ট্রাকশন সেট করতে বলুন—এজেন্ট স্থায়ীভাবে সেভ রাখবে!
-• নির্দিষ্ট সময়ে অটো-মেসেজ পাঠাতে বলুন (যেমন: _"৩০ মিনিট পর রাহুলকে কাজের আপডেট পাঠাও"_ বা _"রাত ১২টায় ...-কে শুভেচ্ছা পাঠাও"_)
-• সেলফ-চ্যাটে পাঠানো নোট, ছবি, ভিডিও, ভয়েস, ডকুমেন্ট (.pdf/.txt/.json) স্থায়ীভাবে ভল্টে সেভ থাকে এবং জিজ্ঞেস করলেই খুঁজে দেয়।
-• যা বর্তমান অ্যাপে নেই (যেমন ভয়েস/ভিডিও কল বা ফোন SMS), এজেন্ট তা ভান না করে সত্যভাবে জানাবে।
+🌟 *0. AUTONOMOUS AGENT (Bot Control + AI Chat)*
+• সাধারণ বাংলায় যেকোনো সেটিংস পরিবর্তন বা নতুন নিয়ম/ইনস্ট্রাকশন সেট করতে বলুন—বট স্থায়ীভাবে সেভ রাখবে!
+• বট সব ইনকামিং SMS, স্টিকার (.webp), ছবি, ভিডিও, ডকুমেন্ট ও ভয়েস নোট পড়ে ভল্টে সংরক্ষণ করে; বাইরের রিপ্লাই কেবল সক্রিয় AI API থাকলে যায়।
+• নির্দিষ্ট সময়ে অটো-মেসেজ পাঠাতে বলুন (যেমন: _"৩০ মিনিট পর ...কে আপডেট পাঠাও"_ বা _"রাত ১২টায় ...কে শুভেচ্ছা পাঠাও"_)।
 
 📌 *1. SELF-CHAT QUICK COMMANDS (With or without `.`)*
-• *status* / *stats* -> Live bot, BD time, rules, schedules & vault summary
+• *status* / *apikeys* / *stats* -> Live bot, API key health & error details
 • *instructions* / *delrule <#id>* / *rule on|off <#id>* -> Custom agent rules & settings
+• *gemini1 on|off* .. *gemini4 on|off* / *openrouter on|off* -> Enable/disable API slots
 • *schedules* / *cancel schedule <#id>* -> Scheduled messages & exact BD alarms
-• *vault [query]* -> Search permanently archived files, notes & conversations
-• *smarthybrid on|off* / *zerotoken on|off* -> Hybrid Auto-API vs Strict 0-Token
+• *vault [query]* -> Search archived stickers, files, notes & conversations
+• *zerotoken on|off* -> Pause AI API Replies (Bot Read-Only) vs Active AI Replies
 • *stories* / *#1 স্টোরিতে "..." রিপ্লাই দাও* -> Review & reply WhatsApp Statuses
 • *groups* / *contacts* / *policies* / *profiles* / *notes* / *speech*
 • *bot on|off* | *autoreply on|off* | *groupai on|off|mode* | *react on|off* | *story on|off*

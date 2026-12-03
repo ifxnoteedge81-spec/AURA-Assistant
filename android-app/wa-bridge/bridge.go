@@ -310,6 +310,27 @@ func tryDownloadIncomingMedia(cli *whatsmeow.Client, raw *waE2E.Message, msgID s
 				}
 			}
 		}
+	} else if stk := msg.GetStickerMessage(); stk != nil {
+		dlTarget = stk
+		out.MediaMime = stk.GetMimetype()
+		if out.MediaMime == "" {
+			out.MediaMime = "image/webp"
+		}
+		out.MediaWidth = stk.GetWidth()
+		out.MediaHeight = stk.GetHeight()
+		switch {
+		case stk.GetIsAnimated() && stk.GetIsAvatar():
+			out.FileName = "animated_avatar_sticker"
+		case stk.GetIsAnimated():
+			out.FileName = "animated_sticker"
+		case stk.GetIsAvatar():
+			out.FileName = "avatar_sticker"
+		default:
+			out.FileName = "static_sticker"
+		}
+		fileLen = stk.GetFileLength()
+		maxBytes = 2 * 1024 * 1024
+		defExt = ".webp"
 	}
 
 	if dlTarget == nil {
@@ -844,7 +865,7 @@ func handleWhatsAppEvent(rawEvt any) {
 		}
 
 		shouldDownloadMedia := (!evt.Info.IsFromMe || isSelfChat) &&
-			(mediaKind == "audio" || mediaKind == "image" || mediaKind == "video" || mediaKind == "gif" || mediaKind == "document")
+			(mediaKind == "audio" || mediaKind == "image" || mediaKind == "video" || mediaKind == "gif" || mediaKind == "document" || mediaKind == "sticker")
 		if shouldDownloadMedia {
 			go func(c *whatsmeow.Client, m *waE2E.Message, id string, st bool) {
 				dm := tryDownloadIncomingMedia(c, m, id, st)

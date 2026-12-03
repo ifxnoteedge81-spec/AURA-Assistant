@@ -44,6 +44,15 @@ data class GroupFocusRule(
     val preferredTone: String
 )
 
+data class ApiSlotHealth(
+    val slotId: String,
+    val label: String,
+    val state: String, // OK, FAIL, DISABLED, EMPTY, UNTESTED
+    val message: String,
+    val checkedAtMs: Long,
+    val latencyMs: Long
+)
+
 data class BotSettings(
     val masterEnabled: Boolean = true,
     val phoneNumber: String = "",
@@ -51,8 +60,13 @@ data class BotSettings(
     val geminiKey2: String = "",
     val geminiKey3: String = "",
     val geminiKey4: String = "",
+    val geminiKey1Enabled: Boolean = true,
+    val geminiKey2Enabled: Boolean = true,
+    val geminiKey3Enabled: Boolean = true,
+    val geminiKey4Enabled: Boolean = true,
     val geminiKeysRaw: String = "",
     val openRouterKey: String = "",
+    val openRouterEnabled: Boolean = true,
     val geminiModel: String = "gemini-2.5-flash",
     val assistantTone: String = "witty_flirty",
     val groupAiMode: String = "smart_blend",
@@ -96,7 +110,7 @@ data class BotSettings(
     val voiceCloneVoiceId: String = "",
     val voiceSamplePath: String = "",
     val voiceSampleName: String = "",
-    val zeroTokenMode: Boolean = true,
+    val zeroTokenMode: Boolean = false,
     val smartHybridAgent: Boolean = true
 )
 
@@ -108,6 +122,7 @@ class BotConfigStore(context: Context) {
 
     init {
         migrateLegacyPrefsToSqliteOnce()
+        migrateApiKeysAndModeOnce()
     }
 
     private fun migrateLegacyPrefsToSqliteOnce() {
@@ -190,12 +205,74 @@ class BotConfigStore(context: Context) {
         }
     }
 
+    private fun migrateApiKeysAndModeOnce() {
+        synchronized(lock) {
+            try {
+                val ed = prefs.edit()
+                var changed = false
+
+                val rawLegacy = (prefs.getString("geminiKeysRaw", "") ?: "").trim()
+                val storedK1 = (prefs.getString("geminiKey1", "") ?: "").trim()
+                val storedK2 = (prefs.getString("geminiKey2", "") ?: "").trim()
+                val storedK3 = (prefs.getString("geminiKey3", "") ?: "").trim()
+                val storedK4 = (prefs.getString("geminiKey4", "") ?: "").trim()
+                val storedOr = (prefs.getString("openRouterKey", "") ?: "").trim()
+
+                var p1 = ApiKeyCrypto.decrypt(appCtx, storedK1)
+                var p2 = ApiKeyCrypto.decrypt(appCtx, storedK2)
+                var p3 = ApiKeyCrypto.decrypt(appCtx, storedK3)
+                var p4 = ApiKeyCrypto.decrypt(appCtx, storedK4)
+                val pOr = ApiKeyCrypto.decrypt(appCtx, storedOr)
+
+                if (p1.isBlank() && p2.isBlank() && p3.isBlank() && p4.isBlank() && rawLegacy.isNotBlank()) {
+                    val split = rawLegacy.split(',', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }
+                    p1 = split.getOrElse(0) { "" }
+                    p2 = split.getOrElse(1) { "" }
+                    p3 = split.getOrElse(2) { "" }
+                    p4 = split.getOrElse(3) { "" }
+                }
+
+                fun syncEnc(prefKey: String, existingStored: String, plain: String) {
+                    if (plain.isNotBlank() && !ApiKeyCrypto.isEncrypted(existingStored)) {
+                        ed.putString(prefKey, ApiKeyCrypto.encrypt(appCtx, plain))
+                        changed = true
+                    }
+                }
+                syncEnc("geminiKey1", storedK1, p1)
+                syncEnc("geminiKey2", storedK2, p2)
+                syncEnc("geminiKey3", storedK3, p3)
+                syncEnc("geminiKey4", storedK4, p4)
+                syncEnc("openRouterKey", storedOr, pOr)
+
+                if (prefs.contains("geminiKeysRaw")) {
+                    ed.remove("geminiKeysRaw")
+                    changed = true
+                }
+
+                if (!prefs.getBoolean("ai_only_mode_migrated_v1", false)) {
+                    ed.putBoolean("zeroTokenMode", false)
+                    ed.putBoolean("ai_only_mode_migrated_v1", true)
+                    changed = true
+                }
+
+                if (changed) ed.apply()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun decryptStoredKey(raw: String?): String {
+        val clean = raw?.trim().orEmpty()
+        if (clean.isEmpty() || ApiKeyCrypto.isMaskedPlaceholder(clean)) return ""
+        return ApiKeyCrypto.decrypt(appCtx, clean)
+    }
+
     fun loadSettings(): BotSettings = synchronized(lock) {
         val rawLegacy = prefs.getString("geminiKeysRaw", "") ?: ""
-        var k1 = prefs.getString("geminiKey1", "") ?: ""
-        var k2 = prefs.getString("geminiKey2", "") ?: ""
-        var k3 = prefs.getString("geminiKey3", "") ?: ""
-        var k4 = prefs.getString("geminiKey4", "") ?: ""
+        var k1 = decryptStoredKey(prefs.getString("geminiKey1", ""))
+        var k2 = decryptStoredKey(prefs.getString("geminiKey2", ""))
+        var k3 = decryptStoredKey(prefs.getString("geminiKey3", ""))
+        var k4 = decryptStoredKey(prefs.getString("geminiKey4", ""))
         if (k1.isBlank() && k2.isBlank() && k3.isBlank() && k4.isBlank() && rawLegacy.isNotBlank()) {
             val split = rawLegacy.split(',', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }
             k1 = split.getOrElse(0) { "" }
@@ -203,7 +280,7 @@ class BotConfigStore(context: Context) {
             k3 = split.getOrElse(2) { "" }
             k4 = split.getOrElse(3) { "" }
         }
-        val mergedRaw = listOf(k1, k2, k3, k4).filter { it.isNotBlank() }.joinToString(",")
+        val orKey = decryptStoredKey(prefs.getString("openRouterKey", ""))
         val savedRepo = prefs.getString("githubRepo", "")?.trim().orEmpty()
 
         BotSettings(
@@ -213,8 +290,13 @@ class BotConfigStore(context: Context) {
             geminiKey2 = k2,
             geminiKey3 = k3,
             geminiKey4 = k4,
-            geminiKeysRaw = mergedRaw.ifEmpty { rawLegacy },
-            openRouterKey = prefs.getString("openRouterKey", "") ?: "",
+            geminiKey1Enabled = prefs.getBoolean("geminiKey1Enabled", true),
+            geminiKey2Enabled = prefs.getBoolean("geminiKey2Enabled", true),
+            geminiKey3Enabled = prefs.getBoolean("geminiKey3Enabled", true),
+            geminiKey4Enabled = prefs.getBoolean("geminiKey4Enabled", true),
+            geminiKeysRaw = "",
+            openRouterKey = orKey,
+            openRouterEnabled = prefs.getBoolean("openRouterEnabled", true),
             geminiModel = prefs.getString("geminiModel", "gemini-2.5-flash") ?: "gemini-2.5-flash",
             assistantTone = prefs.getString("assistantTone", "witty_flirty") ?: "witty_flirty",
             groupAiMode = prefs.getString("groupAiMode", "smart_blend") ?: "smart_blend",
@@ -254,26 +336,45 @@ class BotConfigStore(context: Context) {
             voiceCloneVoiceId = prefs.getString("voiceCloneVoiceId", "") ?: "",
             voiceSamplePath = prefs.getString("voiceSamplePath", "") ?: "",
             voiceSampleName = prefs.getString("voiceSampleName", "") ?: "",
-            zeroTokenMode = prefs.getBoolean("zeroTokenMode", true),
+            zeroTokenMode = prefs.getBoolean("zeroTokenMode", false),
             smartHybridAgent = prefs.getBoolean("smartHybridAgent", true)
         )
     }
 
     fun saveSettings(s: BotSettings) = synchronized(lock) {
-        val k1 = s.geminiKey1.trim()
-        val k2 = s.geminiKey2.trim()
-        val k3 = s.geminiKey3.trim()
-        val k4 = s.geminiKey4.trim()
-        val mergedRaw = listOf(k1, k2, k3, k4).filter { it.isNotEmpty() }.joinToString(",")
-        prefs.edit()
+        val prevK1 = decryptStoredKey(prefs.getString("geminiKey1", ""))
+        val prevK2 = decryptStoredKey(prefs.getString("geminiKey2", ""))
+        val prevK3 = decryptStoredKey(prefs.getString("geminiKey3", ""))
+        val prevK4 = decryptStoredKey(prefs.getString("geminiKey4", ""))
+        val prevOr = decryptStoredKey(prefs.getString("openRouterKey", ""))
+
+        val k1 = s.geminiKey1.trim().let { if (ApiKeyCrypto.isMaskedPlaceholder(it)) prevK1 else ApiKeyCrypto.decrypt(appCtx, it) }
+        val k2 = s.geminiKey2.trim().let { if (ApiKeyCrypto.isMaskedPlaceholder(it)) prevK2 else ApiKeyCrypto.decrypt(appCtx, it) }
+        val k3 = s.geminiKey3.trim().let { if (ApiKeyCrypto.isMaskedPlaceholder(it)) prevK3 else ApiKeyCrypto.decrypt(appCtx, it) }
+        val k4 = s.geminiKey4.trim().let { if (ApiKeyCrypto.isMaskedPlaceholder(it)) prevK4 else ApiKeyCrypto.decrypt(appCtx, it) }
+        val orKey = s.openRouterKey.trim().let { if (ApiKeyCrypto.isMaskedPlaceholder(it)) prevOr else ApiKeyCrypto.decrypt(appCtx, it) }
+
+        val ed = prefs.edit()
+        if (k1 != prevK1) ed.remove("api_health_gemini_1")
+        if (k2 != prevK2) ed.remove("api_health_gemini_2")
+        if (k3 != prevK3) ed.remove("api_health_gemini_3")
+        if (k4 != prevK4) ed.remove("api_health_gemini_4")
+        if (orKey != prevOr) ed.remove("api_health_openrouter")
+
+        ed
             .putBoolean("masterEnabled", s.masterEnabled)
             .putString("phoneNumber", s.phoneNumber.trim())
-            .putString("geminiKey1", k1)
-            .putString("geminiKey2", k2)
-            .putString("geminiKey3", k3)
-            .putString("geminiKey4", k4)
-            .putString("geminiKeysRaw", mergedRaw)
-            .putString("openRouterKey", s.openRouterKey.trim())
+            .putString("geminiKey1", if (k1.isNotEmpty()) ApiKeyCrypto.encrypt(appCtx, k1) else "")
+            .putString("geminiKey2", if (k2.isNotEmpty()) ApiKeyCrypto.encrypt(appCtx, k2) else "")
+            .putString("geminiKey3", if (k3.isNotEmpty()) ApiKeyCrypto.encrypt(appCtx, k3) else "")
+            .putString("geminiKey4", if (k4.isNotEmpty()) ApiKeyCrypto.encrypt(appCtx, k4) else "")
+            .putBoolean("geminiKey1Enabled", s.geminiKey1Enabled)
+            .putBoolean("geminiKey2Enabled", s.geminiKey2Enabled)
+            .putBoolean("geminiKey3Enabled", s.geminiKey3Enabled)
+            .putBoolean("geminiKey4Enabled", s.geminiKey4Enabled)
+            .remove("geminiKeysRaw")
+            .putString("openRouterKey", if (orKey.isNotEmpty()) ApiKeyCrypto.encrypt(appCtx, orKey) else "")
+            .putBoolean("openRouterEnabled", s.openRouterEnabled)
             .putString("geminiModel", s.geminiModel)
             .putString("assistantTone", s.assistantTone)
             .putString("groupAiMode", s.groupAiMode)
@@ -315,14 +416,96 @@ class BotConfigStore(context: Context) {
             .putString("voiceSampleName", s.voiceSampleName.trim())
             .putBoolean("zeroTokenMode", s.zeroTokenMode)
             .putBoolean("smartHybridAgent", s.smartHybridAgent)
+            .putBoolean("ai_only_mode_migrated_v1", true)
             .apply()
     }
 
-    fun getGeminiKeys(): List<String> {
+    fun getActiveGeminiKeysWithSlots(): List<Pair<Int, String>> {
         val s = loadSettings()
-        return listOf(s.geminiKey1, s.geminiKey2, s.geminiKey3, s.geminiKey4)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+        val list = mutableListOf<Pair<Int, String>>()
+        if (s.geminiKey1Enabled && s.geminiKey1.isNotBlank()) list.add(1 to s.geminiKey1.trim())
+        if (s.geminiKey2Enabled && s.geminiKey2.isNotBlank()) list.add(2 to s.geminiKey2.trim())
+        if (s.geminiKey3Enabled && s.geminiKey3.isNotBlank()) list.add(3 to s.geminiKey3.trim())
+        if (s.geminiKey4Enabled && s.geminiKey4.isNotBlank()) list.add(4 to s.geminiKey4.trim())
+        return list
+    }
+
+    fun getGeminiKeys(): List<String> = getActiveGeminiKeysWithSlots().map { it.second }
+
+    fun getActiveOpenRouterKey(): String {
+        val s = loadSettings()
+        return if (s.openRouterEnabled) s.openRouterKey.trim() else ""
+    }
+
+    fun recordApiSlotHealth(slotId: String, state: String, message: String, latencyMs: Long = 0L) = synchronized(lock) {
+        val obj = JSONObject()
+            .put("state", state.uppercase(Locale.US))
+            .put("msg", message.take(220))
+            .put("ts", System.currentTimeMillis())
+            .put("ms", latencyMs)
+        prefs.edit().putString("api_health_$slotId", obj.toString()).apply()
+    }
+
+    fun clearApiSlotHealth(slotId: String) = synchronized(lock) {
+        prefs.edit().remove("api_health_$slotId").apply()
+    }
+
+    fun getApiSlotHealth(slotId: String, hasKey: Boolean, enabled: Boolean, label: String): ApiSlotHealth = synchronized(lock) {
+        if (!hasKey) {
+            return ApiSlotHealth(slotId, label, "EMPTY", "Empty ⚪ · কোনো Key সেভ করা নেই", 0L, 0L)
+        }
+        if (!enabled) {
+            return ApiSlotHealth(slotId, label, "DISABLED", "Disabled ⏸️ · সুইচ বন্ধ (এই Key ব্যবহার হবে না)", 0L, 0L)
+        }
+        val raw = prefs.getString("api_health_$slotId", null)
+        if (raw.isNullOrBlank()) {
+            return ApiSlotHealth(slotId, label, "UNTESTED", "Saved 🔒 · এখনো টেস্ট বা ব্যবহার হয়নি", 0L, 0L)
+        }
+        return try {
+            val obj = JSONObject(raw)
+            val state = obj.optString("state", "UNTESTED").ifBlank { "UNTESTED" }
+            val msg = obj.optString("msg", "")
+            val ts = obj.optLong("ts", 0L)
+            val ms = obj.optLong("ms", 0L)
+            ApiSlotHealth(slotId, label, state, msg, ts, ms)
+        } catch (_: Exception) {
+            ApiSlotHealth(slotId, label, "UNTESTED", "Saved 🔒 · টেস্ট করে দেখুন", 0L, 0L)
+        }
+    }
+
+    fun getAllApiDiagnostics(s: BotSettings = loadSettings()): List<ApiSlotHealth> {
+        return listOf(
+            getApiSlotHealth("gemini_1", s.geminiKey1.isNotBlank(), s.geminiKey1Enabled, "Gemini #1"),
+            getApiSlotHealth("gemini_2", s.geminiKey2.isNotBlank(), s.geminiKey2Enabled, "Gemini #2"),
+            getApiSlotHealth("gemini_3", s.geminiKey3.isNotBlank(), s.geminiKey3Enabled, "Gemini #3"),
+            getApiSlotHealth("gemini_4", s.geminiKey4.isNotBlank(), s.geminiKey4Enabled, "Gemini #4"),
+            getApiSlotHealth("openrouter", s.openRouterKey.isNotBlank(), s.openRouterEnabled, "OpenRouter")
+        )
+    }
+
+    fun buildCompactApiAlert(s: BotSettings = loadSettings()): String {
+        val slots = getAllApiDiagnostics(s)
+        val okCount = slots.count { it.state == "OK" }
+        val activeCount = slots.count { it.state != "EMPTY" && it.state != "DISABLED" }
+        val disabledCount = slots.count { it.state == "DISABLED" }
+        val failedList = slots.filter { it.state == "FAIL" }
+        return buildString {
+            appendLine("🔑 *AI API Key Health ($activeCount active / $okCount verified / $disabledCount disabled):*")
+            for (sl in slots) {
+                val icon = when (sl.state) {
+                    "OK" -> "✅"
+                    "FAIL" -> "❌"
+                    "DISABLED" -> "⏸️"
+                    "EMPTY" -> "⚪"
+                    else -> "🔒"
+                }
+                val timeTag = if (sl.checkedAtMs > 0L) " _(${formatBdTime(sl.checkedAtMs)})_" else ""
+                appendLine("• $icon *${sl.label}*: ${sl.message}$timeTag")
+            }
+            if (failedList.isNotEmpty()) {
+                append("\n⚠️ উপরের ❌ Key-গুলোর সমস্যা সমাধান করুন অথবা সুইচ বন্ধ করে অন্য Key চালু করুন।")
+            }
+        }
     }
 
     private fun todayBdKey(): String {

@@ -385,79 +385,444 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="AI Engine: Enter up to 4 Gemini Keys + OpenRouter fallback"
+                android:text="AI Engine: Encrypted Key Vault · Active Keys Only Reply"
                 android:textColor="#94A3B8"
                 android:textSize="12sp" />
 
-            <EditText
-                android:id="@+id/geminiKey1Input"
+            <!-- Gemini Slot 1 -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:background="@drawable/bg_3d_input"
-                android:hint="Gemini API Key #1 (Primary)"
-                android:inputType="textVisiblePassword"
-                android:padding="11dp"
-                android:singleLine="true"
-                android:textColor="#F8FAFC"
-                android:textColorHint="#64748B"
-                android:textSize="13sp" />
+                android:orientation="vertical"
+                android:padding="10dp">
 
-            <EditText
-                android:id="@+id/geminiKey2Input"
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Gemini Key #1 (Primary)"
+                        android:textColor="#E2E8F0"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <Switch
+                        android:id="@+id/switchGemini1Enabled"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/geminiKey1Input"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:background="#00000000"
+                        android:hint="Paste Gemini API Key #1"
+                        android:inputType="textVisiblePassword"
+                        android:padding="6dp"
+                        android:singleLine="true"
+                        android:textColor="#F8FAFC"
+                        android:textColorHint="#64748B"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btnEditGemini1"
+                        android:layout_width="56dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_3d_btn_secondary"
+                        android:text="Edit"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnRemoveGemini1"
+                        android:layout_width="48dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="4dp"
+                        android:background="@drawable/bg_3d_btn_danger"
+                        android:text="Del"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/statusGemini1Text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="Empty ⚪"
+                    android:textColor="#94A3B8"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- Gemini Slot 2 -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:background="@drawable/bg_3d_input"
-                android:hint="Gemini API Key #2 (Rotation Backup)"
-                android:inputType="textVisiblePassword"
-                android:padding="11dp"
-                android:singleLine="true"
-                android:textColor="#F8FAFC"
-                android:textColorHint="#64748B"
-                android:textSize="13sp" />
+                android:orientation="vertical"
+                android:padding="10dp">
 
-            <EditText
-                android:id="@+id/geminiKey3Input"
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Gemini Key #2 (Backup)"
+                        android:textColor="#E2E8F0"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <Switch
+                        android:id="@+id/switchGemini2Enabled"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/geminiKey2Input"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:background="#00000000"
+                        android:hint="Paste Gemini API Key #2"
+                        android:inputType="textVisiblePassword"
+                        android:padding="6dp"
+                        android:singleLine="true"
+                        android:textColor="#F8FAFC"
+                        android:textColorHint="#64748B"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btnEditGemini2"
+                        android:layout_width="56dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_3d_btn_secondary"
+                        android:text="Edit"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnRemoveGemini2"
+                        android:layout_width="48dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="4dp"
+                        android:background="@drawable/bg_3d_btn_danger"
+                        android:text="Del"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/statusGemini2Text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="Empty ⚪"
+                    android:textColor="#94A3B8"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- Gemini Slot 3 -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:background="@drawable/bg_3d_input"
-                android:hint="Gemini API Key #3 (Rotation Backup)"
-                android:inputType="textVisiblePassword"
-                android:padding="11dp"
-                android:singleLine="true"
-                android:textColor="#F8FAFC"
-                android:textColorHint="#64748B"
-                android:textSize="13sp" />
+                android:orientation="vertical"
+                android:padding="10dp">
 
-            <EditText
-                android:id="@+id/geminiKey4Input"
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Gemini Key #3 (Backup)"
+                        android:textColor="#E2E8F0"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <Switch
+                        android:id="@+id/switchGemini3Enabled"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/geminiKey3Input"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:background="#00000000"
+                        android:hint="Paste Gemini API Key #3"
+                        android:inputType="textVisiblePassword"
+                        android:padding="6dp"
+                        android:singleLine="true"
+                        android:textColor="#F8FAFC"
+                        android:textColorHint="#64748B"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btnEditGemini3"
+                        android:layout_width="56dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_3d_btn_secondary"
+                        android:text="Edit"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnRemoveGemini3"
+                        android:layout_width="48dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="4dp"
+                        android:background="@drawable/bg_3d_btn_danger"
+                        android:text="Del"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/statusGemini3Text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="Empty ⚪"
+                    android:textColor="#94A3B8"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- Gemini Slot 4 -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:background="@drawable/bg_3d_input"
-                android:hint="Gemini API Key #4 (Rotation Backup)"
-                android:inputType="textVisiblePassword"
-                android:padding="11dp"
-                android:singleLine="true"
-                android:textColor="#F8FAFC"
-                android:textColorHint="#64748B"
-                android:textSize="13sp" />
+                android:orientation="vertical"
+                android:padding="10dp">
 
-            <EditText
-                android:id="@+id/openRouterKeyInput"
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Gemini Key #4 (Backup)"
+                        android:textColor="#E2E8F0"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <Switch
+                        android:id="@+id/switchGemini4Enabled"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/geminiKey4Input"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:background="#00000000"
+                        android:hint="Paste Gemini API Key #4"
+                        android:inputType="textVisiblePassword"
+                        android:padding="6dp"
+                        android:singleLine="true"
+                        android:textColor="#F8FAFC"
+                        android:textColorHint="#64748B"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btnEditGemini4"
+                        android:layout_width="56dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_3d_btn_secondary"
+                        android:text="Edit"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnRemoveGemini4"
+                        android:layout_width="48dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="4dp"
+                        android:background="@drawable/bg_3d_btn_danger"
+                        android:text="Del"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/statusGemini4Text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="Empty ⚪"
+                    android:textColor="#94A3B8"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- OpenRouter Fallback Slot -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:background="@drawable/bg_3d_input"
-                android:hint="OpenRouter Fallback API Key (Optional)"
-                android:inputType="textVisiblePassword"
-                android:padding="11dp"
-                android:singleLine="true"
-                android:textColor="#F8FAFC"
-                android:textColorHint="#64748B"
-                android:textSize="13sp" />
+                android:orientation="vertical"
+                android:padding="10dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="OpenRouter Fallback Key"
+                        android:textColor="#E2E8F0"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <Switch
+                        android:id="@+id/switchOpenRouterEnabled"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/openRouterKeyInput"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:background="#00000000"
+                        android:hint="Paste OpenRouter Key (Optional)"
+                        android:inputType="textVisiblePassword"
+                        android:padding="6dp"
+                        android:singleLine="true"
+                        android:textColor="#F8FAFC"
+                        android:textColorHint="#64748B"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btnEditOpenRouter"
+                        android:layout_width="56dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_3d_btn_secondary"
+                        android:text="Edit"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnRemoveOpenRouter"
+                        android:layout_width="48dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="4dp"
+                        android:background="@drawable/bg_3d_btn_danger"
+                        android:text="Del"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/statusOpenRouterText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="Empty ⚪"
+                    android:textColor="#94A3B8"
+                    android:textSize="11sp" />
+            </LinearLayout>
 
             <Button
                 android:id="@+id/btnTestApiKeys"
@@ -465,10 +830,22 @@
                 android:layout_height="44dp"
                 android:layout_marginTop="8dp"
                 android:background="@drawable/bg_3d_btn_secondary"
-                android:text="Test API Keys (Live % &amp; Speed Check)"
+                android:text="Test All API Keys &amp; Check Errors"
                 android:textAllCaps="false"
                 android:textColor="#FFFFFF"
                 android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/apiDiagnosticsText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_3d_input"
+                android:lineSpacingExtra="2dp"
+                android:padding="10dp"
+                android:text="API Diagnostics: Tap 'Test All API Keys' or wait for live AI call."
+                android:textColor="#CBD5E1"
+                android:textSize="11sp" />
 
             <TextView
                 android:layout_width="wrap_content"
@@ -1051,8 +1428,8 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="100% Zero-Token Offline Mode (0 API Tokens)"
-                android:textColor="#34D399" />
+                android:text="Pause AI API Replies (Bot Read-Only + Settings Only)"
+                android:textColor="#FBBF24" />
 
             <Switch
                 android:id="@+id/switchSkillsEnabled"

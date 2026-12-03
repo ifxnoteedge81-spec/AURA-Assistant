@@ -400,11 +400,12 @@ class WhatsAppBotService : Service() {
                         starterHint = "",
                         honorific = prof?.honorific.orEmpty(),
                         customNickname = prof?.customNickname.orEmpty(),
-                        dynamicDirectives = directives
+                        dynamicDirectives = directives,
+                        store = store
                     ).trim()
                 }
                 if (finalMsg.isBlank()) {
-                    throw IllegalStateException("Scheduled message body was blank")
+                    throw IllegalStateException("AI API unavailable (Bot Read-Only — no fallback SMS sent)")
                 }
 
                 Wabridge.sendPresence(task.targetJid, true)
@@ -629,7 +630,7 @@ class WhatsAppBotService : Service() {
                         return
                     }
                 }
-            } else if (mediaKind in setOf("image", "video", "gif", "document")) {
+            } else if (mediaKind in setOf("image", "video", "gif", "document", "sticker")) {
                 val mr = MediaAnalyzerEngine.analyzeIncomingMedia(
                     context = this,
                     store = store,
@@ -739,7 +740,7 @@ class WhatsAppBotService : Service() {
                 }
             }
 
-            val storyMediaRes: MediaAnalysisResult? = if (mediaKind in setOf("image", "video", "gif", "audio")) {
+            val storyMediaRes: MediaAnalysisResult? = if (mediaKind in setOf("image", "video", "gif", "audio", "sticker")) {
                 MediaAnalyzerEngine.analyzeIncomingMedia(
                     context = this,
                     store = store,
@@ -811,20 +812,25 @@ class WhatsAppBotService : Service() {
                 policy = storyPolicy,
                 isGroup = false
             )
-            // Compute suggested reply using 0-token when storyAutoEnabled is false, or full AI/0-token when active
+            // Generate suggested/live reply ONLY via real AI API when storyAutoEnabled is ON
             val storyDirectives = store.buildDynamicAgentDirectivesForChat(storyPeerJid, senderPhone)
-            val dmRes = AiBrainEngine.generateDmReply(
-                settings = if (settings.storyAutoEnabled) settings else settings.copy(zeroTokenMode = true),
-                geminiKeys = if (settings.storyAutoEnabled) store.getGeminiKeys() else emptyList(),
-                contactName = senderName,
-                incomingText = captionDesc,
-                turns = turns,
-                policy = storyPolicy,
-                isStoryReply = true,
-                analysis = storyAnalysis,
-                matchedSkills = storyMediaRes?.matchedSkills ?: emptyList(),
-                dynamicDirectives = storyDirectives
-            )
+            val dmRes = if (settings.storyAutoEnabled) {
+                AiBrainEngine.generateDmReply(
+                    settings = settings,
+                    geminiKeys = store.getGeminiKeys(),
+                    contactName = senderName,
+                    incomingText = captionDesc,
+                    turns = turns,
+                    policy = storyPolicy,
+                    isStoryReply = true,
+                    analysis = storyAnalysis,
+                    matchedSkills = storyMediaRes?.matchedSkills ?: emptyList(),
+                    dynamicDirectives = storyDirectives,
+                    store = store
+                ).also { notifySettingsChanged() }
+            } else {
+                DmAiResult("", "", "story_auto_off")
+            }
             val summaryForFeed = when {
                 storyMediaRes != null && storyMediaRes.spokenTranscript.isNotBlank() ->
                     "ভয়েস/কথা: \"${storyMediaRes.spokenTranscript.take(180)}\"${if (rawText.isNotBlank()) " · ক্যাপশন: \"$rawText\"" else ""}"
@@ -853,20 +859,22 @@ class WhatsAppBotService : Service() {
                     postedAtMs = System.currentTimeMillis()
                 )
             )
-            appendLog("Story Saved ($senderName · $mediaKind · $beautyScore/100): ${summaryForFeed.take(65)}")
+            appendLog("Story Read & Saved ($senderName · $mediaKind · $beautyScore/100): ${summaryForFeed.take(65)}")
 
             if (!settings.storyAutoEnabled) return
 
-            // Mark status as viewed + react to new story
+            // Mark status as viewed (silent read)
             try { Wabridge.markRead(chatJid, rawSenderJid, msgId) } catch (_: Exception) {}
 
-            val storyEmoji = when {
-                Regex("(haha|হাহা|😂|lol|funny)", RegexOption.IGNORE_CASE).containsMatchIn(rawText) -> "😂"
-                Regex("(sad|কষ্ট|মন খারাপ|😢|😭)", RegexOption.IGNORE_CASE).containsMatchIn(rawText) -> "🫂"
-                else -> "❤️"
+            // Strict Bot-Read-Only: NEVER send reaction or reply text unless real AI API produced output
+            if (dmRes.providerUsed.startsWith("bot_read_only") || (dmRes.replyText.isBlank() && dmRes.reactionEmoji.isBlank())) {
+                appendLog("Bot Read-Only: Story from $senderName viewed & archived (${dmRes.providerUsed}).")
+                return
             }
+
+            val storyEmoji = dmRes.reactionEmoji.trim()
             var reacted = false
-            if (settings.reactionsEnabled) {
+            if (settings.reactionsEnabled && storyEmoji.isNotEmpty()) {
                 try {
                     Wabridge.sendReaction(chatJid, rawSenderJid, msgId, storyEmoji)
                     reacted = true
@@ -887,8 +895,8 @@ class WhatsAppBotService : Service() {
                 return
             }
 
-            storyCooldowns[storyPeerJid] = System.currentTimeMillis()
             if (dmRes.replyText.isNotBlank()) {
+                storyCooldowns[storyPeerJid] = System.currentTimeMillis()
                 try {
                     if (settings.humanTypingEnabled) {
                         Thread.sleep(Random.nextLong(900L, 1800L))
@@ -898,7 +906,7 @@ class WhatsAppBotService : Service() {
                     store.appendTurn(storyPeerJid, "user", captionDesc)
                     store.appendTurn(storyPeerJid, "assistant", dmRes.replyText)
                     store.incrementDailyReplyCount()
-                    appendLog("Story viewed + ${if (reacted) "react ($storyEmoji) + " else ""}reply -> $senderName")
+                    appendLog("Story AI reply -> $senderName (${dmRes.providerUsed})")
                 } catch (e: Exception) {
                     appendLog("Story reply failed ($senderName): ${e.message}")
                 }
@@ -1042,7 +1050,7 @@ class WhatsAppBotService : Service() {
                 }
                 vr.effectivePromptText
             }
-            mediaKind in setOf("image", "video", "gif", "document") -> {
+            mediaKind in setOf("image", "video", "gif", "document", "sticker") -> {
                 val mr = MediaAnalyzerEngine.analyzeIncomingMedia(
                     context = this,
                     store = store,
@@ -1187,17 +1195,31 @@ class WhatsAppBotService : Service() {
                 preferredTone = preferredTone,
                 memberHonorific = memberHonorific,
                 matchedSkills = groupSkills,
-                dynamicDirectives = groupDirectives
+                dynamicDirectives = groupDirectives,
+                store = store
             )
 
             store.appendTurn(memoryJid, "user", "$senderName: $effectiveText")
+            if (!decision.providerUsed.startsWith("bot_read_only_paused") &&
+                !decision.providerUsed.startsWith("bot_read_only_no_keys") &&
+                !decision.providerUsed.startsWith("bot_read_only_mention_skip")
+            ) {
+                notifySettingsChanged()
+            }
+
+            if (decision.providerUsed.startsWith("bot_read_only")) {
+                if (decision.providerUsed != "bot_read_only_mention_skip") {
+                    appendLog("Bot Read-Only: Group msg ($groupName/$senderName) archived (${decision.providerUsed}).")
+                }
+                return
+            }
 
             if ((decision.action == "react" || decision.action == "reply_and_react") &&
                 settings.reactionsEnabled && decision.reactionEmoji.isNotEmpty()
             ) {
                 try {
                     Wabridge.sendReaction(chatJid, rawSenderJid, msgId, decision.reactionEmoji)
-                    appendLog("Group react ${decision.reactionEmoji} in $groupName")
+                    appendLog("Group AI react ${decision.reactionEmoji} in $groupName")
                 } catch (_: Exception) {}
             }
 
@@ -1205,19 +1227,19 @@ class WhatsAppBotService : Service() {
                 val replyTs = System.currentTimeMillis()
                 groupCooldowns[memberCooldownKey] = replyTs
                 speakerMap[senderWarnKey] = replyTs
-                val forceQuote = decision.shouldQuote || mediaKind in setOf("image", "video", "gif", "audio", "document") || isDirectlyAddressed
+                val forceQuote = decision.shouldQuote || mediaKind in setOf("image", "video", "gif", "audio", "document", "sticker") || isDirectlyAddressed
                 val quoteId = if (forceQuote) msgId else ""
                 val quoteSender = if (forceQuote) rawSenderJid else ""
                 val quoteTxt = if (forceQuote) quoteFallbackLabel else ""
                 sendHumanizedText(chatJid, rawSenderJid, msgId, decision.replyText, quoteId, quoteSender, quoteTxt, settings)
                 store.appendTurn(memoryJid, "assistant", decision.replyText)
                 store.incrementDailyReplyCount()
-                appendLog("Group reply ($groupName -> $senderName · ${decision.providerUsed})")
+                appendLog("Group AI reply ($groupName -> $senderName · ${decision.providerUsed})")
             }
             return
         }
 
-        // 6. Private DM Auto-Reply
+        // 6. Private DM AI-Only Auto-Reply (Bot reads & archives; only real AI API may send reply)
         if (!settings.autoReplyEnabled) {
             store.appendTurn(memoryJid, "user", effectiveText)
             return
@@ -1231,18 +1253,6 @@ class WhatsAppBotService : Service() {
         }
 
         val turns = store.getTurns(memoryJid)
-        if (policy?.mode == "hold_wait") {
-            dmCooldowns[memoryJid] = System.currentTimeMillis()
-            val prev = turns.filter { it.role == "assistant" || it.role == "owner" }.map { it.text }
-            val holdText = AiBrainEngine.generateHoldReply(senderName, policy.note, settings.ownerName, prev)
-            sendHumanizedText(chatJid, rawSenderJid, msgId, holdText, msgId, rawSenderJid, quoteFallbackLabel, settings)
-            store.appendTurn(memoryJid, "user", effectiveText)
-            store.appendTurn(memoryJid, "assistant", holdText)
-            store.incrementDailyReplyCount()
-            appendLog("DM Hold/Wait -> $senderName")
-            return
-        }
-
         val dmAnalysis = ConversationAlgorithmEngine.analyzeAndPersist(
             store = store,
             settings = settings,
@@ -1271,10 +1281,22 @@ class WhatsAppBotService : Service() {
             isStoryReply = false,
             analysis = dmAnalysis,
             matchedSkills = dmSkills,
-            dynamicDirectives = dmDirectives
+            dynamicDirectives = dmDirectives,
+            store = store
         )
 
         store.appendTurn(memoryJid, "user", effectiveText)
+        if (!aiRes.providerUsed.startsWith("bot_read_only_paused") &&
+            !aiRes.providerUsed.startsWith("bot_read_only_no_keys")
+        ) {
+            notifySettingsChanged()
+        }
+
+        if (aiRes.providerUsed.startsWith("bot_read_only") || aiRes.replyText.isBlank()) {
+            appendLog("Bot Read-Only: DM from $senderName read & archived (${aiRes.providerUsed}).")
+            return
+        }
+
         dmCooldowns[memoryJid] = System.currentTimeMillis()
 
         if (settings.reactionsEnabled && aiRes.reactionEmoji.isNotEmpty()) {
@@ -1300,7 +1322,7 @@ class WhatsAppBotService : Service() {
 
         if (!sentAsVoice) {
             val shouldQuote = quotedStanzaID.isNotBlank() ||
-                mediaKind in setOf("image", "video", "gif", "audio", "document") ||
+                mediaKind in setOf("image", "video", "gif", "audio", "document", "sticker") ||
                 rawText.contains("?") ||
                 Random.nextFloat() < 0.65f
             sendHumanizedText(
@@ -1316,7 +1338,7 @@ class WhatsAppBotService : Service() {
         }
         store.appendTurn(memoryJid, "assistant", aiRes.replyText)
         store.incrementDailyReplyCount()
-        appendLog("DM ${if (sentAsVoice) "Voice " else ""}reply -> $senderName [${dmAnalysis.confidenceLabel}] (${aiRes.providerUsed})")
+        appendLog("DM AI ${if (sentAsVoice) "Voice " else ""}reply -> $senderName [${dmAnalysis.confidenceLabel}] (${aiRes.providerUsed})")
     }
 
     private fun parseStringArray(arr: JSONArray?): List<String> {
@@ -1454,11 +1476,12 @@ class WhatsAppBotService : Service() {
 
         when (cmd) {
             "help", "menu", "commands", "cmds" -> {
-                if (!authorizedControl && isGroup) return false
+                if (!authorizedControl) return false
                 replyCmd(SelfChatCopilot.buildFullEnglishCommandList(settings, store, currentStatus))
                 return true
             }
             "ping" -> {
+                if (!authorizedControl) return false
                 replyCmd("🏓 Pong! WaNexus 24/7 is active ($currentStatus).")
                 return true
             }
@@ -1517,7 +1540,7 @@ class WhatsAppBotService : Service() {
         }
         when (cmd) {
             "groupinfo", "ginfo" -> {
-                if (!isGroup) return false
+                if (!isGroup || !authorizedControl) return false
                 val alMode = store.getGroupAntilinkMode(chatJid, settings)
                 val asMode = store.getGroupAntiStickerMode(chatJid, settings)
                 val abMode = store.getGroupAntiBadMode(chatJid)
@@ -1539,7 +1562,8 @@ class WhatsAppBotService : Service() {
                 return true
             }
             "ai", "gemini" -> {
-                val reply = if (arg.isBlank()) "Usage: *.ai <your question>*" else AiBrainEngine.askDirectAi(settings, store.getGeminiKeys(), arg)
+                if (!authorizedControl) return false
+                val reply = if (arg.isBlank()) "Usage: *.ai <your question>*" else AiBrainEngine.askDirectAi(settings, store.getGeminiKeys(), arg, store = store)
                 replyCmd(reply)
                 return true
             }
@@ -1607,11 +1631,11 @@ class WhatsAppBotService : Service() {
                 when (argLower) {
                     "on", "enable", "চালু" -> {
                         store.saveSettings(settings.copy(zeroTokenMode = true))
-                        replyCmd("⚡ *100% Zero-Token Mode ON* (0 API Tokens — সব রিপ্লাই, অ্যালগরিদম ও ভয়েস অফলাইনে চলবে)।")
+                        replyCmd("⏸️ *AI API Replies PAUSED (Bot Read-Only Mode)* — বট শুধু ইনকামিং SMS/স্টিকার/ভয়েস পড়বে, ভল্ট ও সেটিংস সামলাবে; নিজে কোনো টেক্সট পাঠাবে না।")
                     }
                     "off", "disable", "বন্ধ" -> {
                         store.saveSettings(settings.copy(zeroTokenMode = false))
-                        replyCmd("🌐 *Hybrid AI Mode ON* (API Key থাকলে Gemini/OpenRouter + অফলাইন অ্যালগরিদম ব্যবহার হবে)।")
+                        replyCmd("🌐 *AI API Replies ACTIVE* — Gemini/OpenRouter API Key সচল থাকলে কেবল AI রিপ্লাই পাঠাবে; বট নিজে কখনো রিপ্লাই দেবে না।")
                     }
                     else -> replyCmd("Usage: *.zerotoken on* | *.zerotoken off*")
                 }
