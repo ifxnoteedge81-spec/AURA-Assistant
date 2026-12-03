@@ -41,6 +41,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.log10
 import kotlin.math.sqrt
 
@@ -443,8 +444,9 @@ object VoiceEngine {
             )
             for (pkg in preferredOrder) {
                 val match = services.firstOrNull { it.serviceInfo?.packageName == pkg }
-                if (match?.serviceInfo != null) {
-                    return ComponentName(match.serviceInfo.packageName, match.serviceInfo.name)
+                val svc = match?.serviceInfo
+                if (svc != null) {
+                    return ComponentName(svc.packageName, svc.name)
                 }
             }
             val first = services.firstOrNull()?.serviceInfo
@@ -563,22 +565,24 @@ object VoiceEngine {
         onProgress: (Int, String) -> Unit,
         onDone: (Boolean, String) -> Unit
     ) {
+        val progressCb = onProgress
+        val doneCb = onDone
         val appCtx = context.applicationContext
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            onDone(false, "In-app offline speech model download requires Android 13+. Opening device Voice Input Settings instead.")
+            doneCb(false, "In-app offline speech model download requires Android 13+. Opening device Voice Input Settings instead.")
             return
         }
         val boundComp = findGoogleRecognitionServiceComponent(appCtx)
         val onDeviceOk = SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx)
         if (!onDeviceOk && boundComp == null) {
-            onDone(false, "Google Speech Services (com.google.android.tts) is not installed on this device yet.")
+            doneCb(false, "Google Speech Services (com.google.android.tts) is not installed on this device yet.")
             return
         }
 
         Handler(Looper.getMainLooper()).post {
             val recognizer = createPreferredRecognizer(appCtx, boundComp, onDeviceOk)
             if (recognizer == null) {
-                onDone(false, "No RecognitionService available on this device.")
+                doneCb(false, "No RecognitionService available on this device.")
                 return@post
             }
             val dlIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -588,7 +592,7 @@ object VoiceEngine {
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                onProgress(10, "Connecting to Google Speech Services for $localeTag...")
+                progressCb(10, "Connecting to Google Speech Services for $localeTag...")
                 try {
                     recognizer.triggerModelDownload(
                         dlIntent,
@@ -596,7 +600,7 @@ object VoiceEngine {
                         object : ModelDownloadListener {
                             override fun onProgress(completedPercent: Int) {
                                 Handler(Looper.getMainLooper()).post {
-                                    onProgress(completedPercent.coerceIn(5, 99), "Downloading $localeTag offline pack ($completedPercent%)...")
+                                    progressCb(completedPercent.coerceIn(5, 99), "Downloading $localeTag offline pack ($completedPercent%)...")
                                 }
                             }
 
@@ -604,8 +608,8 @@ object VoiceEngine {
                                 Handler(Looper.getMainLooper()).post {
                                     try { recognizer.destroy() } catch (_: Exception) {}
                                     inspectGoogleSpeechServices(appCtx, store) { st ->
-                                        onProgress(100, "$localeTag pack downloaded & connected!")
-                                        onDone(true, "✅ $localeTag offline speech pack downloaded and connected!\n${st.summaryText}")
+                                        progressCb(100, "$localeTag pack downloaded & connected!")
+                                        doneCb(true, "✅ $localeTag offline speech pack downloaded and connected!\n${st.summaryText}")
                                     }
                                 }
                             }
@@ -613,32 +617,32 @@ object VoiceEngine {
                             override fun onScheduled() {
                                 Handler(Looper.getMainLooper()).post {
                                     try { recognizer.destroy() } catch (_: Exception) {}
-                                    onProgress(60, "$localeTag download scheduled by Google Speech Services...")
-                                    onDone(true, "⏳ Google Speech Services scheduled $localeTag pack download (keep Wi-Fi/Data on, then tap Check & Connect).")
+                                    progressCb(60, "$localeTag download scheduled by Google Speech Services...")
+                                    doneCb(true, "⏳ Google Speech Services scheduled $localeTag pack download (keep Wi-Fi/Data on, then tap Check & Connect).")
                                 }
                             }
 
                             override fun onError(error: Int) {
                                 Handler(Looper.getMainLooper()).post {
                                     try { recognizer.destroy() } catch (_: Exception) {}
-                                    onDone(false, "Model download error ($error) for $localeTag. Try tapping Install/Open Google Speech Services.")
+                                    doneCb(false, "Model download error ($error) for $localeTag. Try tapping Install/Open Google Speech Services.")
                                 }
                             }
                         }
                     )
                 } catch (e: Exception) {
                     try { recognizer.destroy() } catch (_: Exception) {}
-                    onDone(false, "Download error: ${e.message}")
+                    doneCb(false, "Download error: ${e.message}")
                 }
             } else {
                 try {
                     recognizer.triggerModelDownload(dlIntent)
                     try { recognizer.destroy() } catch (_: Exception) {}
-                    onProgress(80, "Triggered system download for $localeTag...")
-                    onDone(true, "✅ Triggered Google Speech download for $localeTag. Wait a few seconds and tap Check & Connect.")
+                    progressCb(80, "Triggered system download for $localeTag...")
+                    doneCb(true, "✅ Triggered Google Speech download for $localeTag. Wait a few seconds and tap Check & Connect.")
                 } catch (e: Exception) {
                     try { recognizer.destroy() } catch (_: Exception) {}
-                    onDone(false, "Trigger failed: ${e.message}")
+                    doneCb(false, "Trigger failed: ${e.message}")
                 }
             }
         }
@@ -735,21 +739,21 @@ object VoiceEngine {
     ): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return ""
         val latch = CountDownLatch(1)
-        var resultText = ""
+        val resultRef = AtomicReference("")
         val mainHandler = Handler(Looper.getMainLooper())
-        var recognizer: SpeechRecognizer? = null
-        var pfd: ParcelFileDescriptor? = null
+        val recognizerRef = AtomicReference<SpeechRecognizer?>(null)
+        val pfdRef = AtomicReference<ParcelFileDescriptor?>(null)
 
         mainHandler.post {
             try {
                 val activePfd = ParcelFileDescriptor.open(pcmFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                pfd = activePfd
+                pfdRef.set(activePfd)
                 val activeRecognizer = createPreferredRecognizer(appCtx, boundComp, useOnDevice)
                 if (activeRecognizer == null) {
                     latch.countDown()
                     return@post
                 }
-                recognizer = activeRecognizer
+                recognizerRef.set(activeRecognizer)
                 activeRecognizer.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {}
                     override fun onBeginningOfSpeech() {}
@@ -761,14 +765,14 @@ object VoiceEngine {
                     }
                     override fun onResults(results: Bundle?) {
                         val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        resultText = list?.firstOrNull()?.trim().orEmpty()
+                        resultRef.set(list?.firstOrNull()?.trim().orEmpty())
                         latch.countDown()
                     }
                     override fun onPartialResults(partialResults: Bundle?) {
-                        if (resultText.isBlank()) {
+                        if (resultRef.get().isBlank()) {
                             val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             val candidate = list?.firstOrNull()?.trim().orEmpty()
-                            if (candidate.isNotBlank()) resultText = candidate
+                            if (candidate.isNotBlank()) resultRef.set(candidate)
                         }
                     }
                     override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -794,12 +798,14 @@ object VoiceEngine {
         } catch (_: InterruptedException) {
         } finally {
             mainHandler.post {
-                try { recognizer?.stopListening() } catch (_: Exception) {}
-                try { recognizer?.destroy() } catch (_: Exception) {}
-                try { pfd?.close() } catch (_: Exception) {}
+                val rec = recognizerRef.getAndSet(null)
+                val fd = pfdRef.getAndSet(null)
+                try { rec?.stopListening() } catch (_: Exception) {}
+                try { rec?.destroy() } catch (_: Exception) {}
+                try { fd?.close() } catch (_: Exception) {}
             }
         }
-        return resultText.trim()
+        return resultRef.get().trim()
     }
 
     fun canSynthesizeClonedVoice(settings: BotSettings): Boolean {
