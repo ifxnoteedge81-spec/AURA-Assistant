@@ -975,11 +975,15 @@ class BotConfigStore(context: Context) {
                 'ত' to "t", 'থ' to "th", 'দ' to "d", 'ধ' to "dh", 'ন' to "n",
                 'প' to "p", 'ফ' to "f", 'ব' to "b", 'ভ' to "bh", 'ম' to "m",
                 'য' to "j", 'র' to "r", 'ল' to "l", 'শ' to "sh", 'ষ' to "sh", 'স' to "s",
-                'হ' to "h", 'ড়' to "r", 'ড়' to "r", 'ঢ়' to "rh", 'ঢ়' to "rh", 'য়' to "y", 'য়' to "y",
+                'হ' to "h", '\u09DC' to "r", '\u09DD' to "rh", '\u09DF' to "y",
                 'ৎ' to "t", 'ং' to "ng", 'ঃ' to "h", 'ঁ' to ""
             )
-            val sb = StringBuilder(raw.length * 2)
-            for (ch in raw.lowercase()) {
+            val normalized = raw.lowercase()
+                .replace("\u09A1\u09BC", "\u09DC")
+                .replace("\u09A2\u09BC", "\u09DD")
+                .replace("\u09AF\u09BC", "\u09DF")
+            val sb = StringBuilder(normalized.length * 2)
+            for (ch in normalized) {
                 val mapped = map[ch]
                 if (mapped != null) {
                     sb.append(mapped)
