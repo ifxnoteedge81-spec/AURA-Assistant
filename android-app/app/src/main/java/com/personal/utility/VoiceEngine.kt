@@ -429,31 +429,60 @@ object VoiceEngine {
     }
 
     fun findGoogleRecognitionServiceComponent(context: Context): ComponentName? {
-        return try {
-            val intent = Intent("android.speech.RecognitionService")
-            val services = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.queryIntentServices(intent, 0)
-            }
-            val preferredOrder = listOf(
-                "com.google.android.tts",
-                "com.google.android.as",
-                "com.google.android.googlequicksearchbox"
-            )
-            for (pkg in preferredOrder) {
-                val match = services.firstOrNull { it.serviceInfo?.packageName == pkg }
-                val svc = match?.serviceInfo
-                if (svc != null) {
-                    return ComponentName(svc.packageName, svc.name)
+        val pm = context.packageManager
+
+        fun queryWithIntent(intent: Intent): List<android.content.pm.ResolveInfo> {
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.queryIntentServices(intent, 0)
                 }
+            } catch (_: Exception) {
+                emptyList()
             }
-            val first = services.firstOrNull()?.serviceInfo
-            if (first != null) ComponentName(first.packageName, first.name) else null
-        } catch (_: Exception) {
-            null
         }
+
+        // 1. Direct query explicitly scoped to com.google.android.tts ("Speech Recognition & Synthesis from Google")
+        val directGoogleServices = queryWithIntent(
+            Intent("android.speech.RecognitionService").setPackage("com.google.android.tts")
+        )
+        directGoogleServices.firstOrNull()?.serviceInfo?.let { svc ->
+            return ComponentName(svc.packageName, svc.name)
+        }
+
+        // 2. Fallback: known GoogleTTSRecognitionService component if package is installed
+        if (isPackageInstalled(context, "com.google.android.tts")) {
+            val knownComp = ComponentName(
+                "com.google.android.tts",
+                "com.google.android.apps.speech.tts.googletts.service.GoogleTTSRecognitionService"
+            )
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getServiceInfo(knownComp, PackageManager.ComponentInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getServiceInfo(knownComp, 0)
+                }
+                return knownComp
+            } catch (_: Exception) {
+            }
+        }
+
+        // 3. General query across installed RecognitionServices in preferred order
+        val allServices = queryWithIntent(Intent("android.speech.RecognitionService"))
+        val preferredOrder = listOf(
+            "com.google.android.tts",
+            "com.google.android.as",
+            "com.google.android.googlequicksearchbox"
+        )
+        for (pkg in preferredOrder) {
+            val svc = allServices.firstOrNull { it.serviceInfo?.packageName == pkg }?.serviceInfo
+            if (svc != null) return ComponentName(svc.packageName, svc.name)
+        }
+        val first = allServices.firstOrNull()?.serviceInfo
+        return if (first != null) ComponentName(first.packageName, first.name) else null
     }
 
     fun inspectGoogleSpeechServices(
@@ -475,9 +504,9 @@ object VoiceEngine {
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             val summary = buildString {
-                append("Google Speech Services: ${if (googleTts) "Installed ✅" else "Not Installed ⚠️"}")
-                append(" · Service: ${boundLabel.ifBlank { "None" }}")
-                append(" · Note: Android <13 uses online STT or Whisper URL for audio files.")
+                append("Google Speech App: ${if (googleTts) "Installed ✅" else "Not Installed ⚠️"}")
+                append(" · Bridge: ${boundLabel.ifBlank { "Default" }}")
+                append(" · Android <13 uses Google Voice Input / Whisper URL for files.")
             }
             val st = SpeechEngineStatus(googleTts, sysIntel, false, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
             store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
@@ -486,75 +515,98 @@ object VoiceEngine {
         }
 
         Handler(Looper.getMainLooper()).post {
-            val activeRecognizer = try {
-                createPreferredRecognizer(appCtx, boundComp, onDeviceOk)
-            } catch (e: Exception) {
-                val summary = "Speech check error: ${e.message}"
-                onResult(SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary))
-                return@post
-            }
-            if (activeRecognizer == null) {
-                val summary = "Google Speech Services: ${if (googleTts) "Installed" else "Not Installed"} · No RecognitionService found."
-                val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
-                store?.saveSpeechConnectionStatus("", summary)
-                onResult(st)
-                return@post
-            }
-            try {
-                val probeIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
-                }
-                activeRecognizer.checkRecognitionSupport(
-                    probeIntent,
-                    speechExecutor,
-                    object : RecognitionSupportCallback {
-                        override fun onSupportResult(support: RecognitionSupport) {
-                            val installed = support.installedOnDeviceLanguages
-                            val supported = support.supportedOnDeviceLanguages
-                            val bnReady = installed.any { it.startsWith("bn", ignoreCase = true) }
-                            val enReady = installed.any { it.startsWith("en", ignoreCase = true) }
-                            val summary = buildString {
-                                append("Google Speech: ${if (googleTts) "Installed ✅" else if (sysIntel) "System AI ✅" else "Missing ⚠️"}")
-                                append(" · Bound: ${boundLabel.ifBlank { "Default" }}")
-                                append(" · Bangla(bn-BD): ${if (bnReady) "Connected ✅" else "Needs Download ⬇️"}")
-                                append(" · English(en-US): ${if (enReady) "Connected ✅" else "Needs Download ⬇️"}")
-                            }
-                            val st = SpeechEngineStatus(
-                                googleTtsInstalled = googleTts,
-                                sysIntelInstalled = sysIntel,
-                                onDeviceAvailable = onDeviceOk,
-                                anyRecognitionAvailable = anySys,
-                                boundServiceComponent = boundLabel,
-                                installedOfflineLanguages = installed,
-                                supportedOfflineLanguages = supported,
-                                banglaOfflineReady = bnReady,
-                                englishOfflineReady = enReady,
-                                summaryText = summary
-                            )
-                            store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
-                            Handler(Looper.getMainLooper()).post {
-                                try { activeRecognizer.destroy() } catch (_: Exception) {}
-                                onResult(st)
-                            }
-                        }
-
-                        override fun onError(error: Int) {
-                            val summary = "Speech Engine: ${if (googleTts) "Installed ✅" else "Missing ⚠️"} · Bound: ${boundLabel.ifBlank { "Default" }} (Support check code $error)"
-                            val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
-                            store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
-                            Handler(Looper.getMainLooper()).post {
-                                try { activeRecognizer.destroy() } catch (_: Exception) {}
-                                onResult(st)
-                            }
-                        }
+            fun runSupportProbe(useDirectBound: Boolean, allowFallbackOnError: Boolean) {
+                val activeRecognizer = try {
+                    if (useDirectBound && boundComp != null) {
+                        SpeechRecognizer.createSpeechRecognizer(appCtx, boundComp)
+                    } else {
+                        createFallbackSystemRecognizer(appCtx, onDeviceOk)
                     }
-                )
-            } catch (e: Exception) {
-                try { activeRecognizer.destroy() } catch (_: Exception) {}
-                val summary = "Speech check error: ${e.message}"
-                onResult(SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary))
+                } catch (e: Exception) {
+                    if (allowFallbackOnError && onDeviceOk) {
+                        runSupportProbe(useDirectBound = false, allowFallbackOnError = false)
+                        return
+                    }
+                    val summary = "Speech bridge error: ${e.message}"
+                    onResult(SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary))
+                    return
+                }
+                if (activeRecognizer == null) {
+                    val summary = "Google Speech App: ${if (googleTts) "Installed" else "Not Installed"} · No RecognitionService found."
+                    val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
+                    store?.saveSpeechConnectionStatus("", summary)
+                    onResult(st)
+                    return
+                }
+                try {
+                    val probeIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
+                    }
+                    activeRecognizer.checkRecognitionSupport(
+                        probeIntent,
+                        speechExecutor,
+                        object : RecognitionSupportCallback {
+                            override fun onSupportResult(support: RecognitionSupport) {
+                                val installed = support.installedOnDeviceLanguages
+                                val pending = support.pendingOnDeviceLanguages
+                                val supported = support.supportedOnDeviceLanguages
+                                val bnReady = installed.any { it.startsWith("bn", ignoreCase = true) }
+                                val bnPending = !bnReady && pending.any { it.startsWith("bn", ignoreCase = true) }
+                                val enReady = installed.any { it.startsWith("en", ignoreCase = true) }
+                                val bridgePkg = if (useDirectBound && boundComp != null) boundComp.packageName else "system-ondevice"
+                                val summary = buildString {
+                                    append("Google Speech: ${if (googleTts) "Installed ✅" else if (sysIntel) "System AI ✅" else "Missing ⚠️"}")
+                                    append(" · Bridge: ${if (bridgePkg == "com.google.android.tts") "Direct Google TTS ✅" else boundLabel.ifBlank { bridgePkg }}")
+                                    append(" · Bangla(bn-BD): ${when { bnReady -> "Connected ✅"; bnPending -> "Downloading ⏳"; else -> "Needs Download ⬇️" }}")
+                                    append(" · English(en-US): ${if (enReady) "Connected ✅" else "Needs Download ⬇️"}")
+                                }
+                                val st = SpeechEngineStatus(
+                                    googleTtsInstalled = googleTts,
+                                    sysIntelInstalled = sysIntel,
+                                    onDeviceAvailable = onDeviceOk,
+                                    anyRecognitionAvailable = anySys,
+                                    boundServiceComponent = if (bridgePkg == "com.google.android.tts") boundLabel else "$boundLabel (fallback:$bridgePkg)",
+                                    installedOfflineLanguages = installed,
+                                    supportedOfflineLanguages = supported,
+                                    banglaOfflineReady = bnReady,
+                                    englishOfflineReady = enReady,
+                                    summaryText = summary
+                                )
+                                store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
+                                Handler(Looper.getMainLooper()).post {
+                                    try { activeRecognizer.destroy() } catch (_: Exception) {}
+                                    onResult(st)
+                                }
+                            }
+
+                            override fun onError(error: Int) {
+                                Handler(Looper.getMainLooper()).post {
+                                    try { activeRecognizer.destroy() } catch (_: Exception) {}
+                                    if (allowFallbackOnError && (onDeviceOk || anySys)) {
+                                        runSupportProbe(useDirectBound = false, allowFallbackOnError = false)
+                                        return@post
+                                    }
+                                    val summary = "Google Speech: ${if (googleTts) "Installed ✅" else "Missing ⚠️"} · Bridge: ${boundLabel.ifBlank { "Default" }} (Code $error — tap 'Google Speech App / Voice Input' to set default)"
+                                    val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
+                                    store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
+                                    onResult(st)
+                                }
+                            }
+                        }
+                    )
+                } catch (e: Exception) {
+                    try { activeRecognizer.destroy() } catch (_: Exception) {}
+                    if (allowFallbackOnError && (onDeviceOk || anySys)) {
+                        runSupportProbe(useDirectBound = false, allowFallbackOnError = false)
+                        return
+                    }
+                    val summary = "Speech check error: ${e.message}"
+                    onResult(SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary))
+                }
             }
+
+            runSupportProbe(useDirectBound = boundComp != null, allowFallbackOnError = true)
         }
     }
 
@@ -569,125 +621,182 @@ object VoiceEngine {
         val doneCb = onDone
         val appCtx = context.applicationContext
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            doneCb(false, "In-app offline speech model download requires Android 13+. Opening device Voice Input Settings instead.")
+            doneCb(false, "In-app model download requires Android 13+. Opening Google Speech installer instead.")
+            openOfflineSpeechPackSettings(appCtx)
             return
         }
         val boundComp = findGoogleRecognitionServiceComponent(appCtx)
+        val googleTts = isPackageInstalled(appCtx, "com.google.android.tts")
         val onDeviceOk = SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx)
-        if (!onDeviceOk && boundComp == null) {
-            doneCb(false, "Google Speech Services (com.google.android.tts) is not installed on this device yet.")
+        val anySys = SpeechRecognizer.isRecognitionAvailable(appCtx)
+        if (!googleTts && !onDeviceOk && !anySys && boundComp == null) {
+            doneCb(false, "Speech Recognition & Synthesis from Google (com.google.android.tts) is not installed.")
             return
         }
 
         Handler(Looper.getMainLooper()).post {
-            val recognizer = createPreferredRecognizer(appCtx, boundComp, onDeviceOk)
-            if (recognizer == null) {
-                doneCb(false, "No RecognitionService available on this device.")
-                return@post
-            }
             val dlIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                progressCb(10, "Connecting to Google Speech Services for $localeTag...")
-                try {
-                    recognizer.triggerModelDownload(
-                        dlIntent,
-                        speechExecutor,
-                        object : ModelDownloadListener {
-                            override fun onProgress(completedPercent: Int) {
-                                Handler(Looper.getMainLooper()).post {
-                                    progressCb(completedPercent.coerceIn(5, 99), "Downloading $localeTag offline pack ($completedPercent%)...")
-                                }
-                            }
+            fun startDownloadPass(useDirectBound: Boolean, allowFallbackOnError: Boolean) {
+                val recognizer = try {
+                    if (useDirectBound && boundComp != null) {
+                        SpeechRecognizer.createSpeechRecognizer(appCtx, boundComp)
+                    } else {
+                        createFallbackSystemRecognizer(appCtx, onDeviceOk)
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                if (recognizer == null) {
+                    if (allowFallbackOnError && (onDeviceOk || anySys)) {
+                        startDownloadPass(useDirectBound = false, allowFallbackOnError = false)
+                        return
+                    }
+                    doneCb(false, "No RecognitionService available on this device.")
+                    return
+                }
 
-                            override fun onSuccess() {
-                                Handler(Looper.getMainLooper()).post {
-                                    try { recognizer.destroy() } catch (_: Exception) {}
-                                    inspectGoogleSpeechServices(appCtx, store) { st ->
-                                        progressCb(100, "$localeTag pack downloaded & connected!")
-                                        doneCb(true, "✅ $localeTag offline speech pack downloaded and connected!\n${st.summaryText}")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    progressCb(10, "Connecting directly to Google Speech (${boundComp?.packageName ?: "system"}) for $localeTag...")
+                    try {
+                        recognizer.triggerModelDownload(
+                            dlIntent,
+                            speechExecutor,
+                            object : ModelDownloadListener {
+                                override fun onProgress(completedPercent: Int) {
+                                    Handler(Looper.getMainLooper()).post {
+                                        progressCb(completedPercent.coerceIn(5, 99), "Downloading $localeTag offline pack ($completedPercent%)...")
+                                    }
+                                }
+
+                                override fun onSuccess() {
+                                    Handler(Looper.getMainLooper()).post {
+                                        try { recognizer.destroy() } catch (_: Exception) {}
+                                        inspectGoogleSpeechServices(appCtx, store) { st ->
+                                            progressCb(100, "$localeTag pack downloaded & connected to Google Speech!")
+                                            doneCb(true, "✅ $localeTag offline speech pack downloaded and connected!\n${st.summaryText}")
+                                        }
+                                    }
+                                }
+
+                                override fun onScheduled() {
+                                    Handler(Looper.getMainLooper()).post {
+                                        try { recognizer.destroy() } catch (_: Exception) {}
+                                        progressCb(60, "$localeTag download scheduled by Google Speech Services...")
+                                        doneCb(true, "⏳ Google Speech scheduled $localeTag pack download (keep internet ON, then tap Check & Connect).")
+                                    }
+                                }
+
+                                override fun onError(error: Int) {
+                                    Handler(Looper.getMainLooper()).post {
+                                        try { recognizer.destroy() } catch (_: Exception) {}
+                                        if (allowFallbackOnError && (onDeviceOk || anySys)) {
+                                            progressCb(15, "Retrying $localeTag download via system recognizer...")
+                                            startDownloadPass(useDirectBound = false, allowFallbackOnError = false)
+                                            return@post
+                                        }
+                                        doneCb(false, "Download error ($error) for $localeTag. Tap 'Google Speech App / Voice Input' to select Google Speech & Synthesis, or 'Open Google Speech Bangla Pack Installer'.")
                                     }
                                 }
                             }
-
-                            override fun onScheduled() {
-                                Handler(Looper.getMainLooper()).post {
-                                    try { recognizer.destroy() } catch (_: Exception) {}
-                                    progressCb(60, "$localeTag download scheduled by Google Speech Services...")
-                                    doneCb(true, "⏳ Google Speech Services scheduled $localeTag pack download (keep Wi-Fi/Data on, then tap Check & Connect).")
-                                }
-                            }
-
-                            override fun onError(error: Int) {
-                                Handler(Looper.getMainLooper()).post {
-                                    try { recognizer.destroy() } catch (_: Exception) {}
-                                    doneCb(false, "Model download error ($error) for $localeTag. Try tapping Install/Open Google Speech Services.")
-                                }
-                            }
+                        )
+                    } catch (e: Exception) {
+                        try { recognizer.destroy() } catch (_: Exception) {}
+                        if (allowFallbackOnError && (onDeviceOk || anySys)) {
+                            startDownloadPass(useDirectBound = false, allowFallbackOnError = false)
+                            return
                         }
-                    )
-                } catch (e: Exception) {
-                    try { recognizer.destroy() } catch (_: Exception) {}
-                    doneCb(false, "Download error: ${e.message}")
-                }
-            } else {
-                try {
-                    recognizer.triggerModelDownload(dlIntent)
-                    try { recognizer.destroy() } catch (_: Exception) {}
-                    progressCb(80, "Triggered system download for $localeTag...")
-                    doneCb(true, "✅ Triggered Google Speech download for $localeTag. Wait a few seconds and tap Check & Connect.")
-                } catch (e: Exception) {
-                    try { recognizer.destroy() } catch (_: Exception) {}
-                    doneCb(false, "Trigger failed: ${e.message}")
+                        doneCb(false, "Download error: ${e.message}")
+                    }
+                } else {
+                    try {
+                        recognizer.triggerModelDownload(dlIntent)
+                        try { recognizer.destroy() } catch (_: Exception) {}
+                        progressCb(80, "Triggered Google Speech download for $localeTag...")
+                        doneCb(true, "✅ Triggered Google Speech download for $localeTag. Wait a few seconds and tap Check & Connect.")
+                    } catch (e: Exception) {
+                        try { recognizer.destroy() } catch (_: Exception) {}
+                        if (allowFallbackOnError && (onDeviceOk || anySys)) {
+                            startDownloadPass(useDirectBound = false, allowFallbackOnError = false)
+                            return
+                        }
+                        doneCb(false, "Trigger failed: ${e.message}")
+                    }
                 }
             }
+
+            startDownloadPass(useDirectBound = boundComp != null, allowFallbackOnError = true)
         }
     }
 
     fun openGoogleSpeechPlayStoreOrSettings(context: Context): String {
-        val intents = listOf(
-            Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.tts")),
-            Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=com.google.android.tts")),
-            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
-            Intent("com.android.settings.TTS_SETTINGS")
-        )
+        val installed = isPackageInstalled(context, "com.google.android.tts")
+        val intents = if (installed) {
+            listOf(
+                Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+                Intent("com.android.settings.TTS_SETTINGS"),
+                Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).setPackage("com.google.android.tts"),
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:com.google.android.tts"))
+            )
+        } else {
+            listOf(
+                Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.tts")),
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=com.google.android.tts")),
+                Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)
+            )
+        }
         for (i in intents) {
             try {
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(i)
-                return "Opened Google Speech Services installer/settings."
+                return if (installed) {
+                    "Select 'Speech Recognition & Synthesis from Google' in Voice Input / TTS Settings."
+                } else {
+                    "Opened Play Store for Speech Recognition & Synthesis from Google."
+                }
             } catch (_: Exception) {
             }
         }
-        return "Could not open Play Store or Voice Settings on this ROM."
+        return "Could not open Google Speech settings or Play Store on this ROM."
     }
 
     fun openOfflineSpeechPackSettings(context: Context): String {
         val candidates = listOf(
+            Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).setPackage("com.google.android.tts"),
+            Intent().setClassName("com.google.android.tts", "com.google.android.tts.local.voicepack.ui.VoiceDataInstallActivity"),
             Intent().setClassName("com.google.android.tts", "com.google.android.apps.speech.tts.googletts.settings.OfflineSpeechRecognitionSettingsActivity"),
-            Intent().setClassName("com.google.android.googlequicksearchbox", "com.google.android.voicesearch.greco3.languagepack.InstallActivity"),
-            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
             Intent("com.android.settings.TTS_SETTINGS"),
+            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:com.google.android.tts")),
             Intent(Settings.ACTION_SETTINGS)
         )
         for (i in candidates) {
             try {
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(i)
-                return "Opened Offline Speech Pack settings."
+                if (i.resolveActivity(context.packageManager) != null) {
+                    context.startActivity(i)
+                    return "Opened Speech Recognition & Synthesis from Google language downloader."
+                }
             } catch (_: Exception) {
             }
         }
-        return "Could not open speech pack settings."
+        for (i in candidates) {
+            try {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(i)
+                return "Opened Google Speech Pack Settings."
+            } catch (_: Exception) {
+            }
+        }
+        return "Could not open Google Speech pack settings."
     }
 
-    private fun createPreferredRecognizer(
+    private fun createFallbackSystemRecognizer(
         appCtx: Context,
-        boundComp: ComponentName?,
         onDeviceOk: Boolean
     ): SpeechRecognizer? {
         if (onDeviceOk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -696,17 +805,27 @@ object VoiceEngine {
             } catch (_: Exception) {
             }
         }
+        return try {
+            if (SpeechRecognizer.isRecognitionAvailable(appCtx)) SpeechRecognizer.createSpeechRecognizer(appCtx) else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun createPreferredRecognizer(
+        appCtx: Context,
+        boundComp: ComponentName?,
+        onDeviceOk: Boolean
+    ): SpeechRecognizer? {
+        // Priority 1: Always bind directly to "Speech Recognition & Synthesis from Google" (com.google.android.tts) if available
         if (boundComp != null) {
             try {
                 return SpeechRecognizer.createSpeechRecognizer(appCtx, boundComp)
             } catch (_: Exception) {
             }
         }
-        return try {
-            if (SpeechRecognizer.isRecognitionAvailable(appCtx)) SpeechRecognizer.createSpeechRecognizer(appCtx) else null
-        } catch (_: Exception) {
-            null
-        }
+        // Priority 2: System on-device or default recognizer fallback
+        return createFallbackSystemRecognizer(appCtx, onDeviceOk)
     }
 
     private fun transcribeWithAndroidSpeechRecognizer(
@@ -722,9 +841,24 @@ object VoiceEngine {
         if (!onDeviceOk && !sysOk && boundComp == null) return ""
 
         val languages = listOf("bn-BD", "en-US")
+        // 1. Direct Google Speech Services pass (offline preferred if requested)
         for (lang in languages) {
             val out = runSingleRecognizerPass(appCtx, pcmFile, lang, onDeviceOk, boundComp, preferOffline)
             if (out.isNotBlank()) return out
+        }
+        // 2. If offline pass returned empty, retry Google Speech Services without strict offline lock (still 0 Gemini AI tokens)
+        if (preferOffline) {
+            for (lang in languages) {
+                val out = runSingleRecognizerPass(appCtx, pcmFile, lang, onDeviceOk, boundComp, false)
+                if (out.isNotBlank()) return out
+            }
+        }
+        // 3. Fallback to system on-device recognizer if explicit ComponentName failed on this ROM
+        if (boundComp != null && onDeviceOk) {
+            for (lang in languages) {
+                val out = runSingleRecognizerPass(appCtx, pcmFile, lang, true, null, preferOffline)
+                if (out.isNotBlank()) return out
+            }
         }
         return ""
     }
@@ -839,15 +973,22 @@ object VoiceEngine {
     fun speakLocalPreview(context: Context, text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        val appCtx = context.applicationContext
+        val googleTtsInstalled = isPackageInstalled(appCtx, "com.google.android.tts")
         try {
             if (previewTts == null) {
-                previewTts = TextToSpeech(context.applicationContext) { status ->
+                val listener = TextToSpeech.OnInitListener { status ->
                     if (status == TextToSpeech.SUCCESS) {
                         try {
                             previewTts?.language = Locale("bn", "BD")
                             previewTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "wanexus_preview")
                         } catch (_: Exception) {}
                     }
+                }
+                previewTts = if (googleTtsInstalled) {
+                    TextToSpeech(appCtx, listener, "com.google.android.tts")
+                } else {
+                    TextToSpeech(appCtx, listener)
                 }
             } else {
                 previewTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "wanexus_preview")
