@@ -416,7 +416,7 @@ object VoiceEngine {
     fun isPackageInstalled(context: Context, pkg: String): Boolean {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+                context.packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
             } else {
                 @Suppress("DEPRECATION")
                 context.packageManager.getPackageInfo(pkg, 0)
@@ -431,7 +431,7 @@ object VoiceEngine {
         return try {
             val intent = Intent("android.speech.RecognitionService")
             val services = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0))
+                context.packageManager.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0L))
             } else {
                 @Suppress("DEPRECATION")
                 context.packageManager.queryIntentServices(intent, 0)
@@ -484,21 +484,26 @@ object VoiceEngine {
         }
 
         Handler(Looper.getMainLooper()).post {
-            var recognizer: SpeechRecognizer? = null
+            val activeRecognizer = try {
+                createPreferredRecognizer(appCtx, boundComp, onDeviceOk)
+            } catch (e: Exception) {
+                val summary = "Speech check error: ${e.message}"
+                onResult(SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary))
+                return@post
+            }
+            if (activeRecognizer == null) {
+                val summary = "Google Speech Services: ${if (googleTts) "Installed" else "Not Installed"} · No RecognitionService found."
+                val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
+                store?.saveSpeechConnectionStatus("", summary)
+                onResult(st)
+                return@post
+            }
             try {
-                recognizer = createPreferredRecognizer(appCtx, boundComp, onDeviceOk)
-                if (recognizer == null) {
-                    val summary = "Google Speech Services: ${if (googleTts) "Installed" else "Not Installed"} · No RecognitionService found."
-                    val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
-                    store?.saveSpeechConnectionStatus("", summary)
-                    onResult(st)
-                    return@post
-                }
                 val probeIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
                 }
-                recognizer.checkRecognitionSupport(
+                activeRecognizer.checkRecognitionSupport(
                     probeIntent,
                     speechExecutor,
                     object : RecognitionSupportCallback {
@@ -527,7 +532,7 @@ object VoiceEngine {
                             )
                             store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
                             Handler(Looper.getMainLooper()).post {
-                                try { recognizer.destroy() } catch (_: Exception) {}
+                                try { activeRecognizer.destroy() } catch (_: Exception) {}
                                 onResult(st)
                             }
                         }
@@ -537,14 +542,14 @@ object VoiceEngine {
                             val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
                             store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
                             Handler(Looper.getMainLooper()).post {
-                                try { recognizer.destroy() } catch (_: Exception) {}
+                                try { activeRecognizer.destroy() } catch (_: Exception) {}
                                 onResult(st)
                             }
                         }
                     }
                 )
             } catch (e: Exception) {
-                try { recognizer?.destroy() } catch (_: Exception) {}
+                try { activeRecognizer.destroy() } catch (_: Exception) {}
                 val summary = "Speech check error: ${e.message}"
                 onResult(SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary))
             }
@@ -737,13 +742,15 @@ object VoiceEngine {
 
         mainHandler.post {
             try {
-                pfd = ParcelFileDescriptor.open(pcmFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                recognizer = createPreferredRecognizer(appCtx, boundComp, useOnDevice)
-                if (recognizer == null) {
+                val activePfd = ParcelFileDescriptor.open(pcmFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                pfd = activePfd
+                val activeRecognizer = createPreferredRecognizer(appCtx, boundComp, useOnDevice)
+                if (activeRecognizer == null) {
                     latch.countDown()
                     return@post
                 }
-                recognizer?.setRecognitionListener(object : RecognitionListener {
+                recognizer = activeRecognizer
+                activeRecognizer.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {}
                     override fun onBeginningOfSpeech() {}
                     override fun onRmsChanged(rmsdB: Float) {}
@@ -770,13 +777,13 @@ object VoiceEngine {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
                     putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
-                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, activePfd)
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, TARGET_SAMPLE_RATE)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 }
-                recognizer?.startListening(intent)
+                activeRecognizer.startListening(intent)
             } catch (_: Exception) {
                 latch.countDown()
             }
