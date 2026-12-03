@@ -1116,16 +1116,7 @@ class WhatsAppBotService : Service() {
             )
         }
 
-        fun resolveTargetMemberJid(): String {
-            val firstMention = mentionedJids.firstOrNull { it.isNotBlank() }
-            if (!firstMention.isNullOrBlank()) return firstMention
-            if (quotedSenderJid.isNotBlank()) return quotedSenderJid
-            val digits = SelfChatCopilot.normalizePhoneDigits(arg)
-            if (digits.length >= 10) return "$digits@s.whatsapp.net"
-            return ""
-        }
-
-        val replyRes = when (cmd) {
+        when (cmd) {
             "help", "menu", "commands", "cmds" -> {
                 if (!authorizedControl && isGroup) return false
                 replyCmd(SelfChatCopilot.buildFullEnglishCommandList(settings, store, currentStatus))
@@ -1144,9 +1135,7 @@ class WhatsAppBotService : Service() {
                 replyCmd(msg)
                 return true
             }
-            else -> null
         }
-        val _ignored = replyRes
         return handleDotCommandRemaining(
             cmd, arg, argLower, rawText, chatJid, senderJid, msgId, isGroup,
             senderIsAdmin, botIsAdmin, isSelfChat, isFromMe, quotedStanzaID, quotedSenderJid, mentionedJids, groupName, settings

@@ -26,7 +26,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '9.6.0'
-          cache-provider: basic
+          cache-disabled: true
 
       - name: Install Android SDK packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"'
@@ -35,12 +35,21 @@ jobs:
         env:
           GOTOOLCHAIN: auto
         run: |
-          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "$NDK_DIR" ] && [ -d "$ANDROID_HOME/ndk" ]; then
+            NDK_DIR="$(ls -1d "$ANDROID_HOME/ndk"/* | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          echo "Using Android NDK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
           GOPATH_BIN="$(go env GOPATH)/bin"
           echo "$GOPATH_BIN" >> "$GITHUB_PATH"
           export PATH="$GOPATH_BIN:$PATH"
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="$NDK_DIR"
           go install golang.org/x/mobile/cmd/gomobile@latest
           go install golang.org/x/mobile/cmd/gobind@latest
           gomobile init
@@ -55,6 +64,7 @@ jobs:
           go get go.mau.fi/whatsmeow@latest modernc.org/sqlite@latest golang.org/x/mobile/bind@latest google.golang.org/protobuf@latest
           go mod tidy
           gomobile bind -v -target=android/arm64,android/arm -androidapi 26 -o ../app/libs/whatsmeow.aar .
+          test -s ../app/libs/whatsmeow.aar
 
       - name: Compute monotonic app version
         run: |
@@ -86,7 +96,13 @@ jobs:
 
       - name: Build debug APK
         working-directory: android-app
-        run: gradle :app:assembleDebug -PappVersionCode="${{ env.APP_VER_CODE }}" -PappVersionName="${{ env.APP_VER_NAME }}" -PdebugKeystorePath="${{ env.DEBUG_KEYSTORE_PATH }}" --no-daemon --stacktrace
+        run: |
+          gradle :app:assembleDebug \
+            -PappVersionCode="${{ env.APP_VER_CODE }}" \
+            -PappVersionName="${{ env.APP_VER_NAME }}" \
+            -PdebugKeystorePath="${{ env.DEBUG_KEYSTORE_PATH }}" \
+            --no-daemon \
+            --console=plain
 
       - name: Verify APK signature and manifest
         run: '"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs android-app/app/build/outputs/apk/debug/app-debug.apk'
