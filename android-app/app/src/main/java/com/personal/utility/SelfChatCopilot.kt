@@ -22,6 +22,24 @@ object SelfChatCopilot {
         "member", "person", "someone", "contact", "number", "him", "her", "them", "only"
     )
 
+    private val ANTI_LINK_PAT = Regex(
+        """(?<![a-z])anti[\s-]?link(?![a-z])|অ্যান্টি\s*লি[ংঙ]্?ক|এন্টি\s*লি[ংঙ]্?ক|এন্ট্রি\s*লি[ংঙ]্?ক|লিংক\s*(?:ব্লক|ডিলিট|বন্ধ|অফ|চালু|অন|সতর্ক|কিক)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ANTI_STICKER_PAT = Regex(
+        """(?<![a-z])anti[\s-]?sticker(?![a-z])|অ্যান্টি\s*স্টিকার|এন্টি\s*স্টিকার|এন্ট্রি\s*স্টিকার|স্টিকার\s*(?:ব্লক|ডিলিট|বন্ধ|অফ|চালু|অন|সতর্ক|কিক)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ANTI_BAD_PAT = Regex(
+        """(?<![a-z])(?:anti[\s-]?bad|bad\s*word)(?![a-z])|অ্যান্টি\s*ব্যাড|এন্টি\s*ব্যাড|এন্ট্রি\s*ব্যাড|গালি\s*(?:ব্লক|ফিল্টার|বন্ধ|অফ|চালু|অন)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val STRICT_ADMIN_PAT = Regex(
+        """(?<![a-z])strict[\s-]?admin(?![a-z])|স্ট্রিক্ট\s*(?:এডমিন|অ্যাডমিন)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GROUP_AI_PAT = Regex("""(?:গ্রুপ\s*এআই|group\s*ai|groupai)""", RegexOption.IGNORE_CASE)
+
     fun banglaDigitsToAscii(raw: String): String {
         val map = mapOf('০' to '0', '১' to '1', '২' to '2', '৩' to '3', '৪' to '4', '৫' to '5', '৬' to '6', '৭' to '7', '৮' to '8', '৯' to '9')
         val sb = StringBuilder(raw.length)
@@ -73,16 +91,84 @@ object SelfChatCopilot {
         }
     }
 
-    private fun resolveTargetGroup(lower: String, groups: List<Pair<String, String>>): Pair<String, String>? {
+    private fun isStatusQuestionNotCommand(lower: String): Boolean {
+        val asksQuestion = Regex(
+            """(?:\?|কতগুলো|কোন\s*কোন|আছে\s*কিনা|হয়েছে\s*কিনা|অবস্থা\s*কী|দেখাও\s*তো|বলতে\s*পারো|নাকি|ভালো\s*হবে|সুবিধা|অসুবিধা|ভালো\s*মন্দ|ভালো\s*না|কেমন\s*হবে|কি\s*হবে|কী\s*হবে|প্রবলেম\s*হবে|সমস্যা\s*হবে|pros|cons)""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(lower)
+        val hasImperativeVerb = Regex("""(?:করে\s*দাও|করে\s*দিন|করো\b|কর\b|দাও\b|রাখো\b|সেট\s*কর|turn\b|enable|disable|set\b)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        return asksQuestion && !hasImperativeVerb
+    }
+
+    private fun hasUnresolvedGroupPlaceholder(lower: String, resolvedGroup: Pair<String, String>?): Boolean {
+        if (resolvedGroup != null) return false
+        return Regex("""(?:অমুক\s*গ্রুপ|কোনো\s*(?:একটা|একটি)\s*গ্রুপ|একটা\s*গ্রুপ|একটি\s*গ্রুপ|that\s*group)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+    }
+
+    private fun resolveTargetGroup(rawOrLower: String, groups: List<Pair<String, String>>): Pair<String, String>? {
+        if (groups.isEmpty()) return null
+        val lower = rawOrLower.lowercase()
         val asciiLower = banglaDigitsToAscii(lower)
-        val idxMatch = Regex("""(?:#|group\s*#?)(\d{1,3})\b""", RegexOption.IGNORE_CASE).find(asciiLower)
+        val idxMatch = Regex("""(?:#|group\s*#?|গ্রুপ\s*#?)(\d{1,3})\b|(\d{1,3})\s*(?:নং|নম্বর)\s*গ্রুপ""", RegexOption.IGNORE_CASE).find(asciiLower)
         if (idxMatch != null) {
-            val idx = idxMatch.groupValues[1].toIntOrNull()?.minus(1) ?: -1
+            val numStr = idxMatch.groupValues[1].ifBlank { idxMatch.groupValues[2] }
+            val idx = numStr.toIntOrNull()?.minus(1) ?: -1
             if (idx in groups.indices) return groups[idx]
         }
-        return groups.firstOrNull { (_, name) ->
-            name.isNotBlank() && lower.contains(name.lowercase())
+
+        // Exact substring match (longest group name first)
+        groups.filter { it.second.isNotBlank() }
+            .sortedByDescending { it.second.length }
+            .firstOrNull { (_, name) -> lower.contains(name.lowercase()) }
+            ?.let { return it }
+
+        // Symbol-stripped clean substring match
+        fun cleanWords(s: String): String = s.lowercase()
+            .replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+        val cleanCmd = cleanWords(asciiLower)
+        groups.filter { it.second.isNotBlank() }
+            .sortedByDescending { it.second.length }
+            .firstOrNull { (_, name) ->
+                val cn = cleanWords(name)
+                cn.length >= 2 && cleanCmd.contains(cn)
+            }
+            ?.let { return it }
+
+        // Token + Bangla-to-English phonetic skeleton matching
+        val cmdTokens = cleanCmd.split(Regex("""\s+"""))
+            .map { it.replace(Regex("""(?:ের|কে|র|তে|য়ে|য়ে)$"""), "").trim() }
+            .filter { it.length >= 2 && it !in NON_NAME_STOPWORDS && it !in setOf("অ্যান্টি", "এন্টি", "এন্ট্রি", "লিংক", "স্টিকার", "চালু", "বন্ধ", "অফ", "অন", "delete", "warn", "kick", "off", "on") }
+        if (cmdTokens.isEmpty()) return null
+        val cmdSkeletons = cmdTokens.map { BotConfigStore.banglaToPhoneticSkeleton(it) }.filter { it.length >= 2 }
+
+        var bestGroup: Pair<String, String>? = null
+        var bestScore = 0
+        for (grp in groups) {
+            val gClean = cleanWords(grp.second)
+            if (gClean.isBlank()) continue
+            val gTokens = gClean.split(Regex("""\s+""")).filter { it.length >= 2 }
+            val gFullSkel = BotConfigStore.banglaToPhoneticSkeleton(gClean)
+            var score = 0
+            for (tok in cmdTokens) {
+                if (gTokens.any { it == tok || (tok.length >= 4 && it.contains(tok)) }) score += 5
+            }
+            for (cSkel in cmdSkeletons) {
+                if (gFullSkel.isNotEmpty() && cSkel.length >= 3 && gFullSkel.contains(cSkel)) score += 3
+                for (gt in gTokens) {
+                    val gs = BotConfigStore.banglaToPhoneticSkeleton(gt)
+                    if (gs.length >= 2 && (gs == cSkel || (cSkel.length >= 3 && gs.contains(cSkel)))) {
+                        score += 5
+                    }
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestGroup = grp
+            }
         }
+        return if (bestScore >= 5) bestGroup else null
     }
 
     private fun detectStyleFromText(text: String): String {
@@ -212,6 +298,22 @@ object SelfChatCopilot {
         onSettingsChanged: (BotSettings) -> Unit
     ): String {
         val cleanText = rawText.trim().removePrefix(".").trim()
+        val reply = processCommandInternal(cleanText, store, statusLabel, contextChatJid, contextGroupName, onSettingsChanged)
+        if (cleanText.isNotBlank() && reply.isNotBlank()) {
+            store.appendTurn("SELF_COPILOT", "user", cleanText.take(900))
+            store.appendTurn("SELF_COPILOT", "assistant", reply.take(1200))
+        }
+        return reply
+    }
+
+    private fun processCommandInternal(
+        cleanText: String,
+        store: BotConfigStore,
+        statusLabel: String,
+        contextChatJid: String,
+        contextGroupName: String,
+        onSettingsChanged: (BotSettings) -> Unit
+    ): String {
         val lower = cleanText.lowercase()
         val settings = store.loadSettings()
 
@@ -227,11 +329,12 @@ object SelfChatCopilot {
 
         // 3. Status
         if (Regex("""^(?:status|স্ট্যাটাস|খবর|রিপোর্ট|ড্যাশবোর্ড)$""", RegexOption.IGNORE_CASE).matches(lower) ||
-            Regex("""(?:bot\s*status|show\s*status|স্ট্যাটাস\s*দেখাও)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+            Regex("""(?:bot\s*status|show\s*status|বট\s*স্ট্যাটাস)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
         ) {
             val daily = store.getDailyReplyCount()
             val policies = store.getContactPolicies()
             val savedContacts = store.getAllUnifiedContacts(includeWhatsAppStore = true)
+            val storyCount = store.getRecentStories(25, 36).size
             val activeFocus = if (contextChatJid.endsWith("@g.us")) {
                 store.getGroupFocusRule(contextChatJid)
             } else {
@@ -243,7 +346,7 @@ object SelfChatCopilot {
                 appendLine("• Master Bot: *${if (settings.masterEnabled) "ON" else "OFF"}* | Zero-Token: *${if (settings.zeroTokenMode) "ON (0 API Tokens)" else "OFF (AI API)"}*")
                 appendLine("• Auto-Reply (DM): *${if (settings.autoReplyEnabled) "ON" else "OFF"}* | Cooldown: *${settings.dmCooldownSec}s*")
                 appendLine("• Group AI: *${if (settings.groupAiEnabled) "ON" else "OFF"}* (${settings.groupAiMode})")
-                appendLine("• Reactions: *${if (settings.reactionsEnabled) "ON" else "OFF"}* | Story Auto: *${if (settings.storyAutoEnabled) "ON" else "OFF"}*")
+                appendLine("• Reactions: *${if (settings.reactionsEnabled) "ON" else "OFF"}* | Story Auto: *${if (settings.storyAutoEnabled) "ON" else "OFF"}* (Saved: *$storyCount*)")
                 appendLine("• Anti-Link (Global): *${if (settings.antiLinkEnabled) "ON (${settings.antiLinkAction})" else "OFF"}*")
                 appendLine("• Anti-Sticker (Global): *${if (settings.antiStickerEnabled) "ON (${settings.antiStickerAction})" else "OFF"}*")
                 appendLine("• Strict Admin Mod: *${if (settings.strictAdminModeration) "ON" else "OFF"}*")
@@ -287,6 +390,7 @@ object SelfChatCopilot {
                 appendLine("• Absorbed Skills: *${st.enabledSkillCount}/${st.skillCount}* active (0-token matching)")
                 appendLine("• Dialect Dictionary: *${st.dialectCount}* regional entries")
                 appendLine("• Voice Reader: *$voiceStatus* | Voice Sample: *$sampleTag*")
+                appendLine("• Recent Stories Tracked: *${st.storyCount}* (write *stories* to review & reply)")
                 appendLine("• Saved Contacts: *${st.savedContactCount}* | Policies: *${st.policyCount}*")
                 append("• Unread Urgent Notes: *${st.unresolvedNoteCount}* (write *notes* to view)")
             }
@@ -393,6 +497,9 @@ object SelfChatCopilot {
             }
         }
 
+        // 3c. WhatsApp Stories / Status Inspection, Beauty Ranking & Self-Chat Replies
+        tryHandleStoryInspectOrReply(cleanText, lower, store, settings)?.let { return it }
+
         // 4. Direct AI Question (.ai <question> / ai <question>)
         Regex("""^(?:ai|gemini)\s+(.+)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(cleanText)?.let { m ->
             val q = m.groupValues[1].trim()
@@ -458,44 +565,46 @@ object SelfChatCopilot {
             return if (removed) "✅ Removed *$word* from Anti-Badword list." else "⚠️ Word not found in list."
         }
 
-        // 8. Group-targeted remote commands from Self-Chat (by #number or group name)
+        // 8. Group-targeted remote commands from Self-Chat (single clause; multi-clause goes to Section 13)
+        val isSingleClause = splitCompoundClauses(cleanText).size == 1
+        val isQuestionNotCmd = isStatusQuestionNotCommand(lower)
         val matchedGroup = resolveTargetGroup(lower, groups)
-        if (matchedGroup != null) {
+        if (isSingleClause && matchedGroup != null && !isQuestionNotCmd) {
             val (gJid, gName) = matchedGroup
 
-            if (Regex("""(?<![a-z])anti[\s-]?link(?![a-z])|অ্যান্টি\s*লিংক|এন্টি\s*লিংক""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            if (ANTI_LINK_PAT.containsMatchIn(lower)) {
                 val mode = parseModerationAction(lower)
                 store.setGroupAntilinkMode(gJid, mode)
                 return when (mode) {
-                    "off" -> "🛑 *Anti-Link OFF* for group *$gName*."
-                    "warn" -> "⚠️ *Anti-Link WARN Mode ON* for group *$gName* (warns link senders, 3/3 = kick)."
-                    "kick" -> "💥 *Anti-Link KICK Mode ON* for group *$gName* (deletes link + kicks sender)."
-                    else -> "🛡️ *Anti-Link DELETE Mode ON* for group *$gName* (silently deletes links, no SMS)."
+                    "off" -> "🛑 *$gName* গ্রুপের *Anti-Link OFF* করা হয়েছে।"
+                    "warn" -> "⚠️ *$gName* গ্রুপে *Anti-Link WARN Mode ON* (লিংক দিলে ৩ বারে কিক)।"
+                    "kick" -> "💥 *$gName* গ্রুপে *Anti-Link KICK Mode ON* (লিংক ডিলিট + কিক)।"
+                    else -> "🛡️ *$gName* গ্রুপে *Anti-Link DELETE Mode ON* (নীরবে লিংক ডিলিট করবে)।"
                 }
             }
 
-            if (Regex("""(?<![a-z])anti[\s-]?sticker(?![a-z])|এন্টি\s*স্টিকার|অ্যান্টি\s*স্টিকার""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            if (ANTI_STICKER_PAT.containsMatchIn(lower)) {
                 val mode = parseModerationAction(lower)
                 store.setGroupAntiStickerMode(gJid, mode)
                 return when (mode) {
-                    "off" -> "🛑 *Anti-Sticker OFF* for group *$gName*."
-                    "warn" -> "⚠️ *Anti-Sticker WARN Mode ON* for group *$gName* (warns sticker senders, 3/3 = kick)."
-                    "kick" -> "💥 *Anti-Sticker KICK Mode ON* for group *$gName* (deletes sticker + kicks sender)."
-                    else -> "🛡️ *Anti-Sticker DELETE Mode ON* for group *$gName* (silently deletes stickers, no SMS)."
+                    "off" -> "🛑 *$gName* গ্রুপের *Anti-Sticker OFF* করা হয়েছে।"
+                    "warn" -> "⚠️ *$gName* গ্রুপে *Anti-Sticker WARN Mode ON* (স্টিকারে সতর্কবার্তা, ৩/৩ = কিক)।"
+                    "kick" -> "💥 *$gName* গ্রুপে *Anti-Sticker KICK Mode ON* (স্টিকার ডিলিট + কিক)।"
+                    else -> "🛡️ *$gName* গ্রুপে *Anti-Sticker DELETE Mode ON* (নীরবে স্টিকার ডিলিট করবে)।"
                 }
             }
 
-            if (Regex("""(?<![a-z])(?:antibad|anti-bad|badword)(?![a-z])""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            if (ANTI_BAD_PAT.containsMatchIn(lower)) {
                 val mode = parseModerationAction(lower)
                 store.setGroupAntiBadMode(gJid, mode)
                 return if (mode == "off") {
-                    "🛑 *Anti-Badword OFF* for group *$gName*."
+                    "🛑 *$gName* গ্রুপের *Anti-Badword OFF* করা হয়েছে।"
                 } else {
-                    "🛡️ *Anti-Badword ($mode)* enabled for group *$gName*."
+                    "🛡️ *$gName* গ্রুপে *Anti-Badword ($mode)* চালু করা হয়েছে।"
                 }
             }
 
-            if (Regex("""(?<![a-z])strictadmin(?![a-z])|স্ট্রিক্ট\s*এডমিন""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            if (STRICT_ADMIN_PAT.containsMatchIn(lower)) {
                 val turnOn = Regex("""(?<![a-z])(?:on|enable)(?![a-z])|অন|চালু""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
                 val turnOff = Regex("""(?<![a-z])(?:off|disable)(?![a-z])|অফ|বন্ধ""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
                 if (turnOn || turnOff) {
@@ -536,12 +645,12 @@ object SelfChatCopilot {
                 }
             }
 
-            if (Regex("""(?:গ্রুপ\s*এআই|group\s*ai|groupai)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            if (GROUP_AI_PAT.containsMatchIn(lower)) {
                 val turnOn = Regex("""(?:অন|চালু|\bon\b|enable)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
                 val turnOff = Regex("""(?:অফ|বন্ধ|\boff\b|disable)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
                 if (turnOn || turnOff) {
                     store.setGroupAiForChat(gJid, turnOn)
-                    return "${if (turnOn) "✅" else "🛑"} *Group AI ${if (turnOn) "ON" else "OFF"}* for *$gName*!"
+                    return "${if (turnOn) "✅" else "🛑"} *$gName* গ্রুপের *Group AI ${if (turnOn) "ON" else "OFF"}* করা হয়েছে!"
                 }
             }
 
@@ -608,56 +717,77 @@ object SelfChatCopilot {
             }
         }
 
-        // 9. Global Anti-Link, Anti-Sticker & Anti-Badword controls (clears per-group overrides so global rules apply everywhere)
-        if (Regex("""^(?:antilink|anti-link|অ্যান্টি\s*লিংক|এন্টি\s*লিংক)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ||
-            Regex("""(?:অ্যান্টি\s*লিংক|এন্টি\s*লিংক|antilink)\s*(?:delete|warn|kick|অন|অফ|চালু|বন্ধ|on|off)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        // Guard: if user says "অমুক গ্রুপের এন্ট্রি লিংক অফ..." without naming a real group, ask instead of overwriting Global!
+        val hasExplicitToggleVerb = Regex("""(?:অন|অফ|চালু|বন্ধ|delete|warn|kick|\bon\b|\boff\b|enable|disable|ডিলিট|সতর্ক|কিক|ব্লক)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        if (isSingleClause && !isQuestionNotCmd && hasExplicitToggleVerb && hasUnresolvedGroupPlaceholder(lower, matchedGroup) &&
+            (ANTI_LINK_PAT.containsMatchIn(lower) || ANTI_STICKER_PAT.containsMatchIn(lower) || ANTI_BAD_PAT.containsMatchIn(lower) || GROUP_AI_PAT.containsMatchIn(lower))
         ) {
-            val mode = parseModerationAction(lower)
-            val updated = if (mode == "off") {
-                settings.copy(antiLinkEnabled = false)
-            } else {
-                settings.copy(antiLinkEnabled = true, antiLinkAction = mode)
-            }
-            store.clearGroupModerationOverrides("antilink")
-            store.saveSettings(updated); onSettingsChanged(updated)
-            return when (mode) {
-                "off" -> "🛑 *Global Anti-Link* turned OFF (applied to all groups)."
-                "warn" -> "⚠️ *Global Anti-Link WARN Mode* turned ON (warns link senders across all groups)."
-                "kick" -> "💥 *Global Anti-Link KICK Mode* turned ON (deletes link + kicks sender in all groups)."
-                else -> "🛡️ *Global Anti-Link DELETE Mode* turned ON (silently deletes links across all groups)."
-            }
+            return buildGroupPickerPrompt(groupSummaries)
         }
 
-        if (Regex("""^(?:antisticker|anti-sticker|এন্টি\s*স্টিকার|অ্যান্টি\s*স্টিকার)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ||
-            Regex("""(?:এন্টি\s*স্টিকার|অ্যান্টি\s*স্টিকার|antisticker)\s*(?:delete|warn|kick|অন|অফ|চালু|বন্ধ|on|off)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
-        ) {
-            val mode = parseModerationAction(lower)
-            val updated = if (mode == "off") {
-                settings.copy(antiStickerEnabled = false)
-            } else {
-                settings.copy(antiStickerEnabled = true, antiStickerAction = mode)
-            }
-            store.clearGroupModerationOverrides("antisticker")
-            store.saveSettings(updated); onSettingsChanged(updated)
-            return when (mode) {
-                "off" -> "🛑 *Global Anti-Sticker* turned OFF (applied to all groups)."
-                "warn" -> "⚠️ *Global Anti-Sticker WARN Mode* turned ON (warns sticker senders across all groups)."
-                "kick" -> "💥 *Global Anti-Sticker KICK Mode* turned ON (deletes sticker + kicks sender in all groups)."
-                else -> "🛡️ *Global Anti-Sticker DELETE Mode* turned ON (silently deletes stickers across all groups)."
-            }
-        }
+        // 9. Global Anti-Link, Anti-Sticker & Anti-Badword controls (only when no specific group is mentioned & not a status question)
+        val mentionsNamedGroupOnly = matchedGroup == null &&
+            !Regex("""(?:সব\s*গ্রুপ|সকল\s*গ্রুপ|global|all\s*groups)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) &&
+            Regex("""[A-Za-z0-9\u0980-\u09FF._-]{2,}\s*গ্রুপ(?:ের|ে)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
 
-        if (Regex("""^(?:antibad|anti-bad|অ্যান্টি\s*ব্যাড)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-            val mode = parseModerationAction(lower)
-            if (groups.isEmpty()) return "⚠️ কোনো জয়েন করা গ্রুপ পাওয়া যায়নি।"
-            for ((gJid, _) in groups) {
-                store.setGroupAntiBadMode(gJid, mode)
+        if (isSingleClause && !isQuestionNotCmd && matchedGroup == null && !mentionsNamedGroupOnly) {
+            if (ANTI_LINK_PAT.containsMatchIn(lower) &&
+                Regex("""(?:delete|warn|kick|অন|অফ|চালু|বন্ধ|on|off|ডিলিট|সতর্ক|কিক|ব্লক)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+            ) {
+                val mode = parseModerationAction(lower)
+                val updated = if (mode == "off") {
+                    settings.copy(antiLinkEnabled = false)
+                } else {
+                    settings.copy(antiLinkEnabled = true, antiLinkAction = mode)
+                }
+                store.clearGroupModerationOverrides("antilink")
+                store.saveSettings(updated); onSettingsChanged(updated)
+                return when (mode) {
+                    "off" -> "🛑 *Global Anti-Link* turned OFF (সব গ্রুপে বন্ধ করা হয়েছে)।"
+                    "warn" -> "⚠️ *Global Anti-Link WARN Mode* turned ON (সব গ্রুপে সতর্কবার্তা মোড চালু)।"
+                    "kick" -> "💥 *Global Anti-Link KICK Mode* turned ON (সব গ্রুপে লিংক ডিলিট + কিক চালু)।"
+                    else -> "🛡️ *Global Anti-Link DELETE Mode* turned ON (সব গ্রুপে নীরবে লিংক ডিলিট করবে)।"
+                }
             }
-            return if (mode == "off") {
-                "🛑 *Anti-Badword* turned OFF across all *${groups.size}* groups."
-            } else {
-                "🛡️ *Anti-Badword ($mode)* enabled across all *${groups.size}* groups."
+
+            if (ANTI_STICKER_PAT.containsMatchIn(lower) &&
+                Regex("""(?:delete|warn|kick|অন|অফ|চালু|বন্ধ|on|off|ডিলিট|সতর্ক|কিক|ব্লক)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+            ) {
+                val mode = parseModerationAction(lower)
+                val updated = if (mode == "off") {
+                    settings.copy(antiStickerEnabled = false)
+                } else {
+                    settings.copy(antiStickerEnabled = true, antiStickerAction = mode)
+                }
+                store.clearGroupModerationOverrides("antisticker")
+                store.saveSettings(updated); onSettingsChanged(updated)
+                return when (mode) {
+                    "off" -> "🛑 *Global Anti-Sticker* turned OFF (সব গ্রুপে বন্ধ করা হয়েছে)।"
+                    "warn" -> "⚠️ *Global Anti-Sticker WARN Mode* turned ON (সব গ্রুপে সতর্কবার্তা মোড চালু)।"
+                    "kick" -> "💥 *Global Anti-Sticker KICK Mode* turned ON (সব গ্রুপে স্টিকার ডিলিট + কিক চালু)।"
+                    else -> "🛡️ *Global Anti-Sticker DELETE Mode* turned ON (সব গ্রুপে নীরবে স্টিকার ডিলিট করবে)।"
+                }
             }
+
+            if (ANTI_BAD_PAT.containsMatchIn(lower) &&
+                Regex("""(?:delete|warn|kick|অন|অফ|চালু|বন্ধ|on|off|ডিলিট|সতর্ক|কিক|ব্লক)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+            ) {
+                val mode = parseModerationAction(lower)
+                if (groups.isEmpty()) return "⚠️ কোনো জয়েন করা গ্রুপ পাওয়া যায়নি।"
+                for ((gJid, _) in groups) {
+                    store.setGroupAntiBadMode(gJid, mode)
+                }
+                return if (mode == "off") {
+                    "🛑 *Anti-Badword* turned OFF across all *${groups.size}* groups."
+                } else {
+                    "🛡️ *Anti-Badword ($mode)* enabled across all *${groups.size}* groups."
+                }
+            }
+        } else if (isSingleClause && !isQuestionNotCmd && hasExplicitToggleVerb && mentionsNamedGroupOnly &&
+            (ANTI_LINK_PAT.containsMatchIn(lower) || ANTI_STICKER_PAT.containsMatchIn(lower) || ANTI_BAD_PAT.containsMatchIn(lower))
+        ) {
+            return "⚠️ আপনি যে গ্রুপটির কথা বলছেন সেটি স্পষ্টভাবে চেনা যায়নি। নির্দিষ্ট গ্রুপের নম্বর (#1, #2) বা নাম লিখুন:\n" +
+                buildGroupPickerPrompt(groupSummaries)
         }
 
         // 9b. Explicit Group Focus Clear / "Talk to everyone together"
@@ -972,28 +1102,33 @@ object SelfChatCopilot {
         }
 
         // 13. Universal Natural-Language Multi-Clause Engine (Bengali First, English Second, Works 100% Zero-Token)
-        val universalResult = executeUniversalNaturalCommand(cleanText, store, groups, contextChatJid, contextGroupName, onSettingsChanged)
+        val universalResult = executeUniversalNaturalCommand(cleanText, store, groupSummaries, groups, contextChatJid, contextGroupName, onSettingsChanged)
         if (universalResult != null) {
             return universalResult
         }
 
-        // 14. AI Command Planner Fallback (ONLY when Zero-Token Mode is OFF and API keys exist)
+        // 14. Conversational AI Co-Pilot + Planner (ONLY when Zero-Token Mode is OFF and API keys exist)
         val currentSettings = store.loadSettings()
-        if (!currentSettings.zeroTokenMode && cleanText.length >= 6) {
+        val selfHistory = store.getExtendedTurns("SELF_COPILOT", 12)
+        if (!currentSettings.zeroTokenMode && cleanText.isNotBlank()) {
             val geminiKeys = store.getGeminiKeys()
             if (geminiKeys.isNotEmpty() || currentSettings.openRouterKey.isNotBlank()) {
-                val groupsSummary = groupSummaries.take(20).mapIndexed { i, (jid, name, count) ->
-                    "#${i + 1} $name ($count) [$jid]"
-                }.joinToString("; ").ifBlank { "none" }
+                val groupsOverview = store.buildGroupModerationOverview(groupSummaries, currentSettings)
                 val contactsSummary = store.getAllUnifiedContacts(true).takeLast(25).joinToString("; ") {
                     "${it.name} (+${it.phoneKey})"
                 }.ifBlank { "none" }
-                val plan = AiBrainEngine.parseUniversalCommandWithAi(
+                val storiesSummary = buildStoriesSummaryForAi(store)
+                val notesList = store.getUnresolvedInboxNotes(10)
+                val notesSummary = if (notesList.isEmpty()) "none" else notesList.joinToString("; ") { "${it.contactName}: ${it.summary}" }
+                val plan = AiBrainEngine.converseAndPlanInSelfChat(
                     settings = currentSettings,
                     geminiKeys = geminiKeys,
-                    rawCommand = cleanText,
-                    groupsSummary = groupsSummary,
+                    rawMessage = cleanText,
+                    selfChatHistory = selfHistory,
+                    groupsSummary = groupsOverview,
                     savedContactsSummary = contactsSummary,
+                    storiesSummary = storiesSummary,
+                    inboxNotesSummary = notesSummary,
                     contextGroupJid = contextChatJid
                 )
                 if (plan != null) {
@@ -1003,21 +1138,15 @@ object SelfChatCopilot {
             }
         }
 
-        // 15. Polite greeting or honest diagnostic when command was not recognized
-        if (Regex("""^(?:hi+|hello+|hey+|হাই|হ্যালো|কেমন আছ|সালাম).*$""", RegexOption.IGNORE_CASE).matches(lower)) {
-            return "👋 হ্যালো! *WaNexus 24/7* প্রস্তুত আছে (${if (currentSettings.zeroTokenMode) "0-Token Mode" else "API Mode"})।\n" +
-                "• সব কমান্ড দেখতে লিখুন: *commands*\n" +
-                "• স্ট্যাটাস দেখতে: *status*\n" +
-                "• উদাহরণ: _01711223344 নাম্বারে হাই লিখে ফ্লার্টিং শুরু করো_ বা _রাহুল কে তুই করে বলো_"
-        }
-
-        return "⚠️ আপনার নির্দেশটি স্পষ্টভাবে কমান্ড হিসেবে বোঝা যায়নি (কোনো অ্যাকশন চালানো হয়নি)।\n" +
-            "• কোন নির্দিষ্ট মানুষকে নির্দেশ দিতে সঠিক নাম্বার (যেমন *017XXXXXXXX*) বা সেভড নাম লিখুন।\n" +
-            "• উদাহরণ:\n" +
-            "  - _01711223344 রাহুল নামে সেভ করো তারপর ওকে নক করো_\n" +
-            "  - _রাহুল কে তুই বলো_ / _017... কে জান সোনা পাখি ময়না বলো_\n" +
-            "  - _অ্যান্টি লিংক চালু করো_ | _গ্রুপ #1 অ্যান্টি স্টিকার অন_\n" +
-            "• পুরো লিস্ট দেখতে লিখুন: *commands*"
+        // 15. Natural Offline / Zero-Token Conversational Co-Pilot (answers questions, pros/cons, stories, group moderation & follow-ups!)
+        return handleZeroTokenConversation(
+            cleanText = cleanText,
+            lower = lower,
+            store = store,
+            settings = currentSettings,
+            groupSummaries = groupSummaries,
+            selfHistory = selfHistory
+        )
     }
 
     private fun isTalkToEveryoneCommand(lower: String): Boolean {
@@ -1040,6 +1169,7 @@ object SelfChatCopilot {
     private fun executeUniversalNaturalCommand(
         cleanText: String,
         store: BotConfigStore,
+        groupSummaries: List<Triple<String, String, Int>>,
         groups: List<Pair<String, String>>,
         contextChatJid: String,
         contextGroupName: String,
@@ -1162,8 +1292,8 @@ object SelfChatCopilot {
                 }
             }
 
-            // Case C: Feature toggles inside natural Bengali sentences ("অটোরিপ্লাই চালু করো", "অ্যান্টি লিংক বন্ধ করো")
-            if (tryHandleNaturalToggleClause(cLower, store, onSettingsChanged, logs)) {
+            // Case C: Feature toggles inside natural Bengali sentences (respects group scope + voice-typing variants)
+            if (tryHandleNaturalToggleClause(clause, cLower, store, groupSummaries, groups, contextChatJid, onSettingsChanged, logs)) {
                 anyHandled = true
                 continue
             }
@@ -1284,33 +1414,104 @@ object SelfChatCopilot {
     }
 
     private fun tryHandleNaturalToggleClause(
+        rawClause: String,
         lower: String,
         store: BotConfigStore,
+        groupSummaries: List<Triple<String, String, Int>>,
+        groups: List<Pair<String, String>>,
+        contextChatJid: String,
         onSettingsChanged: (BotSettings) -> Unit,
         logs: MutableList<String>
     ): Boolean {
+        if (isStatusQuestionNotCommand(lower)) return false
         val turnOn = Regex("""(?:অন|চালু|সক্রিয়|\bon\b|enable|start)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
         val turnOff = Regex("""(?:অফ|বন্ধ|\boff\b|disable|stop)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
-        if (!turnOn && !turnOff) return false
+        val hasModAction = Regex("""(?<![a-z])(?:delete|warn|kick)(?![a-z])|ডিলিট|ওয়ার্ন|ওয়ার্ন|সতর্ক|কিক""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        if (!turnOn && !turnOff && !hasModAction) return false
+
+        val clauseGroup = resolveTargetGroup(rawClause, groups)
+            ?: contextChatJid.takeIf { it.endsWith("@g.us") }?.let { gj -> groups.firstOrNull { it.first == gj } }
+
+        if (hasUnresolvedGroupPlaceholder(lower, clauseGroup) &&
+            (ANTI_LINK_PAT.containsMatchIn(lower) || ANTI_STICKER_PAT.containsMatchIn(lower) || ANTI_BAD_PAT.containsMatchIn(lower) || GROUP_AI_PAT.containsMatchIn(lower))
+        ) {
+            logs.add(buildGroupPickerPrompt(groupSummaries))
+            return true
+        }
+
+        if (clauseGroup != null) {
+            val (gJid, gName) = clauseGroup
+            when {
+                ANTI_LINK_PAT.containsMatchIn(lower) -> {
+                    val mode = if (turnOff) "off" else parseModerationAction(lower)
+                    store.setGroupAntilinkMode(gJid, mode)
+                    logs.add("${if (mode == "off") "🛑" else "🛡️"} *$gName* গ্রুপের অ্যান্টি-লিংক ${if (mode == "off") "বন্ধ" else "চালু ($mode)"} করা হয়েছে।")
+                    return true
+                }
+                ANTI_STICKER_PAT.containsMatchIn(lower) -> {
+                    val mode = if (turnOff) "off" else parseModerationAction(lower)
+                    store.setGroupAntiStickerMode(gJid, mode)
+                    logs.add("${if (mode == "off") "🛑" else "🛡️"} *$gName* গ্রুপের অ্যান্টি-স্টিকার ${if (mode == "off") "বন্ধ" else "চালু ($mode)"} করা হয়েছে।")
+                    return true
+                }
+                ANTI_BAD_PAT.containsMatchIn(lower) -> {
+                    val mode = if (turnOff) "off" else parseModerationAction(lower)
+                    store.setGroupAntiBadMode(gJid, mode)
+                    logs.add("${if (mode == "off") "🛑" else "🛡️"} *$gName* গ্রুপের অ্যান্টি-ব্যাডওয়ার্ড ${if (mode == "off") "বন্ধ" else "চালু ($mode)"} করা হয়েছে।")
+                    return true
+                }
+                GROUP_AI_PAT.containsMatchIn(lower) -> {
+                    store.setGroupAiForChat(gJid, turnOn)
+                    logs.add("${if (turnOn) "✅" else "🛑"} *$gName* গ্রুপের Group AI ${if (turnOn) "চালু" else "বন্ধ"} করা হয়েছে।")
+                    return true
+                }
+                STRICT_ADMIN_PAT.containsMatchIn(lower) -> {
+                    store.setStrictAdminForGroup(gJid, turnOn)
+                    logs.add("${if (turnOn) "🛡️" else "🛑"} *$gName* গ্রুপের Strict Admin ${if (turnOn) "চালু" else "বন্ধ"} করা হয়েছে।")
+                    return true
+                }
+            }
+        }
+
+        val mentionsNamedGroupOnly = clauseGroup == null &&
+            !Regex("""(?:সব\s*গ্রুপ|সকল\s*গ্রুপ|global|all\s*groups)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) &&
+            Regex("""[A-Za-z0-9\u0980-\u09FF._-]{2,}\s*গ্রুপ(?:ের|ে)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        if (mentionsNamedGroupOnly &&
+            (ANTI_LINK_PAT.containsMatchIn(lower) || ANTI_STICKER_PAT.containsMatchIn(lower) || ANTI_BAD_PAT.containsMatchIn(lower))
+        ) {
+            logs.add("⚠️ নির্দিষ্ট গ্রুপটি চেনা যায়নি। নম্বর (#1, #2) বা সঠিক নাম বলুন:\n" + buildGroupPickerPrompt(groupSummaries))
+            return true
+        }
+
         val s = store.loadSettings()
         return when {
             Regex("""(?:জিরো\s*টোকেন|zero[\s-]?token)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
                 val u = s.copy(zeroTokenMode = turnOn); store.saveSettings(u); onSettingsChanged(u)
                 logs.add("${if (turnOn) "⚡" else "🌐"} জিরো-টোকেন অফলাইন মোড ${if (turnOn) "চালু (০ টোকেন)" else "বন্ধ"} হয়েছে।"); true
             }
-            Regex("""(?:অ্যান্টি\s*লিংক|এন্টি\s*লিংক|anti[\s-]?link)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+            ANTI_LINK_PAT.containsMatchIn(lower) -> {
                 val mode = if (turnOff) "off" else parseModerationAction(lower)
                 val u = if (mode == "off") s.copy(antiLinkEnabled = false) else s.copy(antiLinkEnabled = true, antiLinkAction = mode)
                 store.clearGroupModerationOverrides("antilink")
                 store.saveSettings(u); onSettingsChanged(u)
                 logs.add("${if (mode != "off") "🛡️" else "🛑"} গ্লোবাল অ্যান্টি-লিংক ${if (mode == "off") "বন্ধ" else "চালু ($mode)"} হয়েছে।"); true
             }
-            Regex("""(?:অ্যান্টি\s*স্টিকার|এন্টি\s*স্টিকার|anti[\s-]?sticker)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+            ANTI_STICKER_PAT.containsMatchIn(lower) -> {
                 val mode = if (turnOff) "off" else parseModerationAction(lower)
                 val u = if (mode == "off") s.copy(antiStickerEnabled = false) else s.copy(antiStickerEnabled = true, antiStickerAction = mode)
                 store.clearGroupModerationOverrides("antisticker")
                 store.saveSettings(u); onSettingsChanged(u)
                 logs.add("${if (mode != "off") "🛡️" else "🛑"} গ্লোবাল অ্যান্টি-স্টিকার ${if (mode == "off") "বন্ধ" else "চালু ($mode)"} হয়েছে।"); true
+            }
+            ANTI_BAD_PAT.containsMatchIn(lower) -> {
+                val mode = if (turnOff) "off" else parseModerationAction(lower)
+                if (groups.isEmpty()) {
+                    logs.add("⚠️ কোনো জয়েন করা গ্রুপ পাওয়া যায়নি।")
+                } else {
+                    for ((gJid, _) in groups) store.setGroupAntiBadMode(gJid, mode)
+                    logs.add("${if (mode != "off") "🛡️" else "🛑"} সব গ্রুপে (${groups.size}টি) অ্যান্টি-ব্যাডওয়ার্ড ${if (mode == "off") "বন্ধ" else "চালু ($mode)"} হয়েছে।")
+                }
+                true
             }
             Regex("""(?:মাস্টার\s*বট|পুরো\s*বট)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
                 val u = s.copy(masterEnabled = turnOn); store.saveSettings(u); onSettingsChanged(u)
@@ -1320,7 +1521,7 @@ object SelfChatCopilot {
                 val u = s.copy(autoReplyEnabled = turnOn); store.saveSettings(u); onSettingsChanged(u)
                 logs.add("${if (turnOn) "✅" else "🛑"} প্রাইভেট অটো-রিপ্লাই ${if (turnOn) "চালু" else "বন্ধ"} হয়েছে।"); true
             }
-            Regex("""(?:গ্রুপ\s*এআই|group\s*ai)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> {
+            GROUP_AI_PAT.containsMatchIn(lower) -> {
                 val u = s.copy(groupAiEnabled = turnOn); store.saveSettings(u); onSettingsChanged(u)
                 logs.add("${if (turnOn) "✅" else "🛑"} গ্রুপ এআই ${if (turnOn) "চালু" else "বন্ধ"} হয়েছে।"); true
             }
@@ -1373,8 +1574,11 @@ object SelfChatCopilot {
         contextChatJid: String,
         onSettingsChanged: (BotSettings) -> Unit
     ): String {
-        val actions = plan.optJSONArray("actions") ?: return ""
-        if (actions.length() == 0) return ""
+        val replyText = plan.optString("replyText", "").ifBlank { plan.optString("confirmText", "") }.trim()
+        val actions = plan.optJSONArray("actions")
+        if (actions == null || actions.length() == 0) {
+            return replyText
+        }
         val results = mutableListOf<String>()
         val settings = store.loadSettings()
         val geminiKeys = store.getGeminiKeys()
@@ -1452,6 +1656,22 @@ object SelfChatCopilot {
                         }
                     }
                 }
+                "reply_story" -> {
+                    val stories = store.getRecentStories(30, 48)
+                    val storyMsgId = a.optString("msgId", "").trim()
+                    val matchedStory = when {
+                        storyMsgId.isNotBlank() -> stories.firstOrNull { it.msgId == storyMsgId }
+                        name.isNotBlank() -> findStoryByQuery(name, stories)
+                        phone.isNotBlank() -> findStoryByQuery(phone, stories)
+                        else -> stories.maxByOrNull { it.beautyScore }
+                    }
+                    if (matchedStory == null) {
+                        results.add("⚠️ এই নামে/আইডিতে কোনো সাম্প্রতিক স্ট্যাটাস/স্টোরি পাওয়া যায়নি।")
+                    } else {
+                        val outReply = msg.ifBlank { matchedStory.suggestedReply }.ifBlank { "অসাধারণ স্ট্যাটাস! ✨" }
+                        results.add(sendStoryReplyAction(matchedStory, outReply, store))
+                    }
+                }
                 "knock_all" -> {
                     if (!Wabridge.isConnected()) {
                         results.add("⚠️ WhatsApp কানেক্টেড নেই—নক পাঠানো যায়নি।")
@@ -1504,7 +1724,7 @@ object SelfChatCopilot {
                 }
                 "set_group_focus" -> {
                     val gTarget = a.optString("groupTarget", "")
-                    val resolvedGrp = resolveTargetGroup(gTarget.lowercase(), groups)?.first
+                    val resolvedGrp = resolveTargetGroup(gTarget, groups)?.first
                         ?: contextChatJid.takeIf { it.endsWith("@g.us") }
                         ?: "GLOBAL"
                     val key = phone.ifBlank { name.lowercase() }
@@ -1523,7 +1743,7 @@ object SelfChatCopilot {
                 }
                 "set_group_rule" -> {
                     val gTarget = a.optString("groupTarget", "")
-                    val resolvedGrp = resolveTargetGroup(gTarget.lowercase(), groups)?.first
+                    val resolvedGrp = resolveTargetGroup(gTarget, groups)?.first
                         ?: contextChatJid.takeIf { it.endsWith("@g.us") }
                     val newRule = rule.ifBlank { a.optString("value", "").trim() }
                     if (newRule.isNotBlank()) {
@@ -1534,6 +1754,47 @@ object SelfChatCopilot {
                             val u = settings.copy(groupCustomRule = newRule)
                             store.saveSettings(u); onSettingsChanged(u)
                             results.add("✅ গ্লোবাল গ্রুপ রুল সেভ হয়েছে।")
+                        }
+                    }
+                }
+                "toggle_group_feature" -> {
+                    val gTarget = a.optString("groupTarget", "").trim()
+                    val feat = a.optString("feature", "").lowercase().trim()
+                    val on = a.optBoolean("enabled", true)
+                    val value = a.optString("value", if (on) "delete" else "off").ifBlank { if (on) "delete" else "off" }
+                    val matched = when {
+                        gTarget.isNotBlank() && !gTarget.equals("ALL", true) -> resolveTargetGroup(gTarget, groups)
+                            ?: groups.firstOrNull { it.first == gTarget }
+                        contextChatJid.endsWith("@g.us") -> groups.firstOrNull { it.first == contextChatJid }
+                            ?: (contextChatJid to contextChatJid.substringBefore('@'))
+                        else -> null
+                    }
+                    if (matched == null) {
+                        results.add("⚠️ নির্দিষ্ট গ্রুপের নাম বা #নম্বর স্পষ্ট না হওয়ায় কোনো গ্রুপ বদলানো হয়নি।")
+                    } else {
+                        val (gJid, gName) = matched
+                        val mode = if (!on || value.equals("off", true)) "off" else value.lowercase()
+                        when (feat) {
+                            "antilink" -> {
+                                store.setGroupAntilinkMode(gJid, mode)
+                                results.add("${if (mode == "off") "🛑" else "🛡️"} *$gName* গ্রুপের Anti-Link -> *$mode*")
+                            }
+                            "antisticker" -> {
+                                store.setGroupAntiStickerMode(gJid, mode)
+                                results.add("${if (mode == "off") "🛑" else "🛡️"} *$gName* গ্রুপের Anti-Sticker -> *$mode*")
+                            }
+                            "antibad" -> {
+                                store.setGroupAntiBadMode(gJid, mode)
+                                results.add("${if (mode == "off") "🛑" else "🛡️"} *$gName* গ্রুপের Anti-Badword -> *$mode*")
+                            }
+                            "groupai" -> {
+                                store.setGroupAiForChat(gJid, on)
+                                results.add("${if (on) "✅" else "🛑"} *$gName* গ্রুপের Group AI -> *${if (on) "ON" else "OFF"}*")
+                            }
+                            "strictadmin" -> {
+                                store.setStrictAdminForGroup(gJid, on)
+                                results.add("${if (on) "🛡️" else "🛑"} *$gName* গ্রুপের Strict Admin -> *${if (on) "ON" else "OFF"}*")
+                            }
                         }
                     }
                 }
@@ -1615,12 +1876,282 @@ object SelfChatCopilot {
                     results.add("✅ $feat -> ${if (on) "ON" else "OFF"}")
                 }
                 "reply_only" -> {
-                    val confirm = plan.optString("confirmText", "")
-                    if (confirm.isNotBlank()) results.add(confirm)
+                    if (replyText.isNotBlank()) results.add(replyText)
                 }
             }
         }
-        return if (results.isNotEmpty()) results.joinToString("\n") else ""
+        val joined = results.distinct().joinToString("\n")
+        return when {
+            joined.isNotBlank() && replyText.isNotBlank() && !joined.contains(replyText.take(40)) -> "$joined\n\n$replyText"
+            joined.isNotBlank() -> joined
+            else -> replyText
+        }
+    }
+
+    private fun buildGroupPickerPrompt(groupSummaries: List<Triple<String, String, Int>>): String {
+        if (groupSummaries.isEmpty()) {
+            return "⚠️ কোন গ্রুপে পরিবর্তন করতে চান? এখনো কোনো জয়েন করা গ্রুপ লোড হয়নি (WhatsApp Connected আছে কিনা দেখুন)।"
+        }
+        return buildString {
+            appendLine("🤔 কোন নির্দিষ্ট গ্রুপে পরিবর্তন করতে চান? নিচের লিস্ট থেকে *গ্রুপের নাম* বা *#নম্বর* বলুন:")
+            groupSummaries.take(15).forEachIndexed { idx, (_, name, count) ->
+                appendLine("  #${idx + 1} *$name* ($count জন)")
+            }
+            append("উদাহরণ: _#1 গ্রুপের এন্ট্রি লিংক অফ করো_ অথবা _${groupSummaries.first().second} এর এন্ট্রি লিংক বন্ধ করো_")
+        }
+    }
+
+    private fun findStoryByQuery(query: String, stories: List<StoryFeedRecord>): StoryFeedRecord? {
+        if (stories.isEmpty()) return null
+        val ascii = banglaDigitsToAscii(query).lowercase()
+        val idxM = Regex("""(?:#|নম্বর\s*|story\s*#?)(\d{1,2})\b|(\d{1,2})\s*(?:নং|নম্বর)""", RegexOption.IGNORE_CASE).find(ascii)
+        if (idxM != null) {
+            val idx = idxM.groupValues[1].ifBlank { idxM.groupValues[2] }.toIntOrNull()?.minus(1) ?: -1
+            if (idx in stories.indices) return stories[idx]
+        }
+        if (Regex("""(?:প্রথম|১ম|first)""", RegexOption.IGNORE_CASE).containsMatchIn(ascii)) return stories.firstOrNull()
+        if (Regex("""(?:দ্বিতীয়|২য়|second)""", RegexOption.IGNORE_CASE).containsMatchIn(ascii) && stories.size >= 2) return stories[1]
+        if (Regex("""(?:সেরা|বেস্ট|সুন্দর|top|best|nicest)""", RegexOption.IGNORE_CASE).containsMatchIn(ascii)) {
+            return stories.maxByOrNull { it.beautyScore }
+        }
+        val phone = extractPhones(query).firstOrNull()
+        if (phone != null) {
+            stories.firstOrNull {
+                BotConfigStore.normalizePhoneKey(it.senderJid) == BotConfigStore.normalizePhoneKey(phone)
+            }?.let { return it }
+        }
+        val clean = ascii.replace(Regex("""[^\p{L}\p{N}\s]"""), " ").trim()
+        stories.firstOrNull { s ->
+            val sn = s.senderName.lowercase()
+            sn.isNotBlank() && (clean.contains(sn) || sn.contains(clean))
+        }?.let { return it }
+
+        val words = clean.split(Regex("""\s+"""))
+            .map { it.replace(Regex("""(?:ের|কে|র|তে|য়ে|য়ে)$"""), "").trim() }
+            .filter { it.length >= 2 && it !in NON_NAME_STOPWORDS }
+        for (w in words) {
+            val wSkel = BotConfigStore.banglaToPhoneticSkeleton(w)
+            if (wSkel.length < 2) continue
+            stories.firstOrNull { s ->
+                val sSkel = BotConfigStore.banglaToPhoneticSkeleton(s.senderName)
+                sSkel.isNotEmpty() && (sSkel == wSkel || sSkel.contains(wSkel) || (sSkel.length >= 3 && wSkel.contains(sSkel)))
+            }?.let { return it }
+        }
+        return null
+    }
+
+    private fun sendStoryReplyAction(story: StoryFeedRecord, replyText: String, store: BotConfigStore): String {
+        if (!Wabridge.isConnected()) {
+            return "⚠️ WhatsApp কানেক্টেড নেই—*${story.senderName}*-এর স্টোরিতে রিপ্লাই পাঠানো যায়নি।"
+        }
+        val targetJid = story.senderJid
+        val participantJid = story.rawSenderJid.ifBlank { story.senderJid }
+        val quoteLabel = story.caption.ifBlank { story.summaryText }.take(120)
+        return try {
+            try { Wabridge.markRead("status@broadcast", participantJid, story.msgId) } catch (_: Exception) {}
+            Wabridge.sendStoryReply(targetJid, participantJid, story.msgId, quoteLabel, replyText)
+            store.markStoryReplied(story.msgId, replyText, story.reactedEmoji)
+            store.appendOwnerTurn(targetJid, replyText)
+            store.incrementDailyReplyCount()
+            "📩 *${story.senderName}*-এর স্ট্যাটাস/স্টোরিতে রিপ্লাই পাঠানো হয়েছে:\n\"$replyText\""
+        } catch (e: Exception) {
+            "⚠️ স্টোরি রিপ্লাই পাঠানো যায়নি: ${e.message}"
+        }
+    }
+
+    private fun tryHandleStoryInspectOrReply(
+        cleanText: String,
+        lower: String,
+        store: BotConfigStore,
+        settings: BotSettings
+    ): String? {
+        val mentionsStory = Regex("""(?:stories|story|স্টোরি|স্ট্যাটাস|status\s*list|স্টোরি\s*লিস্ট)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        if (!mentionsStory) return null
+        // Let Section 8/10/toggle handle "story on/off/চালু/বন্ধ" unless it asks about content or replying
+        val isAutoToggleOnly = Regex("""^(?:story|status\s*auto|স্টোরি)\s*(?:on|off|enable|disable|অন|অফ|চালু|বন্ধ)$""", RegexOption.IGNORE_CASE).matches(lower)
+        if (isAutoToggleOnly) return null
+        // Let Section 3 handle bare "স্ট্যাটাস" / "bot status"
+        if (Regex("""^(?:status|স্ট্যাটাস)$""", RegexOption.IGNORE_CASE).matches(lower)) return null
+
+        val stories = store.getRecentStories(20, 36)
+        val wantsReplySend = Regex("""(?:রিপ্লাই\s*দাও|রিপ্লাই\s*কর|পাঠাও|পাঠিয়ে\s*দাও|পাঠিয়ে\s*দাও|লিখে\s*দাও|reply\s*(?:to|with)|send\s*reply)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) &&
+            !Regex("""(?:কী\s*রিপ্লাই|কি\s*রিপ্লাই|কোন\s*রিপ্লাই|রিপ্লাই\s*দেওয়া\s*যায়|রিপ্লাই\s*দিবো|সুন্দর\s*রিপ্লাই)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+
+        if (wantsReplySend) {
+            if (stories.isEmpty()) {
+                return "📭 গত ৩৬ ঘণ্টায় কোনো WhatsApp স্ট্যাটাস/স্টোরি এখনো সংরক্ষিত হয়নি। কেউ স্ট্যাটাস দিলে সাথে সাথেই সেভ হবে।"
+            }
+            val target = findStoryByQuery(cleanText, stories)
+                ?: if (stories.size == 1) stories.first() else null
+            if (target == null) {
+                return "🤔 কার স্ট্যাটাসে রিপ্লাই পাঠাবো? নম্বর (#1, #2) অথবা নাম লিখুন।\n\n" + formatStoriesDigest(stories, settings)
+            }
+            val quoted = Regex("""["“'`](.{1,180}?)["”'`]""").find(cleanText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val stripped = quoted.ifBlank {
+                cleanText
+                    .replace(Regex("""(?:স্টোরিতে|স্ট্যাটাসে|story|status|রিপ্লাই\s*দাও|রিপ্লাই\s*কর|রিপ্লাই|পাঠাও|পাঠিয়ে\s*দাও|পাঠিয়ে\s*দাও|লিখে\s*দাও|প্রথম|দ্বিতীয়|সেরা|সুন্দর|নম্বর|নং|#\d+|\d+)""", RegexOption.IGNORE_CASE), " ")
+                    .replace(target.senderName, " ", ignoreCase = true)
+                    .replace(Regex("""(?:ের|কে|এ|তে)\b"""), " ")
+                    .replace(Regex("""\s{2,}"""), " ")
+                    .trim(' ', ':', '-', ',', '।', '.')
+            }
+            val finalReply = if (stripped.length >= 2) stripped else target.suggestedReply.ifBlank { "অসাধারণ স্ট্যাটাস! ✨" }
+            return sendStoryReplyAction(target, finalReply, store)
+        }
+
+        val isStoryInspectQuery = Regex(
+            """^(?:stories|story\s*list|স্টোরি|স্টোরি\s*লিস্ট|স্টোরি\s*দেখাও|স্ট্যাটাস\s*লিস্ট)$""",
+            RegexOption.IGNORE_CASE
+        ).matches(lower) || Regex(
+            """(?:কার\s*কার|কার\s*স্ট্যাটাস|কার\s*স্টোরি|কোন\s*স্ট্যাটাস|কোন\s*স্টোরি|সেরা\s*স্ট্যাটাস|সেরা\s*স্টোরি|সবচেয়ে\s*সুন্দর|সবচেয়ে\s*সুন্দর|কেমন\s*স্ট্যাটাস|কী\s*রিপ্লাই|কি\s*রিপ্লাই|রিপ্লাই\s*দেওয়া\s*যায়|স্ট্যাটাস\s*দিছে|স্টোরি\s*দিছে|দেখাও|বলো|list)""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(lower)
+
+        if (isStoryInspectQuery) {
+            return formatStoriesDigest(stories, settings)
+        }
+        return null
+    }
+
+    private fun formatStoriesDigest(stories: List<StoryFeedRecord>, settings: BotSettings): String {
+        if (stories.isEmpty()) {
+            return "📭 এখনো কোনো WhatsApp স্ট্যাটাস/স্টোরি পড়া হয়নি (গত ৩৬ ঘণ্টায় ০টি)।\n" +
+                "• স্টোরি অটো সেভ ও রিডিং সার্বক্ষণিক চালু আছে—ফোনে কারো নতুন স্ট্যাটাস আসা মাত্রই ছবি/ভিডিও/ভয়েস বিশ্লেষণ করে এখানে জমা হবে।\n" +
+                "• অটো রিয়্যাকশন/রিপ্লাই: *${if (settings.storyAutoEnabled) "ON" else "OFF"}* (*story on* দিলে অটো রিপ্লাইও যাবে)"
+        }
+        val best = stories.maxByOrNull { it.beautyScore }
+        return buildString {
+            appendLine("📸 *WhatsApp স্ট্যাটাস/স্টোরি রিপোর্ট (${stories.size}টি):*")
+            if (best != null) {
+                appendLine("🏆 *সবচেয়ে সুন্দর/আকর্ষণীয় স্ট্যাটাস:* *${best.senderName}* (${best.beautyScore}/100 · _${best.moodTag}_)")
+                appendLine("   ↳ _${best.summaryText.take(120)}_")
+                if (best.suggestedReply.isNotBlank()) {
+                    appendLine("   💡 সেরা সাজেস্টেড রিপ্লাই: \"${best.suggestedReply}\"")
+                }
+                appendLine()
+            }
+            stories.take(12).forEachIndexed { idx, s ->
+                val tag = if (s.botReplyText.isNotBlank()) "✅ Replied" else if (s.reactedEmoji.isNotBlank()) "Reacted ${s.reactedEmoji}" else "⏳ Unreplied"
+                val kindIcon = when (s.mediaKind) {
+                    "image", "gif" -> "🖼️"
+                    "video" -> "🎬"
+                    "audio", "voice" -> "🎙️"
+                    else -> "📝"
+                }
+                appendLine("#${idx + 1} $kindIcon *${s.senderName}* [${s.beautyScore}/100 · ${s.moodTag}] ($tag)")
+                appendLine("   • কনটেন্ট: ${s.summaryText.take(130)}")
+                if (s.suggestedReply.isNotBlank()) {
+                    appendLine("   • সাজেস্টেড রিপ্লাই: \"${s.suggestedReply.take(110)}\"")
+                }
+            }
+            append("\n💬 রিপ্লাই দিতে লিখুন: _#1 স্টোরিতে \"...\" রিপ্লাই দাও_ অথবা _${best?.senderName ?: "নাম"} এর স্ট্যাটাসে রিপ্লাই দাও_")
+        }
+    }
+
+    private fun buildStoriesSummaryForAi(store: BotConfigStore): String {
+        val stories = store.getRecentStories(15, 36)
+        if (stories.isEmpty()) return "none"
+        return stories.mapIndexed { idx, s ->
+            "#${idx + 1} [msgId=${s.msgId}] ${s.senderName} (${s.mediaKind}, score=${s.beautyScore}/100, mood=${s.moodTag}): ${s.summaryText.take(110)} | suggestedReply=\"${s.suggestedReply.take(80)}\" | replied=${s.botReplyText.isNotBlank()}"
+        }.joinToString(" ; ")
+    }
+
+    private fun handleZeroTokenConversation(
+        cleanText: String,
+        lower: String,
+        store: BotConfigStore,
+        settings: BotSettings,
+        groupSummaries: List<Triple<String, String, Int>>,
+        selfHistory: List<ChatTurn>
+    ): String {
+        val prevAssistantMsg = selfHistory.lastOrNull { it.role == "assistant" }?.text.orEmpty()
+        val modeLabel = if (settings.zeroTokenMode) "⚡ 0-Token Offline Co-Pilot" else "🤖 WaNexus Co-Pilot"
+
+        // 1. Greetings
+        if (Regex("""^(?:hi+|hello+|hey+|হাই|হ্যালো|কেমন আছ|সালাম|আসসালামু).*$""", RegexOption.IGNORE_CASE).matches(lower)) {
+            return "👋 ওয়ালাইকুম আসসালাম / হ্যালো! *WaNexus Co-Pilot* আপনার সাথে কথা বলার জন্য প্রস্তুত ($modeLabel)!\n" +
+                "• যেকোনো প্রশ্ন করতে পারেন, কোনো ফিচারের ভালো-মন্দ জানতে পারেন, গ্রুপের লিংক/স্টিকার কন্ট্রোল করতে পারেন, অথবা কার স্ট্যাটাস কেমন হলো সেটাও জিজ্ঞেস করতে পারেন 😊"
+        }
+
+        // 2. Follow-up referencing previous Story listing ("১ নম্বর", "কোনটা ভালো", "ওতে রিপ্লাই দাও")
+        if (prevAssistantMsg.contains("স্ট্যাটাস/স্টোরি রিপোর্ট") || Regex("""(?:স্ট্যাটাস|স্টোরি|story)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            val stories = store.getRecentStories(20, 36)
+            if (Regex("""(?:সেরা|ভালো|সুন্দর|কোনটা|best)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+                return formatStoriesDigest(stories, settings)
+            }
+            val matched = findStoryByQuery(cleanText, stories)
+            if (matched != null && Regex("""(?:রিপ্লাই|পাঠা|দাও|send)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+                val reply = matched.suggestedReply.ifBlank { "দারুণ স্ট্যাটাস! ✨" }
+                return sendStoryReplyAction(matched, reply, store)
+            }
+        }
+
+        // 3. Group Moderation / Anti-Link / Anti-Sticker questions
+        if (ANTI_LINK_PAT.containsMatchIn(lower) || ANTI_STICKER_PAT.containsMatchIn(lower) || ANTI_BAD_PAT.containsMatchIn(lower) ||
+            Regex("""(?:কোন\s*গ্রুপ|গ্রুপের\s*অবস্থা|গ্রুপগুলো)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        ) {
+            if (groupSummaries.isEmpty()) {
+                return "👥 এখনো কোনো জয়েন করা গ্রুপ পাওয়া যায়নি (WhatsApp Connected আছে কিনা দেখুন)।"
+            }
+            return buildString {
+                appendLine("🛡️ *আপনার গ্রুপগুলোর মডারেশন অবস্থা:*")
+                groupSummaries.take(15).forEachIndexed { idx, (jid, name, count) ->
+                    val lm = store.getGroupAntilinkMode(jid, settings)
+                    val sm = store.getGroupAntiStickerMode(jid, settings)
+                    val bm = store.getGroupAntiBadMode(jid)
+                    val ai = if (store.isGroupAiEnabledForChat(jid, settings.groupAiEnabled)) "ON" else "OFF"
+                    appendLine("#${idx + 1} *$name* ($count জন) · AntiLink:*$lm* · Sticker:*$sm* · Bad:*$bm* · AI:*$ai*")
+                }
+                append("\n💡 পরিবর্তন করতে স্বাভাবিক ভাষায় বলুন—যেমন: _#1 গ্রুপের এন্ট্রি লিংক অফ করে দাও_")
+            }
+        }
+
+        // 4. Pros / Cons / Comparison / Strategy advice ("ভালো মন্দ", "সুবিধা অসুবিধা", "কোনটা ভালো", "কেন")
+        if (Regex("""(?:ভালো\s*মন্দ|সুবিধা\s*অসুবিধা|পার্থক্য|কোনটা\s*ভালো|pros|cons|কেন\s*(?:ব্যবহার|চালু|বন্ধ)|পরামর্শ|মতামত|বুঝিয়ে\s*বল|কিভাবে\s*কাজ)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            return when {
+                Regex("""(?:জিরো\s*টোকেন|zero|api|এপিআই|টোকেন)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ->
+                    "⚖️ *API Mode vs Zero-Token Mode — ভালো ও মন্দ দিক:*\n" +
+                        "• *API Mode (Gemini/OpenRouter):*\n" +
+                        "  ✅ যেকোনো জটিল বাংলা/আঞ্চলিক কথা, ছবি/ভিডিও ও গল্প পুরোপুরি বুঝে গভীর উত্তর দেয়।\n" +
+                        "  ⚠️ ইন্টারনেট ও API কোটা/টোকেনের ওপর নির্ভরশীল।\n" +
+                        "• *Zero-Token Offline Mode:*\n" +
+                        "  ✅ কোনো API খরচ ছাড়াই তাৎক্ষণিক কাজ করে এবং লোকাল ডাটাবেজ, স্কিল ও ডায়ালেক্ট ব্যবহার করে।\n" +
+                        "  ⚠️ একদম নতুন বা অপ্রত্যাশিত মুক্ত আলোচনায় AI-এর মতো সৃজনশীলতা সীমিত থাকে।"
+                Regex("""(?:লিংক|স্টিকার|delete|warn|kick|মডারেশন)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) ->
+                    "⚖️ *গ্রুপ মডারেশনের ৩টি মোডের সুবিধা-অসুবিধা:*\n" +
+                        "• *DELETE Mode:* শুধু স্প্যাম লিংক/স্টিকার নীরবে মুছে দেয়—গ্রুপে অযথা বিরক্তিকর নোটিশ দেয় না (সবচেয়ে পরিচ্ছন্ন)।\n" +
+                        "• *WARN Mode:* সতর্কবার্তা দিয়ে ৩ বার ভুল হলে রিমুভ করে—নতুন সদস্যদের জন্য ন্যায্য।\n" +
+                        "• *KICK Mode:* তাৎক্ষণিক মুছে কিক করে—কড়া স্প্যাম-প্রতিরোধের জন্য ভালো, তবে সাধারণ সদস্য ভুল করলেও কিক খেতে পারে।"
+                else ->
+                    "💡 *আপনার প্রশ্নের বাস্তব বিশ্লেষণ:*\n" +
+                        "• আপনার অ্যাপ এখন লোকাল SQLite মেমোরি, বাংলা-ফোনেটিক ম্যাচিং ও কনট্যাক্ট-প্রোফাইল অ্যালগরিদমে কাজ করছে।\n" +
+                        "• আরও প্রাকৃতিক বুদ্ধিমত্তাসম্পন্ন ফ্রি-হ্যান্ড আলাপ ও ছবির গভীর বিশ্লেষণের জন্য Zero-Token Mode OFF রেখে Gemini Key ব্যবহার করা সবচেয়ে ভালো; আর অফলাইনে/বিনা খরচে দ্রুত অটোমেশনের জন্য Zero-Token ON সেরা।\n" +
+                        "• আপনি ঠিক কোন বিষয়টির ভালো-মন্দ জানতে চাচ্ছেন বললে আরও নির্দিষ্টভাবে বিশ্লেষণ করে দিচ্ছি!"
+            }
+        }
+
+        // 5. Urgent notes / Pending items check
+        if (Regex("""(?:নোট|জরুরি|ভুলে|কি কি আসছে|কে নক|কে মেসেজ)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            val notes = store.getUnresolvedInboxNotes(10)
+            if (notes.isEmpty()) return "📝 এখন পর্যন্ত কোনো অমীমাংসিত জরুরি নোট বা মিসড মেসেজ নেই।"
+            return "📝 *সাম্প্রতিক গুরুত্বপূর্ণ নোট (${notes.size}টি):*\n" +
+                notes.joinToString("\n") { "• *${it.contactName}*: ${it.summary}" }
+        }
+
+        // 6. General friendly conversational response (with context memory + helpful guidance, never an angry error)
+        val notesCount = store.getUnresolvedInboxNotes(10).size
+        val storyCount = store.getRecentStories(20, 36).size
+        val apiHint = if (settings.zeroTokenMode) {
+            "এখন *Zero-Token Offline Mode* চালু আছে; মুক্ত যেকোনো বিষয়ে গভীর AI-আলাপ চাইলে অ্যাপ থেকে বা *zerotoken off* লিখে API মোড চালু করতে পারেন।"
+        } else if (store.getGeminiKeys().isEmpty() && settings.openRouterKey.isBlank()) {
+            "বিস্তারিত AI আলোচনার জন্য অ্যাপে অন্তত ১টি Gemini/OpenRouter Key যোগ করলে আমি প্রতিটি কথার গভীর ব্যাখ্যা দিতে পারবো।"
+        } else {
+            "API কানেকশন এই মুহূর্তে সাড়া দেয়নি, তাই লোকাল কো-পাইলট থেকে উত্তর দিচ্ছি।"
+        }
+        return "💬 বুঝতে পেরেছি! আপনার কথাটি মাথায় রাখলাম ($modeLabel)।\n" +
+            "• বর্তমানে *${groupSummaries.size}*টি গ্রুপ, *$storyCount*টি সাম্প্রতিক স্ট্যাটাস এবং *$notesCount*টি জরুরি নোট ট্র্যাক করা আছে।\n" +
+            "• আপনি চাইলে সরাসরি জিজ্ঞেস করতে পারেন: _\"কার স্ট্যাটাস সবচেয়ে সুন্দর?\"_, _\"কোন গ্রুপে এন্ট্রি লিংক চালু?\"_, _\"#1 গ্রুপের এন্ট্রি লিংক অফ করো\"_, অথবা _\"রাহুলকে হাই পাঠাও\"_।\n" +
+            "ℹ️ $apiHint"
     }
 
     private fun fetchJoinedGroupsWithCount(): List<Triple<String, String, Int>> {
@@ -1644,7 +2175,11 @@ object SelfChatCopilot {
 Status: *$statusLabel* | Replies Today: *${store.getDailyReplyCount()}/${settings.dailyLimit}*
 Mode: *${if (settings.zeroTokenMode) "⚡ 100% Zero-Token Offline" else "🌐 API Mode"}*
 
-🌟 *0. UNIVERSAL NATURAL COMMANDS (বাংলা / English — যেকোনোভাবে লিখুন!)*
+🌟 *0. CONVERSATIONAL SELF-CHAT & NATURAL COMMANDS (বাংলা / English)*
+• সাধারণভাবে যেকোনো প্রশ্ন, ভালো-মন্দ পরামর্শ বা পূর্বের কথার ফলো-আপ করুন (মেমোরি মনে রাখে!)
+• *stories* / *কার স্ট্যাটাস সবচেয়ে সুন্দর?* -> সব স্ট্যাটাস/ছবি/ভিডিও/ভয়েস রিড ও সেরা স্ট্যাটাস র‍্যাংকিং
+• *#1 স্টোরিতে "দারুণ!" রিপ্লাই দাও* -> সরাসরি নির্দিষ্ট স্ট্যাটাসে রিপ্লাই
+• *#1 গ্রুপের এন্ট্রি লিংক অফ করো* -> নির্দিষ্ট গ্রুপের Anti-Link/Sticker আলাদাভাবে অন/অফ
 • *01711223344 রাহুল নামে সেভ করো তারপর ওকে নক করো* -> কন্টাক্ট সেভ + সাথে সাথে নক
 • *01711223344 নাম্বারে হাই লিখে প্রথমে দেন তার সাথে ফ্লার্টিং শুরু করো* -> হাই মেসেজ + ফ্লার্টিং মোড চালু
 • *গ্রুপের সবার সাথে বাদ দিয়ে রাহুল এর সাথে যুক্তিতর্ক দিয়ে কথা বলো* -> শুধু টার্গেটের সাথে যুক্তি-তর্ক, অন্যরা বাদ
@@ -1658,6 +2193,7 @@ Mode: *${if (settings.zeroTokenMode) "⚡ 100% Zero-Token Offline" else "🌐 AP
 • *zerotoken on* / *zerotoken off* -> 100% 0-Token Offline Mode ON/OFF
 • *ping* -> Check connection latency
 • *groups* -> List joined groups with #numbers
+• *stories* -> Review recent WhatsApp Statuses, scores & suggested replies
 • *ai <question>* -> Ask Offline Smart / API assistant
 • *bot on* / *bot off* -> Master Bot ON/OFF
 • *autoreply on* / *autoreply off* -> DM Auto-Reply ON/OFF

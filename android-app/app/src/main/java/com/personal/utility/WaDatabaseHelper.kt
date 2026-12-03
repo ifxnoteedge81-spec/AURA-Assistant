@@ -69,6 +69,24 @@ data class ImportHistoryRecord(
     val importedAtMs: Long
 )
 
+data class StoryFeedRecord(
+    val id: Long,
+    val msgId: String,
+    val senderJid: String,
+    val rawSenderJid: String,
+    val senderName: String,
+    val mediaKind: String,
+    val caption: String,
+    val summaryText: String,
+    val transcript: String,
+    val beautyScore: Int,
+    val moodTag: String,
+    val suggestedReply: String,
+    val reactedEmoji: String,
+    val botReplyText: String,
+    val postedAtMs: Long
+)
+
 data class DbStats(
     val totalArchiveTurns: Int,
     val profileCount: Int,
@@ -82,7 +100,8 @@ data class DbStats(
     val dialectCount: Int,
     val unresolvedNoteCount: Int,
     val skillCount: Int = 0,
-    val enabledSkillCount: Int = 0
+    val enabledSkillCount: Int = 0,
+    val storyCount: Int = 0
 )
 
 class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
@@ -235,6 +254,29 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             )
             """.trimIndent()
         )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS story_feed (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                msg_id TEXT UNIQUE NOT NULL,
+                sender_jid TEXT NOT NULL,
+                raw_sender_jid TEXT NOT NULL DEFAULT '',
+                sender_name TEXT NOT NULL,
+                media_kind TEXT NOT NULL DEFAULT 'text',
+                caption TEXT NOT NULL DEFAULT '',
+                summary_text TEXT NOT NULL DEFAULT '',
+                transcript TEXT NOT NULL DEFAULT '',
+                beauty_score INTEGER NOT NULL DEFAULT 70,
+                mood_tag TEXT NOT NULL DEFAULT 'natural',
+                suggested_reply TEXT NOT NULL DEFAULT '',
+                reacted_emoji TEXT NOT NULL DEFAULT '',
+                bot_reply_text TEXT NOT NULL DEFAULT '',
+                posted_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_story_posted ON story_feed(posted_at_ms)")
 
         seedStarterDictionary(db)
         seedStarterSkills(db)
@@ -810,10 +852,94 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
         list
     }
 
+    fun upsertStoryFeed(rec: StoryFeedRecord) = synchronized(dbLock) {
+        if (rec.msgId.isBlank() || rec.senderJid.isBlank()) return@synchronized
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("msg_id", rec.msgId.take(120))
+            put("sender_jid", rec.senderJid.take(120))
+            put("raw_sender_jid", rec.rawSenderJid.take(120))
+            put("sender_name", rec.senderName.ifBlank { "+${rec.senderJid.substringBefore('@')}" }.take(100))
+            put("media_kind", rec.mediaKind.ifBlank { "text" }.take(30))
+            put("caption", rec.caption.take(600))
+            put("summary_text", rec.summaryText.take(800))
+            put("transcript", rec.transcript.take(600))
+            put("beauty_score", rec.beautyScore.coerceIn(1, 100))
+            put("mood_tag", rec.moodTag.ifBlank { "natural" }.take(60))
+            put("suggested_reply", rec.suggestedReply.take(400))
+            put("reacted_emoji", rec.reactedEmoji.take(16))
+            put("bot_reply_text", rec.botReplyText.take(400))
+            put("posted_at_ms", if (rec.postedAtMs > 0L) rec.postedAtMs else System.currentTimeMillis())
+        }
+        db.insertWithOnConflict("story_feed", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        val cutoffMs = System.currentTimeMillis() - 48L * 3_600_000L
+        db.delete("story_feed", "posted_at_ms < ?", arrayOf(cutoffMs.toString()))
+        db.execSQL(
+            """
+            DELETE FROM story_feed
+            WHERE id NOT IN (
+                SELECT id FROM story_feed ORDER BY posted_at_ms DESC, id DESC LIMIT 60
+            )
+            """.trimIndent()
+        )
+    }
+
+    fun getRecentStories(limit: Int = 25, maxAgeHours: Int = 36): List<StoryFeedRecord> = synchronized(dbLock) {
+        val list = ArrayList<StoryFeedRecord>()
+        val cutoff = System.currentTimeMillis() - (maxAgeHours.coerceIn(1, 168) * 3_600_000L)
+        readableDatabase.rawQuery(
+            """
+            SELECT id, msg_id, sender_jid, raw_sender_jid, sender_name, media_kind, caption,
+                   summary_text, transcript, beauty_score, mood_tag, suggested_reply,
+                   reacted_emoji, bot_reply_text, posted_at_ms
+            FROM story_feed
+            WHERE posted_at_ms >= ?
+            ORDER BY posted_at_ms DESC, id DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(cutoff.toString(), limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    StoryFeedRecord(
+                        id = c.getLong(0),
+                        msgId = c.getString(1),
+                        senderJid = c.getString(2),
+                        rawSenderJid = c.getString(3),
+                        senderName = c.getString(4),
+                        mediaKind = c.getString(5),
+                        caption = c.getString(6),
+                        summaryText = c.getString(7),
+                        transcript = c.getString(8),
+                        beautyScore = c.getInt(9),
+                        moodTag = c.getString(10),
+                        suggestedReply = c.getString(11),
+                        reactedEmoji = c.getString(12),
+                        botReplyText = c.getString(13),
+                        postedAtMs = c.getLong(14)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun markStoryReplied(msgId: String, replyText: String, reactedEmoji: String) = synchronized(dbLock) {
+        if (msgId.isBlank()) return@synchronized
+        val cv = ContentValues().apply {
+            if (replyText.isNotBlank()) put("bot_reply_text", replyText.take(400))
+            if (reactedEmoji.isNotBlank()) put("reacted_emoji", reactedEmoji.take(16))
+        }
+        if (cv.size() > 0) {
+            writableDatabase.update("story_feed", cv, "msg_id = ?", arrayOf(msgId))
+        }
+    }
+
     fun getDbStats(): DbStats = synchronized(dbLock) {
         fun countSql(sql: String, args: Array<String>? = null): Int =
             readableDatabase.rawQuery(sql, args).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
+        val storyCutoff = System.currentTimeMillis() - 36L * 3_600_000L
         DbStats(
             totalArchiveTurns = countSql("SELECT COUNT(*) FROM chat_archive"),
             profileCount = countSql("SELECT COUNT(*) FROM contact_profiles"),
@@ -827,12 +953,13 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             dialectCount = countSql("SELECT COUNT(*) FROM dialect_dictionary"),
             unresolvedNoteCount = countSql("SELECT COUNT(*) FROM inbox_notes WHERE resolved = 0"),
             skillCount = countSql("SELECT COUNT(*) FROM skills"),
-            enabledSkillCount = countSql("SELECT COUNT(*) FROM skills WHERE enabled = 1")
+            enabledSkillCount = countSql("SELECT COUNT(*) FROM skills WHERE enabled = 1"),
+            storyCount = countSql("SELECT COUNT(*) FROM story_feed WHERE posted_at_ms >= ?", arrayOf(storyCutoff.toString()))
         )
     }
 
     companion object {
         private const val DB_NAME = "wanexus_brain.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
     }
 }

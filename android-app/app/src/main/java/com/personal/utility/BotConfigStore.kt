@@ -451,6 +451,23 @@ class BotConfigStore(context: Context) {
 
     fun clearInboxNotes(): Int = db.markAllInboxNotesResolved()
 
+    fun saveIncomingStory(rec: StoryFeedRecord) = db.upsertStoryFeed(rec)
+
+    fun getRecentStories(limit: Int = 25, maxAgeHours: Int = 36): List<StoryFeedRecord> = db.getRecentStories(limit, maxAgeHours)
+
+    fun markStoryReplied(msgId: String, replyText: String, reactedEmoji: String = "") = db.markStoryReplied(msgId, replyText, reactedEmoji)
+
+    fun buildGroupModerationOverview(groups: List<Triple<String, String, Int>>, settings: BotSettings): String {
+        if (groups.isEmpty()) return "none"
+        return groups.take(20).mapIndexed { idx, (jid, name, count) ->
+            val linkM = getGroupAntilinkMode(jid, settings)
+            val stkM = getGroupAntiStickerMode(jid, settings)
+            val badM = getGroupAntiBadMode(jid)
+            val gai = if (isGroupAiEnabledForChat(jid, settings.groupAiEnabled)) "ON" else "OFF"
+            "#${idx + 1} $name ($count) [$jid] {antiLink=$linkM, antiSticker=$stkM, antiBad=$badM, groupAI=$gai}"
+        }.joinToString("; ")
+    }
+
     fun getDbStats(): DbStats = db.getDbStats()
 
     fun upsertSkill(skill: SkillRecord): Boolean = db.upsertSkill(skill)

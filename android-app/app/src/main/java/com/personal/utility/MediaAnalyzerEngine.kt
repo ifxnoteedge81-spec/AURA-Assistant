@@ -24,7 +24,9 @@ data class MediaAnalysisResult(
     val visionNote: String,
     val effectivePromptText: String,
     val matchedSkills: List<SkillRecord>,
-    val method: String
+    val method: String,
+    val beautyScore: Int = 70,
+    val moodTag: String = "natural"
 )
 
 private data class BitmapVisualMetrics(
@@ -82,6 +84,7 @@ object MediaAnalyzerEngine {
                 } else {
                     vr.effectivePromptText
                 }
+                val (score, mood) = scoreTextStory(vr.transcript.ifBlank { caption })
                 MediaAnalysisResult(
                     summaryTag = "audio:${vr.method}",
                     visualClass = "voice_note",
@@ -89,17 +92,20 @@ object MediaAnalyzerEngine {
                     visionNote = vr.acousticNote,
                     effectivePromptText = prompt,
                     matchedSkills = vr.matchedSkills,
-                    method = vr.method
+                    method = vr.method,
+                    beautyScore = (score + if (vr.transcript.isNotBlank()) 8 else 0).coerceIn(50, 96),
+                    moodTag = mood
                 )
             }
             else -> {
+                val (score, mood) = scoreTextStory(caption)
                 val prompt = when {
                     isStory && caption.isNotBlank() -> "[Story ($mediaKind): $caption]"
                     isStory -> "[Story ($mediaKind) from $senderName]"
                     caption.isNotBlank() -> "[$mediaKind: $caption]"
                     else -> "[$mediaKind message from $senderName]"
                 }
-                MediaAnalysisResult("text_meta", mediaKind, "", "", prompt, emptyList(), "meta")
+                MediaAnalysisResult("text_meta", mediaKind, "", "", prompt, emptyList(), "meta", score, mood)
             }
         }
     }
@@ -165,6 +171,17 @@ object MediaAnalyzerEngine {
             )
         } else emptyList()
 
+        val (bScore, mood) = computeVisualStoryScore(
+            visualClass = metrics.visualClass,
+            toneDesc = metrics.toneDesc,
+            visionNote = visionNote,
+            caption = cleanCap,
+            spoken = "",
+            width = metrics.width,
+            height = metrics.height,
+            durationSec = 0
+        )
+
         return MediaAnalysisResult(
             summaryTag = "$prefix:${metrics.visualClass}",
             visualClass = metrics.visualClass,
@@ -172,7 +189,9 @@ object MediaAnalyzerEngine {
             visionNote = visionNote.ifBlank { metrics.summaryDesc },
             effectivePromptText = prompt,
             matchedSkills = skills,
-            method = method
+            method = method,
+            beautyScore = bScore,
+            moodTag = mood
         )
     }
 
@@ -280,6 +299,17 @@ object MediaAnalyzerEngine {
             )
         } else emptyList()
 
+        val (bScore, mood) = computeVisualStoryScore(
+            visualClass = vClass,
+            toneDesc = frameMetrics?.toneDesc ?: "",
+            visionNote = "",
+            caption = cleanCap,
+            spoken = spoken,
+            width = width,
+            height = height,
+            durationSec = durationSec
+        )
+
         return MediaAnalysisResult(
             summaryTag = "$label:$vClass",
             visualClass = vClass,
@@ -287,7 +317,9 @@ object MediaAnalyzerEngine {
             visionNote = frameMetrics?.summaryDesc ?: vClass,
             effectivePromptText = prompt,
             matchedSkills = skills,
-            method = method
+            method = method,
+            beautyScore = bScore,
+            moodTag = mood
         )
     }
 
@@ -495,5 +527,67 @@ object MediaAnalyzerEngine {
             }
         }
         return "" to ""
+    }
+
+    fun scoreTextStory(text: String): Pair<Int, String> {
+        val clean = text.trim()
+        if (clean.isEmpty()) return 62 to "minimal"
+        val lower = clean.lowercase()
+        var score = 68
+        if (clean.length in 18..180) score += 8
+        if (Regex("""(?:❤️|✨|🌙|🌸|🔥|😊|😌|🥀|🌿)""").containsMatchIn(clean)) score += 6
+        if (Regex("""(?:ভালোবাস|মিস|স্বপ্ন|কবিতা|আলহামদুলিল্লাহ|শুভ|সুন্দর|প্রকৃতি|জীবন|স্মৃতি|হাসি|বন্ধু|love|life|dream|alhamdulillah|blessed)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            score += 9
+        }
+        val mood = when {
+            Regex("""(?:sad|কষ্ট|মন খারাপ|😢|😭|🥀|একাকী|হারিয়ে)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "emotional"
+            Regex("""(?:haha|হাহা|😂|🤣|lol|মজা)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "funny"
+            Regex("""(?:❤️|😍|🥰|ভালোবাস|প্রেম|মিস|জান|সোনা)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "romantic"
+            Regex("""(?:আলহামদুলিল্লাহ|আল্লাহ|নামাজ|দোয়া|জুম্মা|blessed|dua)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "spiritual"
+            else -> "thoughtful"
+        }
+        return score.coerceIn(52, 95) to mood
+    }
+
+    private fun computeVisualStoryScore(
+        visualClass: String,
+        toneDesc: String,
+        visionNote: String,
+        caption: String,
+        spoken: String,
+        width: Int,
+        height: Int,
+        durationSec: Int
+    ): Pair<Int, String> {
+        var score = 68
+        when (visualClass) {
+            "portrait_vertical_photo", "vertical_reel_clip" -> score += 10
+            "landscape_or_scene_photo", "landscape_video" -> score += 9
+            "square_photo" -> score += 7
+            "screenshot_or_document", "screen_recording_or_tutorial" -> score -= 4
+            "dark_night_photo" -> score += 4
+        }
+        when {
+            toneDesc.contains("warm/golden") -> score += 8
+            toneDesc.contains("outdoor/nature") -> score += 8
+            toneDesc.contains("bright daylight") -> score += 6
+            toneDesc.contains("natural balanced") -> score += 6
+        }
+        if (width >= 720 || height >= 720) score += 4
+        if (durationSec in 4..30) score += 5
+        if (caption.isNotBlank()) score += 4
+        if (spoken.isNotBlank()) score += 5
+        if (visionNote.isNotBlank()) score += 4
+
+        val combined = "$caption $spoken $visionNote $toneDesc".lowercase()
+        val mood = when {
+            Regex("""(?:portrait|selfie|smile|warm|golden|sunset|প্রেম|সুন্দর|হাসি|❤️|✨)""", RegexOption.IGNORE_CASE).containsMatchIn(combined) -> "aesthetic"
+            Regex("""(?:outdoor|nature|sky|tree|travel|পাহাড়|নদী|সমুদ্র|প্রকৃতি|🌿)""", RegexOption.IGNORE_CASE).containsMatchIn(combined) -> "scenic"
+            Regex("""(?:haha|😂|🤣|funny|meme|মজা)""", RegexOption.IGNORE_CASE).containsMatchIn(combined) -> "funny"
+            Regex("""(?:sad|dark|night|কষ্ট|রাত|🌙)""", RegexOption.IGNORE_CASE).containsMatchIn(combined) -> "moody"
+            visualClass.contains("screenshot") -> "informative"
+            else -> "vibrant"
+        }
+        return score.coerceIn(50, 98) to mood
     }
 }

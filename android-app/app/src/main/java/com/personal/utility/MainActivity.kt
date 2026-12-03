@@ -309,15 +309,22 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         speechDownloadStageText.text = "Inspecting Google Speech Services & offline language packs..."
         VoiceEngine.inspectGoogleSpeechServices(this, store) { st ->
             runOnUiThread {
+                val bnOk = st.banglaOfflineReady || st.banglaHybridReady
                 speechStatusBadge.text = st.summaryText
                 speechDownloadProgressBar.progress = when {
-                    st.banglaOfflineReady && st.englishOfflineReady -> 100
-                    st.banglaOfflineReady || st.englishOfflineReady -> 65
-                    st.googleTtsInstalled || st.sysIntelInstalled -> 35
+                    bnOk && st.englishOfflineReady -> 100
+                    bnOk || st.englishOfflineReady -> 70
+                    st.googleTtsInstalled || st.sysIntelInstalled -> 40
                     else -> 0
                 }
                 speechDownloadStageText.text = buildString {
-                    append(if (st.banglaOfflineReady) "bn-BD Ready ✅" else "bn-BD Missing")
+                    append(
+                        when {
+                            st.banglaOfflineReady -> "bn-BD Offline Ready ✅"
+                            st.banglaHybridReady -> "bn-BD Hybrid Ready ✅"
+                            else -> "bn-BD Missing"
+                        }
+                    )
                     append(" | ")
                     append(if (st.englishOfflineReady) "en-US Ready ✅" else "en-US Missing")
                     if (st.installedOfflineLanguages.isNotEmpty()) {

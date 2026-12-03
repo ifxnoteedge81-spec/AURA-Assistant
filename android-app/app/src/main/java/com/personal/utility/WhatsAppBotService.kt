@@ -499,9 +499,8 @@ class WhatsAppBotService : Service() {
         // Master Switch Check (Single Engine Guard)
         if (!settings.masterEnabled) return
 
-        // 2. Story Automation (status@broadcast)
+        // 2. Story Reader & Automation (status@broadcast)
         if (isStory) {
-            if (!settings.storyAutoEnabled) return
             if (msgId.isNotEmpty()) {
                 synchronized(seenStoryIds) {
                     if (!seenStoryIds.add(msgId)) return
@@ -510,36 +509,6 @@ class WhatsAppBotService : Service() {
                         if (it.hasNext()) { it.next(); it.remove() }
                     }
                 }
-            }
-
-            // Always mark status as viewed + react to new story
-            try { Wabridge.markRead(chatJid, rawSenderJid, msgId) } catch (_: Exception) {}
-
-            val storyEmoji = when {
-                Regex("(haha|হাহা|😂|lol|funny)", RegexOption.IGNORE_CASE).containsMatchIn(rawText) -> "😂"
-                Regex("(sad|কষ্ট|মন খারাপ|😢|😭)", RegexOption.IGNORE_CASE).containsMatchIn(rawText) -> "🫂"
-                else -> "❤️"
-            }
-            var reacted = false
-            if (settings.reactionsEnabled) {
-                try {
-                    Wabridge.sendReaction(chatJid, rawSenderJid, msgId, storyEmoji)
-                    reacted = true
-                } catch (e: Exception) {
-                    appendLog("Story react error ($senderName): ${e.message}")
-                }
-            }
-
-            val storyPeerJid = BotConfigStore.resolveCanonicalJidSafe(senderJid).ifBlank { senderJid }
-            val cooldownMs = settings.storyCooldownMin * 60_000L
-            val last = storyCooldowns[storyPeerJid] ?: 0L
-            if (cooldownMs > 0L && System.currentTimeMillis() - last < cooldownMs) {
-                appendLog("Story viewed${if (reacted) " + $storyEmoji" else ""} -> $senderName (reply cooldown active)")
-                return
-            }
-            if (store.getDailyReplyCount() >= settings.dailyLimit) {
-                appendLog("Story viewed${if (reacted) " + $storyEmoji" else ""} -> $senderName (daily cap reached)")
-                return
             }
 
             val storyMediaRes: MediaAnalysisResult? = if (mediaKind in setOf("image", "video", "gif", "audio")) {
@@ -563,7 +532,7 @@ class WhatsAppBotService : Service() {
                 }
             } else null
 
-            storyCooldowns[storyPeerJid] = System.currentTimeMillis()
+            val storyPeerJid = BotConfigStore.resolveCanonicalJidSafe(senderJid).ifBlank { senderJid }
             val captionDesc = when {
                 storyMediaRes != null -> listOf(storyMediaRes.effectivePromptText, matchedUrl).filter { it.isNotBlank() }.joinToString(" ")
                 rawText.isNotBlank() -> "[Story ($mediaKind): $rawText]"
@@ -572,6 +541,12 @@ class WhatsAppBotService : Service() {
             val storyQuoteLabel = rawText.ifBlank {
                 storyMediaRes?.summaryTag?.let { "[$it]" } ?: "[Story ($mediaKind)]"
             }
+            val (beautyScore, moodTag) = if (storyMediaRes != null) {
+                storyMediaRes.beautyScore to storyMediaRes.moodTag
+            } else {
+                MediaAnalyzerEngine.scoreTextStory(rawText)
+            }
+
             val turns = store.getTurns(storyPeerJid)
             val storyPolicy = store.findContactPolicy(storyPeerJid, senderPhone)
             val storyAnalysis = ConversationAlgorithmEngine.analyzeAndPersist(
@@ -585,9 +560,10 @@ class WhatsAppBotService : Service() {
                 policy = storyPolicy,
                 isGroup = false
             )
+            // Compute suggested reply using 0-token when storyAutoEnabled is false, or full AI/0-token when active
             val dmRes = AiBrainEngine.generateDmReply(
-                settings = settings,
-                geminiKeys = store.getGeminiKeys(),
+                settings = if (settings.storyAutoEnabled) settings else settings.copy(zeroTokenMode = true),
+                geminiKeys = if (settings.storyAutoEnabled) store.getGeminiKeys() else emptyList(),
                 contactName = senderName,
                 incomingText = captionDesc,
                 turns = turns,
@@ -596,12 +572,76 @@ class WhatsAppBotService : Service() {
                 analysis = storyAnalysis,
                 matchedSkills = storyMediaRes?.matchedSkills ?: emptyList()
             )
+            val summaryForFeed = when {
+                storyMediaRes != null && storyMediaRes.spokenTranscript.isNotBlank() ->
+                    "ভয়েস/কথা: \"${storyMediaRes.spokenTranscript.take(180)}\"${if (rawText.isNotBlank()) " · ক্যাপশন: \"$rawText\"" else ""}"
+                storyMediaRes != null && storyMediaRes.visionNote.isNotBlank() ->
+                    "${storyMediaRes.visionNote}${if (rawText.isNotBlank()) " · ক্যাপশন: \"$rawText\"" else ""}"
+                rawText.isNotBlank() -> rawText
+                else -> "${mediaKind.uppercase()} স্ট্যাটাস"
+            }
+
+            store.saveIncomingStory(
+                StoryFeedRecord(
+                    id = 0L,
+                    msgId = msgId.ifBlank { "${storyPeerJid}_${System.currentTimeMillis()}" },
+                    senderJid = storyPeerJid,
+                    rawSenderJid = rawSenderJid,
+                    senderName = senderName,
+                    mediaKind = mediaKind,
+                    caption = rawText,
+                    summaryText = summaryForFeed,
+                    transcript = storyMediaRes?.spokenTranscript.orEmpty(),
+                    beautyScore = beautyScore,
+                    moodTag = moodTag,
+                    suggestedReply = dmRes.replyText,
+                    reactedEmoji = "",
+                    botReplyText = "",
+                    postedAtMs = System.currentTimeMillis()
+                )
+            )
+            appendLog("Story Saved ($senderName · $mediaKind · $beautyScore/100): ${summaryForFeed.take(65)}")
+
+            if (!settings.storyAutoEnabled) return
+
+            // Mark status as viewed + react to new story
+            try { Wabridge.markRead(chatJid, rawSenderJid, msgId) } catch (_: Exception) {}
+
+            val storyEmoji = when {
+                Regex("(haha|হাহা|😂|lol|funny)", RegexOption.IGNORE_CASE).containsMatchIn(rawText) -> "😂"
+                Regex("(sad|কষ্ট|মন খারাপ|😢|😭)", RegexOption.IGNORE_CASE).containsMatchIn(rawText) -> "🫂"
+                else -> "❤️"
+            }
+            var reacted = false
+            if (settings.reactionsEnabled) {
+                try {
+                    Wabridge.sendReaction(chatJid, rawSenderJid, msgId, storyEmoji)
+                    reacted = true
+                    if (msgId.isNotBlank()) store.markStoryReplied(msgId, "", storyEmoji)
+                } catch (e: Exception) {
+                    appendLog("Story react error ($senderName): ${e.message}")
+                }
+            }
+
+            val cooldownMs = settings.storyCooldownMin * 60_000L
+            val last = storyCooldowns[storyPeerJid] ?: 0L
+            if (cooldownMs > 0L && System.currentTimeMillis() - last < cooldownMs) {
+                appendLog("Story viewed${if (reacted) " + $storyEmoji" else ""} -> $senderName (reply cooldown active)")
+                return
+            }
+            if (store.getDailyReplyCount() >= settings.dailyLimit) {
+                appendLog("Story viewed${if (reacted) " + $storyEmoji" else ""} -> $senderName (daily cap reached)")
+                return
+            }
+
+            storyCooldowns[storyPeerJid] = System.currentTimeMillis()
             if (dmRes.replyText.isNotBlank()) {
                 try {
                     if (settings.humanTypingEnabled) {
                         Thread.sleep(Random.nextLong(900L, 1800L))
                     }
                     Wabridge.sendStoryReply(senderJid, rawSenderJid, msgId, storyQuoteLabel, dmRes.replyText)
+                    if (msgId.isNotBlank()) store.markStoryReplied(msgId, dmRes.replyText, if (reacted) storyEmoji else "")
                     store.appendTurn(storyPeerJid, "user", captionDesc)
                     store.appendTurn(storyPeerJid, "assistant", dmRes.replyText)
                     store.incrementDailyReplyCount()

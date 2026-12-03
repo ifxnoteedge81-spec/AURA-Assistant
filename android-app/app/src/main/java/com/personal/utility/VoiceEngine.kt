@@ -76,7 +76,8 @@ data class SpeechEngineStatus(
     val supportedOfflineLanguages: List<String>,
     val banglaOfflineReady: Boolean,
     val englishOfflineReady: Boolean,
-    val summaryText: String
+    val summaryText: String,
+    val banglaHybridReady: Boolean = false
 )
 
 object VoiceEngine {
@@ -171,6 +172,7 @@ object VoiceEngine {
 
         var transcript = ""
         var method = "offline_acoustic_meta"
+        var sttDebugNote = ""
         var decoded: DecodedPcmResult? = null
 
         try {
@@ -194,7 +196,7 @@ object VoiceEngine {
 
             // 2. Native Android SpeechRecognizer (0 AI tokens, works on API 33+ with EXTRA_AUDIO_SOURCE)
             if (transcript.isBlank() && decoded.pcmFile != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val androidStt = transcribeWithAndroidSpeechRecognizer(
+                val (androidStt, errNote) = transcribeWithAndroidSpeechRecognizer(
                     context = context,
                     pcmFile = decoded.pcmFile,
                     preferOffline = settings.zeroTokenMode
@@ -202,6 +204,8 @@ object VoiceEngine {
                 if (androidStt.isNotBlank()) {
                     transcript = androidStt
                     method = "android_stt_0token"
+                } else if (errNote.isNotBlank()) {
+                    sttDebugNote = errNote
                 }
             }
 
@@ -216,6 +220,8 @@ object VoiceEngine {
                 if (gText.isNotBlank()) {
                     transcript = gText
                     method = gMethod
+                } else {
+                    sttDebugNote = listOf(sttDebugNote, gMethod).filter { it.isNotBlank() }.joinToString(";")
                 }
             }
         } finally {
@@ -227,16 +233,17 @@ object VoiceEngine {
 
         val realSeconds = if (audioSeconds > 0) audioSeconds else (decoded?.durationSec ?: 0)
         val durTag = if (realSeconds > 0) "${realSeconds}s" else "short"
-        val acousticNote = if (decoded != null && decoded.durationSec > 0) {
+        val baseAcoustic = if (decoded != null && decoded.durationSec > 0) {
             "dur=${decoded.durationSec}s, rms=${decoded.rmsDb}dB, speech=${(decoded.speechRatio * 100).toInt()}%"
         } else {
             "dur=$durTag"
         }
+        val acousticNote = if (sttDebugNote.isNotBlank()) "$baseAcoustic · $sttDebugNote" else baseAcoustic
 
         val promptText = if (transcript.isNotBlank()) {
             "[Voice Note ($durTag) Transcript: \"$transcript\"]"
         } else {
-            "[Voice Note ($durTag audio from $senderName · $acousticNote — offline 0-token mode, no raw transcript)]"
+            "[Voice Note ($durTag audio from $senderName · $acousticNote — no raw transcript)]"
         }
 
         val matchedSkills = if (settings.skillsEnabled) {
@@ -553,12 +560,20 @@ object VoiceEngine {
                                 val supported = support.supportedOnDeviceLanguages
                                 val bnReady = installed.any { it.startsWith("bn", ignoreCase = true) }
                                 val bnPending = !bnReady && pending.any { it.startsWith("bn", ignoreCase = true) }
+                                val bnOfflineOffered = supported.any { it.startsWith("bn", ignoreCase = true) }
                                 val enReady = installed.any { it.startsWith("en", ignoreCase = true) }
+                                val bnHybridReady = !bnReady && !bnOfflineOffered && (googleTts || sysIntel || anySys)
                                 val bridgePkg = if (useDirectBound && boundComp != null) boundComp.packageName else "system-ondevice"
+                                val bnStatusText = when {
+                                    bnReady -> "Connected ✅"
+                                    bnPending -> "Downloading ⏳"
+                                    bnHybridReady -> "Hybrid Connected ✅ (Google Live)"
+                                    else -> "Needs Download ⬇️"
+                                }
                                 val summary = buildString {
                                     append("Google Speech: ${if (googleTts) "Installed ✅" else if (sysIntel) "System AI ✅" else "Missing ⚠️"}")
                                     append(" · Bridge: ${if (bridgePkg == "com.google.android.tts") "Direct Google TTS ✅" else boundLabel.ifBlank { bridgePkg }}")
-                                    append(" · Bangla(bn-BD): ${when { bnReady -> "Connected ✅"; bnPending -> "Downloading ⏳"; else -> "Needs Download ⬇️" }}")
+                                    append(" · Bangla(bn-BD): $bnStatusText")
                                     append(" · English(en-US): ${if (enReady) "Connected ✅" else "Needs Download ⬇️"}")
                                 }
                                 val st = SpeechEngineStatus(
@@ -571,7 +586,8 @@ object VoiceEngine {
                                     supportedOfflineLanguages = supported,
                                     banglaOfflineReady = bnReady,
                                     englishOfflineReady = enReady,
-                                    summaryText = summary
+                                    summaryText = summary,
+                                    banglaHybridReady = bnHybridReady
                                 )
                                 store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
                                 Handler(Looper.getMainLooper()).post {
@@ -588,7 +604,7 @@ object VoiceEngine {
                                         return@post
                                     }
                                     val summary = "Google Speech: ${if (googleTts) "Installed ✅" else "Missing ⚠️"} · Bridge: ${boundLabel.ifBlank { "Default" }} (Code $error — tap 'Google Speech App / Voice Input' to set default)"
-                                    val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary)
+                                    val st = SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary, false)
                                     store?.saveSpeechConnectionStatus(boundComp?.packageName.orEmpty(), summary)
                                     onResult(st)
                                 }
@@ -602,7 +618,7 @@ object VoiceEngine {
                         return
                     }
                     val summary = "Speech check error: ${e.message}"
-                    onResult(SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary))
+                    onResult(SpeechEngineStatus(googleTts, sysIntel, onDeviceOk, anySys, boundLabel, emptyList(), emptyList(), false, false, summary, false))
                 }
             }
 
@@ -634,11 +650,22 @@ object VoiceEngine {
             return
         }
 
+        val langPrefix = localeTag.substringBefore('-').lowercase(Locale.US)
         Handler(Looper.getMainLooper()).post {
             val dlIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+
+            fun completeWithHybridMode(reasonNote: String) {
+                inspectGoogleSpeechServices(appCtx, store) { st ->
+                    progressCb(100, "$localeTag Google Speech connected ($reasonNote)!")
+                    val okMsg = "✅ Google Speech ($localeTag) কানেক্টেড!\n" +
+                        "• Android-এ Google $localeTag-এর জন্য আলাদা অফলাইন STT প্যাক দেয় না, তাই বট স্বয়ংক্রিয়ভাবে Google Live Bangla ($localeTag · 0 Gemini Token) + API মোডে Gemini Audio ব্যবহার করবে।\n" +
+                        st.summaryText
+                    doneCb(true, okMsg)
+                }
             }
 
             fun startDownloadPass(useDirectBound: Boolean, allowFallbackOnError: Boolean) {
@@ -695,8 +722,12 @@ object VoiceEngine {
                                     Handler(Looper.getMainLooper()).post {
                                         try { recognizer.destroy() } catch (_: Exception) {}
                                         if (allowFallbackOnError && (onDeviceOk || anySys)) {
-                                            progressCb(15, "Retrying $localeTag download via system recognizer...")
+                                            progressCb(15, "Retrying $localeTag check via system recognizer...")
                                             startDownloadPass(useDirectBound = false, allowFallbackOnError = false)
+                                            return@post
+                                        }
+                                        if ((error == 12 || error == 13) && langPrefix == "bn" && (googleTts || anySys)) {
+                                            completeWithHybridMode("Hybrid Online Google Speech")
                                             return@post
                                         }
                                         doneCb(false, "Download error ($error) for $localeTag. Tap 'Google Speech App / Voice Input' to select Google Speech & Synthesis, or 'Open Google Speech Bangla Pack Installer'.")
@@ -729,7 +760,56 @@ object VoiceEngine {
                 }
             }
 
-            startDownloadPass(useDirectBound = boundComp != null, allowFallbackOnError = true)
+            // Probe checkRecognitionSupport first so unsupported offline packs (like bn-BD on Error 12) connect cleanly in Hybrid Mode
+            progressCb(8, "Checking Google Speech support for $localeTag...")
+            val probeRec = try {
+                if (boundComp != null) SpeechRecognizer.createSpeechRecognizer(appCtx, boundComp)
+                else createFallbackSystemRecognizer(appCtx, onDeviceOk)
+            } catch (_: Exception) {
+                null
+            }
+            if (probeRec == null) {
+                startDownloadPass(useDirectBound = false, allowFallbackOnError = false)
+                return@post
+            }
+            try {
+                probeRec.checkRecognitionSupport(
+                    dlIntent,
+                    speechExecutor,
+                    object : RecognitionSupportCallback {
+                        override fun onSupportResult(support: RecognitionSupport) {
+                            Handler(Looper.getMainLooper()).post {
+                                try { probeRec.destroy() } catch (_: Exception) {}
+                                val installed = support.installedOnDeviceLanguages
+                                val supported = support.supportedOnDeviceLanguages
+                                if (installed.any { it.startsWith(langPrefix, ignoreCase = true) }) {
+                                    inspectGoogleSpeechServices(appCtx, store) { st ->
+                                        progressCb(100, "$localeTag already installed & connected!")
+                                        doneCb(true, "✅ $localeTag pack already installed & connected!\n${st.summaryText}")
+                                    }
+                                    return@post
+                                }
+                                val offlineOffered = supported.any { it.startsWith(langPrefix, ignoreCase = true) }
+                                if (!offlineOffered && langPrefix == "bn") {
+                                    completeWithHybridMode("Hybrid Live Bangla")
+                                    return@post
+                                }
+                                startDownloadPass(useDirectBound = boundComp != null, allowFallbackOnError = true)
+                            }
+                        }
+
+                        override fun onError(error: Int) {
+                            Handler(Looper.getMainLooper()).post {
+                                try { probeRec.destroy() } catch (_: Exception) {}
+                                startDownloadPass(useDirectBound = boundComp != null, allowFallbackOnError = true)
+                            }
+                        }
+                    }
+                )
+            } catch (_: Exception) {
+                try { probeRec.destroy() } catch (_: Exception) {}
+                startDownloadPass(useDirectBound = boundComp != null, allowFallbackOnError = true)
+            }
         }
     }
 
@@ -812,55 +892,65 @@ object VoiceEngine {
         }
     }
 
-    private fun createPreferredRecognizer(
-        appCtx: Context,
-        boundComp: ComponentName?,
-        onDeviceOk: Boolean
-    ): SpeechRecognizer? {
-        // Priority 1: Always bind directly to "Speech Recognition & Synthesis from Google" (com.google.android.tts) if available
-        if (boundComp != null) {
-            try {
-                return SpeechRecognizer.createSpeechRecognizer(appCtx, boundComp)
-            } catch (_: Exception) {
+    private fun findSecondaryRecognizerComponents(context: Context, primary: ComponentName?): List<ComponentName> {
+        val pm = context.packageManager
+        val list = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentServices(Intent("android.speech.RecognitionService"), PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentServices(Intent("android.speech.RecognitionService"), 0)
             }
+        } catch (_: Exception) {
+            emptyList()
         }
-        // Priority 2: System on-device or default recognizer fallback
-        return createFallbackSystemRecognizer(appCtx, onDeviceOk)
+        return list.mapNotNull { ri ->
+            val si = ri.serviceInfo ?: return@mapNotNull null
+            ComponentName(si.packageName, si.name)
+        }.filter { it != primary }
     }
 
     private fun transcribeWithAndroidSpeechRecognizer(
         context: Context,
         pcmFile: File,
         preferOffline: Boolean
-    ): String {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return ""
+    ): Pair<String, String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return "" to "api_lt_33"
         val appCtx = context.applicationContext
         val onDeviceOk = SpeechRecognizer.isOnDeviceRecognitionAvailable(appCtx)
         val boundComp = findGoogleRecognitionServiceComponent(appCtx)
+        val secondaryComps = findSecondaryRecognizerComponents(appCtx, boundComp)
         val sysOk = SpeechRecognizer.isRecognitionAvailable(appCtx)
-        if (!onDeviceOk && !sysOk && boundComp == null) return ""
+        if (!onDeviceOk && !sysOk && boundComp == null) return "" to "no_stt_service"
+
+        val errors = mutableListOf<String>()
+        val candidates = mutableListOf<Triple<ComponentName?, Boolean, Boolean>>()
+        // Prioritize online/hybrid bn-BD on GoogleTTS + secondary Google App + system default, plus offline en-US
+        if (boundComp != null) {
+            if (preferOffline) candidates.add(Triple(boundComp, false, true))
+            candidates.add(Triple(boundComp, false, false))
+        }
+        for (sec in secondaryComps.take(2)) {
+            candidates.add(Triple(sec, false, false))
+        }
+        if (sysOk) {
+            candidates.add(Triple(null, false, false))
+        }
+        if (onDeviceOk) {
+            candidates.add(Triple(null, true, true))
+        }
 
         val languages = listOf("bn-BD", "en-US")
-        // 1. Direct Google Speech Services pass (offline preferred if requested)
-        for (lang in languages) {
-            val out = runSingleRecognizerPass(appCtx, pcmFile, lang, onDeviceOk, boundComp, preferOffline)
-            if (out.isNotBlank()) return out
-        }
-        // 2. If offline pass returned empty, retry Google Speech Services without strict offline lock (still 0 Gemini AI tokens)
-        if (preferOffline) {
+        for ((comp, useOnDev, offlineFlag) in candidates) {
             for (lang in languages) {
-                val out = runSingleRecognizerPass(appCtx, pcmFile, lang, onDeviceOk, boundComp, false)
-                if (out.isNotBlank()) return out
+                // Skip offline-strict bn-BD pass unless needed since en-US is usually the offline model
+                if (offlineFlag && lang == "bn-BD" && comp == boundComp) continue
+                val (out, errCode) = runSingleRecognizerPass(appCtx, pcmFile, lang, useOnDev, comp, offlineFlag)
+                if (out.isNotBlank()) return out to ""
+                if (errCode > 0) errors.add("${comp?.packageName?.substringAfterLast('.') ?: "sys"}($lang)=err$errCode")
             }
         }
-        // 3. Fallback to system on-device recognizer if explicit ComponentName failed on this ROM
-        if (boundComp != null && onDeviceOk) {
-            for (lang in languages) {
-                val out = runSingleRecognizerPass(appCtx, pcmFile, lang, true, null, preferOffline)
-                if (out.isNotBlank()) return out
-            }
-        }
-        return ""
+        return "" to errors.distinct().take(4).joinToString(",")
     }
 
     private fun runSingleRecognizerPass(
@@ -870,10 +960,11 @@ object VoiceEngine {
         useOnDevice: Boolean,
         boundComp: ComponentName?,
         preferOffline: Boolean
-    ): String {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return ""
+    ): Pair<String, Int> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return "" to 0
         val latch = CountDownLatch(1)
         val resultRef = AtomicReference("")
+        val errorRef = AtomicReference(0)
         val mainHandler = Handler(Looper.getMainLooper())
         val recognizerRef = AtomicReference<SpeechRecognizer?>(null)
         val pfdRef = AtomicReference<ParcelFileDescriptor?>(null)
@@ -882,7 +973,11 @@ object VoiceEngine {
             try {
                 val activePfd = ParcelFileDescriptor.open(pcmFile, ParcelFileDescriptor.MODE_READ_ONLY)
                 pfdRef.set(activePfd)
-                val activeRecognizer = createPreferredRecognizer(appCtx, boundComp, useOnDevice)
+                val activeRecognizer = if (boundComp != null) {
+                    SpeechRecognizer.createSpeechRecognizer(appCtx, boundComp)
+                } else {
+                    createFallbackSystemRecognizer(appCtx, useOnDevice)
+                }
                 if (activeRecognizer == null) {
                     latch.countDown()
                     return@post
@@ -895,6 +990,7 @@ object VoiceEngine {
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {}
                     override fun onError(error: Int) {
+                        errorRef.set(error)
                         latch.countDown()
                     }
                     override fun onResults(results: Bundle?) {
@@ -914,6 +1010,7 @@ object VoiceEngine {
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                     putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, activePfd)
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
@@ -939,7 +1036,7 @@ object VoiceEngine {
                 try { fd?.close() } catch (_: Exception) {}
             }
         }
-        return resultRef.get().trim()
+        return resultRef.get().trim() to errorRef.get()
     }
 
     fun canSynthesizeClonedVoice(settings: BotSettings): Boolean {

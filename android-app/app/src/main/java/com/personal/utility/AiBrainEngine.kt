@@ -255,38 +255,97 @@ object AiBrainEngine {
         savedContactsSummary: String,
         contextGroupJid: String = ""
     ): JSONObject? {
+        return converseAndPlanInSelfChat(
+            settings = settings,
+            geminiKeys = geminiKeys,
+            rawMessage = rawCommand,
+            selfChatHistory = emptyList(),
+            groupsSummary = groupsSummary,
+            savedContactsSummary = savedContactsSummary,
+            storiesSummary = "none",
+            inboxNotesSummary = "none",
+            contextGroupJid = contextGroupJid
+        )
+    }
+
+    fun converseAndPlanInSelfChat(
+        settings: BotSettings,
+        geminiKeys: List<String>,
+        rawMessage: String,
+        selfChatHistory: List<ChatTurn>,
+        groupsSummary: String,
+        savedContactsSummary: String,
+        storiesSummary: String,
+        inboxNotesSummary: String,
+        contextGroupJid: String = ""
+    ): JSONObject? {
         if (settings.zeroTokenMode) return null
         if (geminiKeys.isEmpty() && settings.openRouterKey.isBlank()) return null
+
+        val liveState = buildString {
+            append("Master=${if (settings.masterEnabled) "ON" else "OFF"}, ")
+            append("AutoReply=${if (settings.autoReplyEnabled) "ON" else "OFF"}, ")
+            append("GroupAI=${if (settings.groupAiEnabled) "ON(${settings.groupAiMode})" else "OFF"}, ")
+            append("StoryAuto=${if (settings.storyAutoEnabled) "ON" else "OFF"}, ")
+            append("GlobalAntiLink=${if (settings.antiLinkEnabled) settings.antiLinkAction else "OFF"}, ")
+            append("GlobalAntiSticker=${if (settings.antiStickerEnabled) settings.antiStickerAction else "OFF"}, ")
+            append("Reactions=${if (settings.reactionsEnabled) "ON" else "OFF"}, ")
+            append("VoiceRead=${if (settings.voiceReadEnabled) "ON" else "OFF"}, ")
+            append("Model=${settings.geminiModel}, Tone=${settings.assistantTone}")
+        }
+
+        val recentChat = if (selfChatHistory.isNotEmpty()) {
+            selfChatHistory.takeLast(10).joinToString("\n") {
+                val who = if (it.role == "user") "Owner" else "WaNexus"
+                "$who: ${it.text.take(260)}"
+            }
+        } else "none"
+
         val sys = """
-You are the Universal Command Planner for WaNexus WhatsApp Bot. The owner writes commands primarily in Bengali (1st priority) or English (2nd priority).
-Translate the owner's natural instruction into a STRICT JSON object with:
+You are WaNexus Co-Pilot — the owner's intelligent, warm, sharp, honest Bangladeshi AI assistant talking directly with the owner inside their private WhatsApp Self-Chat.
+Speak naturally like a trusted human co-pilot in Bengali (আপনি) or matching the owner's Banglish/English.
+
+YOUR CAPABILITIES:
+1. Understand casual, spoken, or voice-typed Bengali (even typos like "এন্ট্রি লিংক" / "এন্টি লিঙ্ক" = "antilink", "এন্টি স্টিকার" = "antisticker", "ব্যাড ওয়ার্ড" = "antibad").
+2. Remember the recent Self-Chat history below so follow-ups ("প্রথম জনকে পাঠাও", "ওটা অফ করো", "তাহলে কীভাবে করবো?") work smoothly.
+3. Give clear pros/cons (ভালো-মন্দ), practical advice, status/story reviews & rankings, and thoughtful answers whenever the owner asks a question or discusses strategy — do NOT force commands when the owner just wants discussion!
+4. Whenever the owner asks to change a setting, mute/unmute/message someone, toggle a specific group's Anti-Link/Anti-Sticker/Group-AI, or reply to a WhatsApp Story/Status, include those exact steps in "actions" AND summarize naturally in "replyText".
+5. If a request is ambiguous (e.g. "অমুক গ্রুপ" without naming which group), do NOT guess blindly or edit Global settings — ask cleanly in "replyText" listing the matching groups from Available Groups.
+
+OUTPUT STRICT JSON ONLY (no markdown fences):
 {
   "actions": [
     {
-      "type": "save_contact|send_dm|knock_all|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|set_tone|set_model|set_limit|set_cooldown|clear_pause|reply_only",
+      "type": "save_contact|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_model|set_limit|set_cooldown|clear_pause",
       "phone": "digits if any",
-      "name": "person/contact name if any",
-      "message": "exact text to send if send_dm or knock_all",
+      "name": "person/story sender name if any",
+      "msgId": "exact story msgId if known for reply_story",
+      "message": "exact text to send if send_dm, knock_all, or reply_story",
       "style": "flirt|debate|polite|formal|sharp|long_engage|hold_wait|mute_ai|normal",
       "honorific": "তুই|তুমি|আপনি|স্যার|ভাই|আপু|বোন",
-      "nickname": "optional pet name e.g. জান সোনা পাখি ময়না",
-      "rule": "ongoing behavioral rule or instruction",
+      "nickname": "optional pet name",
+      "rule": "ongoing rule or instruction",
       "groupTarget": "group JID or #number or name or 'ALL'",
       "excludeOthers": true or false,
       "feature": "master|autoreply|groupai|reactions|story|antilink|antisticker|antibad|typing|takeover|strictadmin|skills|voiceread|zerotoken",
       "enabled": true or false,
-      "value": "optional string/number (e.g. delete/warn/kick/smart_blend/active_chat/mention_only/minutes/seconds)",
+      "value": "delete|warn|kick|off|smart_blend|active_chat|mention_only|minutes|seconds",
       "starter": "opening word e.g. হাই"
     }
   ],
-  "confirmText": "Short clear Bengali confirmation of what was executed"
+  "replyText": "Helpful, conversational, accurate Bengali/Banglish response to the owner (answers questions, evaluates stories with scores/replies, gives pros/cons, or confirms actions)."
 }
-Available Groups: $groupsSummary
-Known Contacts: $savedContactsSummary
-Current Context Group JID: ${contextGroupJid.ifBlank { "none (Self-Chat)" }}
-Return STRICT JSON ONLY. Do NOT wrap in markdown.
+
+LIVE BOT STATE: $liveState
+AVAILABLE GROUPS & MODERATION: $groupsSummary
+RECENT WHATSAPP STORIES/STATUSES (from story_feed): $storiesSummary
+KNOWN CONTACTS: $savedContactsSummary
+URGENT INBOX NOTES: $inboxNotesSummary
+CONTEXT CHAT: ${contextGroupJid.ifBlank { "Self-Chat" }}
+RECENT SELF-CHAT HISTORY:
+$recentChat
         """.trimIndent()
-        val (raw, _) = callAiWithFailover(geminiKeys, settings.openRouterKey, settings.geminiModel, sys, rawCommand, expectJson = true)
+        val (raw, _) = callAiWithFailover(geminiKeys, settings.openRouterKey, settings.geminiModel, sys, rawMessage, expectJson = true)
         return parseJsonSafe(raw)
     }
 
@@ -557,12 +616,20 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
         mimeType: String
     ): Pair<String, String> {
         if (geminiKeys.isEmpty() || audioBytes.isEmpty()) return "" to "no_key"
-        val cleanMime = mimeType.substringBefore(';').trim().ifBlank { "audio/ogg" }
+        val rawMime = mimeType.substringBefore(';').trim().lowercase(Locale.US)
+        val cleanMime = when {
+            rawMime.contains("opus") || rawMime.contains("ogg") -> "audio/ogg"
+            rawMime.contains("m4a") || rawMime.contains("mp4a") -> "audio/mp4"
+            rawMime.contains("x-wav") -> "audio/wav"
+            rawMime.isBlank() -> "audio/ogg"
+            else -> rawMime
+        }
         val b64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
         val candidateModels = listOf(model.ifBlank { "gemini-2.5-flash" }, "gemini-2.5-flash", "gemini-2.5-flash-lite").distinct()
         val count = geminiKeys.size
         val startIdx = (keyIndex.getAndIncrement() and 0x7fffffff) % count
         val prompt = "Listen carefully to this WhatsApp voice note and transcribe every spoken word accurately in its exact language (Bangla, Banglish, regional Bangladeshi dialect, or English). Return STRICT JSON ONLY: {\"transcript\":\"...\",\"mood\":\"...\"}"
+        var lastErr = "gemini_audio_failed"
 
         for (offset in 0 until count) {
             val slot = ((startIdx + offset) % count)
@@ -585,7 +652,8 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
                         .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
                         .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
                     OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
-                    if (conn.responseCode in 200..299) {
+                    val code = conn.responseCode
+                    if (code in 200..299) {
                         val responseText = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
                         val json = JSONObject(responseText)
                         val rawTxt = json.optJSONArray("candidates")
@@ -601,14 +669,18 @@ Return STRICT JSON ONLY. Do NOT wrap in markdown.
                         if (transcript.isNotBlank()) {
                             return transcript to "gemini_audio_k${slot + 1}"
                         }
+                    } else {
+                        lastErr = "gemini_audio_http_$code"
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    lastErr = "gemini_audio_${e.javaClass.simpleName}"
                 } finally {
                     conn?.disconnect()
                 }
             }
         }
-        return "" to "gemini_audio_failed"
+        reportAiError("Voice Audio Gemini fallback -> $lastErr ($cleanMime)")
+        return "" to lastErr
     }
 
     private fun pickOfflineReaction(text: String, enabled: Boolean): String {
