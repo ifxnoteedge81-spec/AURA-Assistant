@@ -135,6 +135,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var voiceCloneIdInput: EditText
     private lateinit var selfChatBridgeStatusText: TextView
     private lateinit var switchMirrorWaSelfChat: Switch
+    private lateinit var switchSmartHybridAgent: Switch
     private lateinit var selfChatCommandInput: EditText
     private lateinit var btnRunSelfChatCmd: Button
     private lateinit var btnQuickStatus: Button
@@ -144,6 +145,10 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var btnQuickContacts: Button
     private lateinit var btnQuickSpeech: Button
     private lateinit var selfChatOutputText: TextView
+    private lateinit var agentMemoryStatsText: TextView
+    private lateinit var btnQuickRules: Button
+    private lateinit var btnQuickSchedules: Button
+    private lateinit var btnQuickVault: Button
     private lateinit var btnRefreshDbStats: Button
     private lateinit var logText: TextView
 
@@ -266,6 +271,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         voiceCloneIdInput = findViewById(R.id.voiceCloneIdInput)
         selfChatBridgeStatusText = findViewById(R.id.selfChatBridgeStatusText)
         switchMirrorWaSelfChat = findViewById(R.id.switchMirrorWaSelfChat)
+        switchSmartHybridAgent = findViewById(R.id.switchSmartHybridAgent)
         selfChatCommandInput = findViewById(R.id.selfChatCommandInput)
         btnRunSelfChatCmd = findViewById(R.id.btnRunSelfChatCmd)
         btnQuickStatus = findViewById(R.id.btnQuickStatus)
@@ -275,6 +281,10 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         btnQuickContacts = findViewById(R.id.btnQuickContacts)
         btnQuickSpeech = findViewById(R.id.btnQuickSpeech)
         selfChatOutputText = findViewById(R.id.selfChatOutputText)
+        agentMemoryStatsText = findViewById(R.id.agentMemoryStatsText)
+        btnQuickRules = findViewById(R.id.btnQuickRules)
+        btnQuickSchedules = findViewById(R.id.btnQuickSchedules)
+        btnQuickVault = findViewById(R.id.btnQuickVault)
         btnRefreshDbStats = findViewById(R.id.btnRefreshDbStats)
         logText = findViewById(R.id.logText)
     }
@@ -377,7 +387,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                 store = store,
                 statusLabel = WhatsAppBotService.currentStatus,
                 contextChatJid = "",
-                contextGroupName = ""
+                contextGroupName = "",
+                context = this@MainActivity
             ) { _ ->
                 WhatsAppBotService.notifySettingsChanged()
             }
@@ -653,6 +664,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
 
         skillRepoUrlInput.setText(s.skillRepoUrl)
         switchZeroToken.isChecked = s.zeroTokenMode
+        switchSmartHybridAgent.isChecked = s.smartHybridAgent
         switchSkillsEnabled.isChecked = s.skillsEnabled
         switchVoiceRead.isChecked = s.voiceReadEnabled
         switchVoiceReply.isChecked = s.voiceReplyEnabled
@@ -667,6 +679,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
         val dbStats = store.getDbStats()
         skillImportStatusText.text = "Skills: ${dbStats.enabledSkillCount}/${dbStats.skillCount} active | Dialect: ${dbStats.dialectCount} | Chat DB: ${dbStats.totalArchiveTurns}"
+        agentMemoryStatsText.text = "Rules: ${dbStats.instructionCount} | Custom Settings: ${dbStats.customSettingCount} | Pending Schedules: ${dbStats.pendingScheduleCount} | Vault Files: ${dbStats.vaultItemCount} | Archive Turns: ${dbStats.totalArchiveTurns}"
         speechStatusBadge.text = store.getSpeechConnectionSummary()
         updateSelfChatBridgeHeader(s)
 
@@ -679,6 +692,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         val count = listOf(s.geminiKey1, s.geminiKey2, s.geminiKey3, s.geminiKey4).count { it.isNotBlank() }
         val orTag = if (s.openRouterKey.isNotBlank()) " + OpenRouter Backup" else ""
         apiStatusBadge.text = when {
+            s.zeroTokenMode && s.smartHybridAgent -> "🧠 Smart Hybrid Mode Active (0-Token Simple · Auto-API Complex: $count Key(s)$orTag)"
             s.zeroTokenMode -> "⚡ 100% Zero-Token Offline Engine Active (0 API Tokens Used)"
             count > 0 -> "Active AI Keys: $count Gemini Slot(s)$orTag"
             else -> "AI Engine: Offline Smart Mode Active (Add Gemini Key for Full AI)"
@@ -715,6 +729,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             selfChatEnabled = switchSelfChat.isChecked,
             githubRepo = githubRepoInput.text.toString().trim().ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" },
             zeroTokenMode = switchZeroToken.isChecked,
+            smartHybridAgent = switchSmartHybridAgent.isChecked,
             skillsEnabled = switchSkillsEnabled.isChecked,
             skillRepoUrl = skillRepoUrlInput.text.toString().trim(),
             voiceReadEnabled = switchVoiceRead.isChecked,
@@ -756,6 +771,9 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         btnQuickClearPause.setOnClickListener { executeSelfChatCommandFromApp("clearpause") }
         btnQuickContacts.setOnClickListener { executeSelfChatCommandFromApp("contacts") }
         btnQuickSpeech.setOnClickListener { executeSelfChatCommandFromApp("speech") }
+        btnQuickRules.setOnClickListener { executeSelfChatCommandFromApp("instructions") }
+        btnQuickSchedules.setOnClickListener { executeSelfChatCommandFromApp("schedules") }
+        btnQuickVault.setOnClickListener { executeSelfChatCommandFromApp("vault") }
 
         btnRefreshDbStats.setOnClickListener {
             loadUiFromStore()
@@ -785,7 +803,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         val immediateSwitches = listOf(
             masterSwitch, switchAutoReply, switchGroupAi, switchReactions,
             switchStoryAuto, switchAntiLink, switchAntiSticker, switchHumanTyping,
-            switchSelfChat, switchOwnerPause, switchZeroToken, switchSkillsEnabled, switchVoiceRead, switchVoiceReply
+            switchSelfChat, switchOwnerPause, switchZeroToken, switchSmartHybridAgent,
+            switchSkillsEnabled, switchVoiceRead, switchVoiceReply
         )
         for (sw in immediateSwitches) {
             sw.setOnCheckedChangeListener { _, isChecked ->

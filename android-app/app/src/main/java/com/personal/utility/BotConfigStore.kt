@@ -4,7 +4,13 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import wabridge.Wabridge
+import java.io.File
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -90,12 +96,14 @@ data class BotSettings(
     val voiceCloneVoiceId: String = "",
     val voiceSamplePath: String = "",
     val voiceSampleName: String = "",
-    val zeroTokenMode: Boolean = true
+    val zeroTokenMode: Boolean = true,
+    val smartHybridAgent: Boolean = true
 )
 
 class BotConfigStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("wanexus_mobile_prefs", Context.MODE_PRIVATE)
-    private val db = WaDatabaseHelper(context.applicationContext)
+    private val appCtx = context.applicationContext
+    private val prefs = appCtx.getSharedPreferences("wanexus_mobile_prefs", Context.MODE_PRIVATE)
+    private val db = WaDatabaseHelper(appCtx)
     private val lock = Any()
 
     init {
@@ -246,7 +254,8 @@ class BotConfigStore(context: Context) {
             voiceCloneVoiceId = prefs.getString("voiceCloneVoiceId", "") ?: "",
             voiceSamplePath = prefs.getString("voiceSamplePath", "") ?: "",
             voiceSampleName = prefs.getString("voiceSampleName", "") ?: "",
-            zeroTokenMode = prefs.getBoolean("zeroTokenMode", true)
+            zeroTokenMode = prefs.getBoolean("zeroTokenMode", true),
+            smartHybridAgent = prefs.getBoolean("smartHybridAgent", true)
         )
     }
 
@@ -305,6 +314,7 @@ class BotConfigStore(context: Context) {
             .putString("voiceSamplePath", s.voiceSamplePath.trim())
             .putString("voiceSampleName", s.voiceSampleName.trim())
             .putBoolean("zeroTokenMode", s.zeroTokenMode)
+            .putBoolean("smartHybridAgent", s.smartHybridAgent)
             .apply()
     }
 
@@ -962,7 +972,220 @@ class BotConfigStore(context: Context) {
         prefs.edit().putBoolean("strictadmin_$groupJid", strict).apply()
     }
 
+    // --- Dynamic Agent Instructions, Custom Settings, Scheduled Tasks & Persistent Vault ---
+
+    fun upsertAgentInstruction(
+        id: Long = 0L,
+        scopeKey: String,
+        scopeLabel: String,
+        title: String,
+        instructionText: String,
+        category: String = "behavior",
+        enabled: Boolean = true,
+        priority: Int = 10
+    ): Long = db.upsertAgentInstruction(id, scopeKey, scopeLabel, title, instructionText, category, enabled, priority)
+
+    fun getAgentInstructions(enabledOnly: Boolean = false, limit: Int = 100): List<AgentInstructionRecord> =
+        db.getAgentInstructions(enabledOnly, limit)
+
+    fun deleteAgentInstruction(idOrQuery: String): Int = db.deleteAgentInstruction(idOrQuery)
+
+    fun setAgentInstructionEnabled(idOrQuery: String, enabled: Boolean): Int =
+        db.setAgentInstructionEnabled(idOrQuery, enabled)
+
+    fun buildDynamicAgentDirectivesForChat(chatJid: String, senderPhone: String): String {
+        val allInstr = db.getAgentInstructions(enabledOnly = true, limit = 60)
+        val normPhone = normalizePhoneKey(senderPhone.ifBlank { chatJid })
+        val canonJid = resolveCanonicalJidSafe(chatJid)
+        val matched = allInstr.filter { instr ->
+            instr.scopeKey == "GLOBAL" ||
+                (canonJid.isNotBlank() && instr.scopeKey.equals(canonJid, true)) ||
+                (chatJid.isNotBlank() && instr.scopeKey.equals(chatJid, true)) ||
+                (normPhone.isNotEmpty() && normalizePhoneKey(instr.scopeKey) == normPhone)
+        }
+        val customSettings = db.getAllCustomSettings(30)
+        if (matched.isEmpty() && customSettings.isEmpty()) return ""
+        return buildString {
+            if (matched.isNotEmpty()) {
+                appendLine("OWNER DYNAMIC CUSTOM INSTRUCTIONS (MUST FOLLOW STRICTLY):")
+                matched.take(15).forEach { ins ->
+                    appendLine("- [${ins.scopeLabel} · ${ins.title}]: ${ins.instructionText}")
+                }
+            }
+            if (customSettings.isNotEmpty()) {
+                appendLine("OWNER CUSTOM SETTINGS:")
+                customSettings.take(15).forEach { cs ->
+                    appendLine("- ${cs.settingKey} = ${cs.settingValue}${if (cs.description.isNotBlank()) " (${cs.description})" else ""}")
+                }
+            }
+        }.trim()
+    }
+
+    fun upsertCustomSetting(key: String, value: String, description: String = ""): Boolean =
+        db.upsertCustomSetting(key, value, description)
+
+    fun deleteCustomSetting(key: String): Int = db.deleteCustomSetting(key)
+
+    fun getAllCustomSettings(limit: Int = 100): List<CustomSettingRecord> = db.getAllCustomSettings(limit)
+
+    fun insertScheduledTask(
+        targetJid: String,
+        targetName: String,
+        messageText: String,
+        aiPrompt: String,
+        recurrence: String,
+        scheduledAtMs: Long
+    ): Long = db.insertScheduledTask(targetJid, targetName, messageText, aiPrompt, recurrence, scheduledAtMs)
+
+    fun getScheduledTasks(statusFilter: String = "", limit: Int = 60): List<ScheduledTaskRecord> =
+        db.getScheduledTasks(statusFilter, limit)
+
+    fun getDueScheduledTasks(nowMs: Long = System.currentTimeMillis()): List<ScheduledTaskRecord> =
+        db.getDueScheduledTasks(nowMs)
+
+    fun getNextPendingScheduleTime(): Long = db.getNextPendingScheduleTime()
+
+    fun updateScheduledTaskStatus(
+        id: Long,
+        status: String,
+        lastError: String = "",
+        sentAtMs: Long = 0L,
+        nextScheduledAtMs: Long = 0L
+    ) = db.updateScheduledTaskStatus(id, status, lastError, sentAtMs, nextScheduledAtMs)
+
+    fun cancelScheduledTask(idOrQuery: String): Int = db.cancelScheduledTask(idOrQuery)
+
+    fun saveMediaFileToVault(srcPath: String, preferredName: String): String {
+        val cleanSrc = srcPath.trim()
+        if (cleanSrc.isEmpty()) return ""
+        val srcFile = File(cleanSrc)
+        if (!srcFile.exists() || !srcFile.isFile || srcFile.length() <= 0L) return ""
+        return try {
+            val vaultDir = File(appCtx.filesDir, "wa_vault")
+            if (!vaultDir.exists()) vaultDir.mkdirs()
+            val safeName = preferredName.trim()
+                .ifBlank { srcFile.name }
+                .replace(Regex("""[^A-Za-z0-9._-]"""), "_")
+                .take(80)
+                .ifBlank { "file_${System.currentTimeMillis()}" }
+            val dst = File(vaultDir, "${System.currentTimeMillis()}_$safeName")
+            srcFile.copyTo(dst, overwrite = true)
+            dst.absolutePath
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun insertVaultItem(item: VaultItemRecord): Long = db.insertVaultItem(item)
+
+    fun searchVaultItems(query: String = "", limit: Int = 25): List<VaultItemRecord> =
+        db.searchVaultItems(query, limit)
+
+    fun searchChatArchive(query: String, chatJidFilter: String = "", limit: Int = 20): List<Pair<String, ChatTurn>> =
+        db.searchChatArchive(query, chatJidFilter, limit)
+
     companion object {
+        private val BD_ZONE: ZoneId = ZoneId.of("Asia/Dhaka")
+
+        fun formatBdTime(ms: Long): String {
+            if (ms <= 0L) return "N/A"
+            val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(ms), BD_ZONE)
+            return zdt.format(DateTimeFormatter.ofPattern("dd MMM hh:mm a (HH:mm)", Locale.US))
+        }
+
+        fun formatBdIso(ms: Long = System.currentTimeMillis()): String {
+            val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(ms), BD_ZONE)
+            return zdt.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US))
+        }
+
+        fun parseScheduleTimeMs(rawExpr: String, nowMs: Long = System.currentTimeMillis()): Long? {
+            val banglaDigits = mapOf('০' to '0', '১' to '1', '২' to '2', '৩' to '3', '৪' to '4', '৫' to '5', '৬' to '6', '৭' to '7', '৮' to '8', '৯' to '9')
+            val ascii = buildString(rawExpr.length) {
+                for (c in rawExpr) append(banglaDigits[c] ?: c)
+            }.trim()
+            if (ascii.isEmpty()) return null
+            val lower = ascii.lowercase(Locale.US)
+            val nowZdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMs), BD_ZONE)
+
+            // 1. Explicit ISO date-time: YYYY-MM-DD HH:mm or YYYY-MM-DDTHH:mm
+            Regex("""(\d{4}-\d{2}-\d{2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?""").find(ascii)?.let { m ->
+                return try {
+                    val dateStr = m.groupValues[1]
+                    val hh = m.groupValues[2].padStart(2, '0')
+                    val mm = m.groupValues[3].padStart(2, '0')
+                    val ldt = LocalDateTime.parse("${dateStr}T$hh:$mm:00")
+                    ldt.atZone(BD_ZONE).toInstant().toEpochMilli()
+                } catch (_: Exception) {
+                    null
+                }
+            }
+
+            // 2. Relative delay: "30 মিনিট পর", "2 hours later", "45 seconds"
+            Regex("""(\d{1,4})\s*(?:মিনিট|মিনিটে|মি\.|mins?|minutes?)\s*(?:পর|পরে|later|after|from now)?""", RegexOption.IGNORE_CASE).find(lower)?.let { m ->
+                val mins = m.groupValues[1].toLongOrNull() ?: 0L
+                if (mins > 0L) return nowMs + mins * 60_000L
+            }
+            Regex("""(\d{1,3})\s*(?:ঘণ্টা|ঘন্টা|hrs?|hours?)\s*(?:পর|পরে|later|after|from now)?""", RegexOption.IGNORE_CASE).find(lower)?.let { m ->
+                val hrs = m.groupValues[1].toLongOrNull() ?: 0L
+                if (hrs > 0L) return nowMs + hrs * 3_600_000L
+            }
+            Regex("""(\d{1,4})\s*(?:সেকেন্ড|secs?|seconds?)\s*(?:পর|পরে|later|after|from now)?""", RegexOption.IGNORE_CASE).find(lower)?.let { m ->
+                val secs = m.groupValues[1].toLongOrNull() ?: 0L
+                if (secs > 0L) return nowMs + secs * 1_000L
+            }
+
+            // 3. Natural BD clock time: "রাত ১২টা", "সকাল ৮:৩০", "বিকাল ৫টা", "23:45", "12:00 am"
+            val explicitClock = Regex("""(?:(রাত|সকাল|ভোর|দুপুর|বিকাল|বিকেল|সন্ধ্যা|night|morning|afternoon|evening)\s*)?(\d{1,2})(?:\s*[:.]\s*(\d{2}))?\s*(?:টায়|টা|am|pm)?\b""", RegexOption.IGNORE_CASE)
+            val allClocks = explicitClock.findAll(lower).toList()
+            val bestClock = allClocks.firstOrNull { m ->
+                val whole = m.value.trim()
+                val hasPeriodWord = m.groupValues[1].isNotBlank()
+                val hasTimeToken = whole.contains(":") || whole.contains("টা") || whole.contains("am") || whole.contains("pm")
+                hasPeriodWord || hasTimeToken
+            } ?: return null
+
+            val period = bestClock.groupValues[1].lowercase(Locale.US)
+            var hour = bestClock.groupValues[2].toIntOrNull() ?: return null
+            val minute = bestClock.groupValues[3].toIntOrNull()?.coerceIn(0, 59) ?: 0
+            if (hour !in 0..23) return null
+
+            val isPmToken = bestClock.value.contains("pm")
+            val isAmToken = bestClock.value.contains("am")
+            val hasColon24 = bestClock.groupValues[3].isNotBlank() && hour > 12
+
+            if (!hasColon24) {
+                when {
+                    isAmToken || period in setOf("সকাল", "ভোর", "morning") -> {
+                        if (hour == 12) hour = 0
+                    }
+                    isPmToken || period in setOf("দুপুর", "বিকাল", "বিকেল", "সন্ধ্যা", "afternoon", "evening") -> {
+                        if (period == "দুপুর" && hour == 12) {
+                            hour = 12
+                        } else if (hour in 1..11) {
+                            hour += 12
+                        }
+                    }
+                    period in setOf("রাত", "night") -> {
+                        // In Bangladeshi BD usage: "রাত ১২টা" means midnight 00:00; "রাত ৮টা..১১টা" means 20:00..23:00; "রাত ১টা..৪টা" means 01:00..04:00
+                        when {
+                            hour == 12 -> hour = 0
+                            hour in 6..11 -> hour += 12
+                        }
+                    }
+                }
+            }
+
+            var target = nowZdt.withHour(hour).withMinute(minute).withSecond(0).withNano(0)
+            val mentionsTomorrow = lower.contains("আগামীকাল") || lower.contains("tomorrow") || Regex("""(?:^|\s)কাল(?:\s|$)""").containsMatchIn(lower)
+            if (mentionsTomorrow) {
+                if (!target.isAfter(nowZdt.plusHours(12))) {
+                    target = target.plusDays(1)
+                }
+            } else if (!target.isAfter(nowZdt.plusSeconds(20))) {
+                target = target.plusDays(1)
+            }
+            return target.toInstant().toEpochMilli()
+        }
         fun normalizePhoneKey(raw: String): String {
             val digits = raw.substringBefore('@').substringBefore(':').filter { it.isDigit() }
             if (digits.isEmpty()) return ""

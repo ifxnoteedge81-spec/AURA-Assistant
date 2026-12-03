@@ -65,6 +65,35 @@ object AiBrainEngine {
         errorReporter?.invoke(msg)
     }
 
+    fun shouldUseSmartApiForMessage(
+        settings: BotSettings,
+        geminiKeys: List<String>,
+        incomingText: String,
+        hasCustomDirectives: Boolean = false
+    ): Boolean {
+        if (geminiKeys.isEmpty() && settings.openRouterKey.isBlank()) return false
+        if (!settings.zeroTokenMode) return true
+        if (!settings.smartHybridAgent) return false
+        if (hasCustomDirectives) return true
+
+        val trimmed = incomingText.trim().lowercase()
+        val isSimpleFiller = trimmed.length <= 28 && Regex(
+            """^(?:ok+|okay|hmm+|hm+|ha+|ji|accha|lol|lmao|haha+|k|kk|hi+|hello+|hey+|হাই|হ্যালো|হুম+|ওকে|আচ্ছা|ঠিক আছে|হাহা+|কেমন আছ[োাে]?|কেমন আছেন|সালাম|আসসালামু\s*আলাইকুম|ধন্যবাদ|thanks|bye|গুড\s*নাইট|good\s*night)[\s!.,।?]*$""",
+            RegexOption.IGNORE_CASE
+        ).matches(trimmed)
+        if (isSimpleFiller) return false
+
+        val hasQuestionOrRichContext = incomingText.length >= 35 ||
+            incomingText.contains("?") ||
+            incomingText.contains("[Photo") ||
+            incomingText.contains("[Video") ||
+            incomingText.contains("[Document:") ||
+            incomingText.contains("Spoken Audio:") ||
+            incomingText.contains("Transcript:") ||
+            Regex("""(?:কেন|কিভাবে|কীভাবে|কখন|কোথায়|কোনটা|কত|explain|why|how|what|when|help|সমস্যা|প্লিজ|please|যুক্তি|ভালো\s*মন্দ)""", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+        return hasQuestionOrRichContext
+    }
+
     fun testApiKeys(
         geminiKeys: List<String>,
         openRouterKey: String,
@@ -190,7 +219,8 @@ object AiBrainEngine {
         desiredStyle: String,
         starterHint: String,
         honorific: String = "",
-        customNickname: String = ""
+        customNickname: String = "",
+        dynamicDirectives: String = ""
     ): String {
         val cleanName = targetName.takeIf { it.isNotBlank() && !it.startsWith("+") && it != "Friend" }.orEmpty()
         val greetingLead = starterHint.trim().ifBlank { "হাই" }
@@ -205,11 +235,12 @@ object AiBrainEngine {
         }
         val nick = customNickname.trim()
 
-        if (!settings.zeroTokenMode && (geminiKeys.isNotEmpty() || settings.openRouterKey.isNotBlank())) {
+        if ((!settings.zeroTokenMode || settings.smartHybridAgent) && (geminiKeys.isNotEmpty() || settings.openRouterKey.isNotBlank())) {
             val sys = listOf(
                 "You are messaging $targetName on WhatsApp acting directly as a charming human (${settings.ownerName}).",
                 "Tone: $styleNote",
                 "MANDATORY ADDRESS: Use \"$effHonorific\"${if (nick.isNotBlank()) " and affectionately call them \"$nick\"" else ""}. NEVER call peers \"স্যার\".",
+                if (dynamicDirectives.isNotBlank()) dynamicDirectives else "",
                 "Owner's exact command: $instructionText",
                 if (starterHint.isNotBlank()) "MUST open with or include: \"$starterHint\"" else "",
                 "Write ONLY 1 natural, human WhatsApp opening message in Bangla/Banglish (1-2 lines). No markdown, no quotes, no explanation."
@@ -277,12 +308,19 @@ object AiBrainEngine {
         savedContactsSummary: String,
         storiesSummary: String,
         inboxNotesSummary: String,
-        contextGroupJid: String = ""
+        contextGroupJid: String = "",
+        instructionsSummary: String = "none",
+        customSettingsSummary: String = "none",
+        schedulesSummary: String = "none",
+        vaultSummary: String = "none"
     ): JSONObject? {
-        if (settings.zeroTokenMode) return null
         if (geminiKeys.isEmpty() && settings.openRouterKey.isBlank()) return null
+        if (settings.zeroTokenMode && !settings.smartHybridAgent) return null
 
+        val bdNowIso = BotConfigStore.formatBdIso()
+        val timeInfo = buildTimeLapse(emptyList())
         val liveState = buildString {
+            append("BD_Time=$bdNowIso (${timeInfo.bdTimeLabel}), ")
             append("Master=${if (settings.masterEnabled) "ON" else "OFF"}, ")
             append("AutoReply=${if (settings.autoReplyEnabled) "ON" else "OFF"}, ")
             append("GroupAI=${if (settings.groupAiEnabled) "ON(${settings.groupAiMode})" else "OFF"}, ")
@@ -291,54 +329,83 @@ object AiBrainEngine {
             append("GlobalAntiSticker=${if (settings.antiStickerEnabled) settings.antiStickerAction else "OFF"}, ")
             append("Reactions=${if (settings.reactionsEnabled) "ON" else "OFF"}, ")
             append("VoiceRead=${if (settings.voiceReadEnabled) "ON" else "OFF"}, ")
-            append("Model=${settings.geminiModel}, Tone=${settings.assistantTone}")
+            append("VoiceReply=${if (settings.voiceReplyEnabled) "ON" else "OFF"}, ")
+            append("HumanTyping=${if (settings.humanTypingEnabled) "ON" else "OFF"}, ")
+            append("OwnerTakeover=${if (settings.ownerTakeoverEnabled) "${settings.takeoverPauseMin}m" else "OFF"}, ")
+            append("StrictAdmin=${if (settings.strictAdminModeration) "ON" else "OFF"}, ")
+            append("Skills=${if (settings.skillsEnabled) "ON" else "OFF"}, ")
+            append("ZeroToken=${if (settings.zeroTokenMode) "ON" else "OFF"}, ")
+            append("SmartHybridAgent=${if (settings.smartHybridAgent) "ON" else "OFF"}, ")
+            append("DailyLimit=${settings.dailyLimit}, DmCooldown=${settings.dmCooldownSec}s, GroupCooldown=${settings.groupCooldownSec}s, GroupPeopleCap=${settings.groupMaxPeople}, ")
+            append("OwnerName=${settings.ownerName}, Model=${settings.geminiModel}, Tone=${settings.assistantTone}")
         }
 
         val recentChat = if (selfChatHistory.isNotEmpty()) {
-            selfChatHistory.takeLast(10).joinToString("\n") {
+            selfChatHistory.takeLast(24).joinToString("\n") {
                 val who = if (it.role == "user") "Owner" else "WaNexus"
-                "$who: ${it.text.take(260)}"
+                "$who: ${it.text.take(360)}"
             }
         } else "none"
 
         val sys = """
-You are WaNexus Co-Pilot — the owner's intelligent, warm, sharp, honest Bangladeshi AI assistant talking directly with the owner inside their private WhatsApp Self-Chat.
+You are WaNexus Autonomous Co-Pilot — the owner's intelligent, warm, sharp, completely honest Bangladeshi AI agent talking directly with the owner inside their private WhatsApp Self-Chat.
 Speak naturally like a trusted human co-pilot in Bengali (আপনি) or matching the owner's Banglish/English.
 
-YOUR CAPABILITIES:
-1. Understand casual, spoken, or voice-typed Bengali (even typos like "এন্ট্রি লিংক" / "এন্টি লিঙ্ক" = "antilink", "এন্টি স্টিকার" = "antisticker", "ব্যাড ওয়ার্ড" = "antibad").
-2. Remember the recent Self-Chat history below so follow-ups ("প্রথম জনকে পাঠাও", "ওটা অফ করো", "তাহলে কীভাবে করবো?") work smoothly.
-3. Give clear pros/cons (ভালো-মন্দ), practical advice, status/story reviews & rankings, and thoughtful answers whenever the owner asks a question or discusses strategy — do NOT force commands when the owner just wants discussion!
-4. Whenever the owner asks to change a setting, mute/unmute/message someone, toggle a specific group's Anti-Link/Anti-Sticker/Group-AI, or reply to a WhatsApp Story/Status, include those exact steps in "actions" AND summarize naturally in "replyText".
-5. If a request is ambiguous (e.g. "অমুক গ্রুপ" without naming which group), do NOT guess blindly or edit Global settings — ask cleanly in "replyText" listing the matching groups from Available Groups.
+YOUR AUTONOMOUS CAPABILITIES:
+1. Full Settings Control: You have full read/write access to all built-in BotSettings AND can create/update custom named settings via "update_setting".
+2. Dynamic Behavioral Instructions: When the owner gives new standing instructions, preferences, tone/reply rules, or contact-specific habits, persist them via "save_instruction" (scope="global" or specific contact phone/name or group target). All future DM/Group/Story replies automatically load and obey them!
+3. Exact BD Time Scheduler: When the owner asks to send a message, wish, reminder, or personalized note at a future time (e.g. "রাত ১২টা", "সকাল ৮:৩০", "৩০ মিনিট পর", or ISO BD time), use "schedule_message" with exact BD time ("YYYY-MM-DD HH:mm") or "delayMinutes", plus "message" or "aiPrompt". For recurring daily tasks, set "recurrence":"daily".
+4. Persistent Vault & Conversation Memory: You can see recent Self-Chat turns, saved files/notes/photos/videos/documents in the Persistent Vault, and recall previous chats. If the owner asks to save a custom note/instruction, store it via "save_vault_note" or "save_instruction".
+5. Natural Spoken/Voice Bengali Understanding: Handle spoken phrasing and voice-typing quirks ("এন্ট্রি লিংক"="antilink", "এন্টি স্টিকার"="antisticker", "ব্যাড ওয়ার্ড"="antibad").
+6. Group & Story Operations: Toggle per-group protections, focus rules, knock contacts, or inspect/reply to WhatsApp Stories.
+7. STRICT HONESTY & CAPABILITY BOUNDARY: NEVER claim you performed, or emit fake actions for, anything the app cannot actually execute (e.g., placing WhatsApp voice/video calls, regular phone calls/SMS, editing third-party apps, modifying phone OS settings automatically, or building new UI screens at runtime). If asked for an unsupported capability, leave "actions" empty (or execute only the supported parts) and clearly tell the owner honestly in Bengali inside "replyText" that this specific capability requires an app code update.
+8. Ambiguity Guard: If a group target is vague ("অমুক গ্রুপ"), do NOT guess blindly or edit Global settings — ask cleanly in "replyText" listing the matching groups from Available Groups.
 
 OUTPUT STRICT JSON ONLY (no markdown fences):
 {
   "actions": [
     {
-      "type": "save_contact|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_model|set_limit|set_cooldown|clear_pause",
+      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_model|set_limit|set_cooldown|clear_pause|reply_only",
+      "key": "setting key for update_setting (e.g. ownerName, ownerBio, ownerBoundaries, strictLogicRules, assistantTone, groupAiMode, dailyLimit, dmCooldownSec, groupCooldownSec, groupMaxPeople, zeroTokenMode, smartHybridAgent, autoReplyEnabled, groupAiEnabled, storyAutoEnabled, reactionsEnabled, voiceReadEnabled, voiceReplyEnabled, humanTypingEnabled, ownerTakeoverEnabled, takeoverPauseMin, antiLinkEnabled, antiLinkAction, antiStickerEnabled, antiStickerAction, strictAdminModeration, skillsEnabled, or a new custom key)",
+      "value": "value string for update_setting / toggle_group_feature / set_tone / set_model / set_limit / set_cooldown",
+      "description": "short explanation when creating a new custom setting",
+      "scope": "global OR contact name/phone OR group name/JID for save_instruction",
+      "title": "short title for save_instruction or save_vault_note",
+      "instruction": "full standing rule text for save_instruction",
+      "category": "behavior|tone|rule|memory",
+      "id": "numeric id string for delete_instruction, toggle_instruction, cancel_schedule",
+      "query": "search keyword if id unknown",
+      "scheduleTime": "YYYY-MM-DD HH:mm in BD time (Asia/Dhaka) for schedule_message",
+      "delayMinutes": 0,
+      "recurrence": "once|daily",
+      "aiPrompt": "what AI should compose and send when scheduled time arrives",
+      "content": "text content for save_vault_note",
+      "tags": "comma tags for save_vault_note",
       "phone": "digits if any",
       "name": "person/story sender name if any",
       "msgId": "exact story msgId if known for reply_story",
-      "message": "exact text to send if send_dm, knock_all, or reply_story",
+      "message": "exact literal text to send if provided",
       "style": "flirt|debate|polite|formal|sharp|long_engage|hold_wait|mute_ai|normal",
       "honorific": "তুই|তুমি|আপনি|স্যার|ভাই|আপু|বোন",
       "nickname": "optional pet name",
       "rule": "ongoing rule or instruction",
       "groupTarget": "group JID or #number or name or 'ALL'",
-      "excludeOthers": true or false,
-      "feature": "master|autoreply|groupai|reactions|story|antilink|antisticker|antibad|typing|takeover|strictadmin|skills|voiceread|zerotoken",
-      "enabled": true or false,
-      "value": "delete|warn|kick|off|smart_blend|active_chat|mention_only|minutes|seconds",
+      "excludeOthers": true,
+      "feature": "master|autoreply|groupai|reactions|story|antilink|antisticker|antibad|typing|takeover|strictadmin|skills|voiceread|voicereply|zerotoken|smarthybrid",
+      "enabled": true,
       "starter": "opening word e.g. হাই"
     }
   ],
-  "replyText": "Helpful, conversational, accurate Bengali/Banglish response to the owner (answers questions, evaluates stories with scores/replies, gives pros/cons, or confirms actions)."
+  "replyText": "Helpful, conversational, 100% honest Bengali/Banglish response to the owner."
 }
 
-LIVE BOT STATE: $liveState
+LIVE BOT STATE & ALL SETTINGS: $liveState
+ACTIVE CUSTOM INSTRUCTIONS: $instructionsSummary
+CUSTOM NAMED SETTINGS: $customSettingsSummary
+PENDING & RECENT SCHEDULED TASKS: $schedulesSummary
+PERSISTENT VAULT & ARCHIVE MATCHES: $vaultSummary
 AVAILABLE GROUPS & MODERATION: $groupsSummary
-RECENT WHATSAPP STORIES/STATUSES (from story_feed): $storiesSummary
+RECENT WHATSAPP STORIES/STATUSES: $storiesSummary
 KNOWN CONTACTS: $savedContactsSummary
 URGENT INBOX NOTES: $inboxNotesSummary
 CONTEXT CHAT: ${contextGroupJid.ifBlank { "Self-Chat" }}
@@ -358,14 +425,20 @@ $recentChat
         policy: ContactPolicy?,
         isStoryReply: Boolean = false,
         analysis: ConversationAnalysis? = null,
-        matchedSkills: List<SkillRecord> = emptyList()
+        matchedSkills: List<SkillRecord> = emptyList(),
+        dynamicDirectives: String = ""
     ): DmAiResult {
         val prevAssistant = turns.filter { it.role == "assistant" || it.role == "owner" }.takeLast(5).map { it.text }
         val timeLapse = buildTimeLapse(turns)
         val hasMemory = turns.isNotEmpty()
+        val useApi = shouldUseSmartApiForMessage(
+            settings = settings,
+            geminiKeys = geminiKeys,
+            incomingText = incomingText,
+            hasCustomDirectives = dynamicDirectives.isNotBlank() || !policy?.note.isNullOrBlank()
+        )
 
-        // 100% Zero-Token Mode short-circuit: zero external AI API calls
-        if (settings.zeroTokenMode || (geminiKeys.isEmpty() && settings.openRouterKey.isBlank())) {
+        if (!useApi) {
             return DmAiResult(
                 replyText = offlineDmFallback(contactName, incomingText, settings, timeLapse, prevAssistant, policy, isStoryReply, analysis, matchedSkills),
                 reactionEmoji = pickOfflineReaction(incomingText, settings.reactionsEnabled),
@@ -431,6 +504,7 @@ $recentChat
             honorificDirective,
             recalledText,
             skillsDirective,
+            dynamicDirectives,
             "STRICT LOGIC, DEBATE, EMOTION & CONTINUITY RULES:\n${settings.strictLogicRules}",
             "REAL-TIME CLOCK & TIME-LAPSE:\n- BD Time: ${timeLapse.bdTimeLabel}\n- Gap Guidance: ${timeLapse.guidance}",
             policyDirective,
@@ -480,7 +554,8 @@ $recentChat
         effectiveGroupRule: String = settings.groupCustomRule,
         preferredTone: String = "",
         memberHonorific: String = "",
-        matchedSkills: List<SkillRecord> = emptyList()
+        matchedSkills: List<SkillRecord> = emptyList(),
+        dynamicDirectives: String = ""
     ): GroupAiResult {
         val mode = settings.groupAiMode
         if (mode == "mention_only" && !isDirectlyAddressed) {
@@ -504,8 +579,14 @@ $recentChat
 
         val prevReplies = turns.filter { it.role == "assistant" || it.role == "owner" }.takeLast(6).map { it.text }
         val timeLapse = buildTimeLapse(turns)
+        val useApi = shouldUseSmartApiForMessage(
+            settings = settings,
+            geminiKeys = geminiKeys,
+            incomingText = incomingText,
+            hasCustomDirectives = dynamicDirectives.isNotBlank() || isDirectlyAddressed
+        )
 
-        if (settings.zeroTokenMode || (geminiKeys.isEmpty() && settings.openRouterKey.isBlank())) {
+        if (!useApi) {
             if (isDirectlyAddressed || (canTextReply && mode != "mention_only")) {
                 val smartReply = offlineGroupFallback(senderName, incomingText, prevReplies, effectiveGroupRule, timeLapse, preferredTone, memberHonorific, matchedSkills)
                 val react = pickOfflineReaction(incomingText, settings.reactionsEnabled)
@@ -531,6 +612,7 @@ $recentChat
             "NEVER say \"স্যার\", \"বট\", or \"অ্যাসিস্ট্যান্ট\". Act 100% like a sharp Bangladeshi person in the group.",
             "Address \"$senderName\" individually and logically when appropriate${if (memberHonorific.isNotBlank()) " using natural Bengali honorific \"$memberHonorific\" when fitting" else ""} so each group member feels directly answered.",
             if (effectiveGroupRule.isNotBlank()) "OWNER CUSTOM GROUP RULE (MUST OBEY):\n$effectiveGroupRule" else "",
+            dynamicDirectives,
             groupSkillsDirective,
             "STRICT LOGIC & CONTINUITY RULES:\n${settings.strictLogicRules}",
             "Tone: ${toneInstruction(effectiveTone)}",
@@ -587,7 +669,7 @@ $recentChat
     }
 
     fun askDirectAi(settings: BotSettings, geminiKeys: List<String>, prompt: String): String {
-        if (!settings.zeroTokenMode && (geminiKeys.isNotEmpty() || settings.openRouterKey.isNotBlank())) {
+        if ((!settings.zeroTokenMode || settings.smartHybridAgent) && (geminiKeys.isNotEmpty() || settings.openRouterKey.isNotBlank())) {
             val sys = "You are a concise, helpful assistant inside WhatsApp. Answer clearly in the user's language in short WhatsApp-friendly paragraphs."
             val (raw, _) = callAiWithFailover(geminiKeys, settings.openRouterKey, settings.geminiModel, sys, prompt, expectJson = false)
             if (raw.isNotBlank()) return raw

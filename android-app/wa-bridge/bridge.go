@@ -291,15 +291,23 @@ func tryDownloadIncomingMedia(cli *whatsmeow.Client, raw *waE2E.Message, msgID s
 			maxBytes = 10 * 1024 * 1024
 			defExt = ".ogg"
 			isAudio = true
-		} else if strings.HasPrefix(mimeLower, "image/") ||
-			strings.HasPrefix(mimeLower, "text/") ||
-			strings.Contains(mimeLower, "json") ||
-			strings.Contains(mimeLower, "pdf") {
+		} else {
 			dlTarget = doc
-			maxBytes = 6 * 1024 * 1024
+			maxBytes = 12 * 1024 * 1024
 			defExt = filepath.Ext(out.FileName)
 			if defExt == "" {
-				defExt = ".bin"
+				switch {
+				case strings.Contains(mimeLower, "pdf"):
+					defExt = ".pdf"
+				case strings.Contains(mimeLower, "json"):
+					defExt = ".json"
+				case strings.HasPrefix(mimeLower, "text/"):
+					defExt = ".txt"
+				case strings.HasPrefix(mimeLower, "image/"):
+					defExt = ".jpg"
+				default:
+					defExt = ".bin"
+				}
 			}
 		}
 	}

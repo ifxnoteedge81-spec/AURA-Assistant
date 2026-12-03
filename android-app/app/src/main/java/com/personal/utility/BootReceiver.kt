@@ -13,6 +13,7 @@ class BootReceiver : BroadcastReceiver() {
         ) {
             val store = BotConfigStore(context)
             val s = store.loadSettings()
+            WhatsAppBotService.scheduleNextTaskAlarm(context)
             if (s.serviceShouldRun) {
                 try {
                     val svcIntent = Intent(context, WhatsAppBotService::class.java).apply {

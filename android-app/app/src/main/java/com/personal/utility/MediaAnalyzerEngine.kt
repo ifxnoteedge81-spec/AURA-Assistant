@@ -339,12 +339,12 @@ object MediaAnalyzerEngine {
         var snippet = ""
         val lowerName = cleanName.lowercase()
         val lowerMime = mediaMime.lowercase()
+        val textExts = listOf(".txt", ".csv", ".json", ".md", ".log", ".xml", ".yaml", ".yml", ".ini", ".conf", ".env", ".kt", ".java", ".py", ".js", ".ts", ".html")
         val isPlainText = lowerMime.startsWith("text/") || lowerMime.contains("json") ||
-            lowerName.endsWith(".txt") || lowerName.endsWith(".csv") ||
-            lowerName.endsWith(".json") || lowerName.endsWith(".md") || lowerName.endsWith(".log")
-        if (isPlainText && file != null && file.exists() && file.length() in 1..(512 * 1024)) {
+            lowerMime.contains("xml") || textExts.any { lowerName.endsWith(it) }
+        if (isPlainText && file != null && file.exists() && file.length() in 1..(1024 * 1024)) {
             snippet = try {
-                file.readText(StandardCharsets.UTF_8).replace(Regex("""\s+"""), " ").trim().take(450)
+                file.readText(StandardCharsets.UTF_8).replace(Regex("""\s+"""), " ").trim().take(1200)
             } catch (_: Exception) {
                 ""
             }

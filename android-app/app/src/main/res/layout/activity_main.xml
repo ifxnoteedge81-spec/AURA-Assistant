@@ -1226,6 +1226,16 @@
                 android:textColor="#E2E8F0"
                 android:textSize="12sp" />
 
+            <Switch
+                android:id="@+id/switchSmartHybridAgent"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:checked="true"
+                android:text="Smart Hybrid Self-Chat &amp; Complex Task Auto-API (Saves Tokens)"
+                android:textColor="#34D399"
+                android:textSize="12sp" />
+
             <EditText
                 android:id="@+id/selfChatCommandInput"
                 android:layout_width="match_parent"
@@ -1354,6 +1364,78 @@
                 android:textColor="#E2E8F0"
                 android:textIsSelectable="true"
                 android:textSize="11sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_3d_card"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Autonomous Agent Memory, Rules &amp; Scheduler"
+                android:textColor="#38BDF8"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/agentMemoryStatsText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:fontFamily="monospace"
+                android:text="Rules: 0 | Custom Settings: 0 | Pending Schedules: 0 | Vault Files: 0 | Archive Turns: 0"
+                android:textColor="#CBD5E1"
+                android:textSize="11sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnQuickRules"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Rules"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnQuickSchedules"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Schedules"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnQuickVault"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="Vault"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
         </LinearLayout>
 
         </LinearLayout>

@@ -87,6 +87,53 @@ data class StoryFeedRecord(
     val postedAtMs: Long
 )
 
+data class AgentInstructionRecord(
+    val id: Long,
+    val scopeKey: String, // GLOBAL, phoneKey, or groupJid
+    val scopeLabel: String,
+    val title: String,
+    val instructionText: String,
+    val category: String,
+    val enabled: Boolean,
+    val priority: Int,
+    val updatedAtMs: Long
+)
+
+data class CustomSettingRecord(
+    val settingKey: String,
+    val settingValue: String,
+    val description: String,
+    val updatedAtMs: Long
+)
+
+data class ScheduledTaskRecord(
+    val id: Long,
+    val targetJid: String,
+    val targetName: String,
+    val messageText: String,
+    val aiPrompt: String,
+    val recurrence: String, // once, daily
+    val scheduledAtMs: Long,
+    val status: String, // pending, sent, failed, cancelled
+    val lastError: String,
+    val createdAtMs: Long,
+    val sentAtMs: Long
+)
+
+data class VaultItemRecord(
+    val id: Long,
+    val chatJid: String,
+    val senderName: String,
+    val itemType: String, // text, document, image, video, audio
+    val originalName: String,
+    val vaultPath: String,
+    val mimeType: String,
+    val summaryText: String,
+    val extractedText: String,
+    val isSelfChat: Boolean,
+    val createdAtMs: Long
+)
+
 data class DbStats(
     val totalArchiveTurns: Int,
     val profileCount: Int,
@@ -101,7 +148,11 @@ data class DbStats(
     val unresolvedNoteCount: Int,
     val skillCount: Int = 0,
     val enabledSkillCount: Int = 0,
-    val storyCount: Int = 0
+    val storyCount: Int = 0,
+    val instructionCount: Int = 0,
+    val customSettingCount: Int = 0,
+    val pendingScheduleCount: Int = 0,
+    val vaultItemCount: Int = 0
 )
 
 class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
@@ -278,6 +329,72 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_story_posted ON story_feed(posted_at_ms)")
 
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS agent_instructions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope_key TEXT NOT NULL DEFAULT 'GLOBAL',
+                scope_label TEXT NOT NULL DEFAULT 'Global',
+                title TEXT NOT NULL,
+                instruction_text TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'behavior',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_instr_scope ON agent_instructions(scope_key, enabled)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS custom_settings (
+                setting_key TEXT PRIMARY KEY,
+                setting_value TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_jid TEXT NOT NULL,
+                target_name TEXT NOT NULL,
+                message_text TEXT NOT NULL DEFAULT '',
+                ai_prompt TEXT NOT NULL DEFAULT '',
+                recurrence TEXT NOT NULL DEFAULT 'once',
+                scheduled_at_ms INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL DEFAULT 0,
+                sent_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_sched_due ON scheduled_tasks(status, scheduled_at_ms)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS vault_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_jid TEXT NOT NULL,
+                sender_name TEXT NOT NULL DEFAULT '',
+                item_type TEXT NOT NULL DEFAULT 'text',
+                original_name TEXT NOT NULL DEFAULT '',
+                vault_path TEXT NOT NULL DEFAULT '',
+                mime_type TEXT NOT NULL DEFAULT '',
+                summary_text TEXT NOT NULL DEFAULT '',
+                extracted_text TEXT NOT NULL DEFAULT '',
+                is_self_chat INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_vault_created ON vault_items(created_at_ms)")
+
         seedStarterDictionary(db)
         seedStarterSkills(db)
     }
@@ -395,7 +512,7 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 """
                 DELETE FROM chat_archive
                 WHERE chat_jid = ? AND id NOT IN (
-                    SELECT id FROM chat_archive WHERE chat_jid = ? ORDER BY timestamp_ms DESC, id DESC LIMIT 2000
+                    SELECT id FROM chat_archive WHERE chat_jid = ? ORDER BY timestamp_ms DESC, id DESC LIMIT 10000
                 )
                 """.trimIndent(),
                 arrayOf(chatJid, chatJid)
@@ -935,6 +1052,406 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    fun searchChatArchive(query: String, chatJidFilter: String = "", limit: Int = 20): List<Pair<String, ChatTurn>> = synchronized(dbLock) {
+        val cleanQ = query.trim().lowercase()
+        val list = ArrayList<Pair<String, ChatTurn>>()
+        val sql: String
+        val args: Array<String>
+        if (cleanQ.isBlank()) {
+            if (chatJidFilter.isNotBlank()) {
+                sql = "SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE chat_jid = ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?"
+                args = arrayOf(chatJidFilter, limit.toString())
+            } else {
+                sql = "SELECT chat_jid, role, text, timestamp_ms FROM chat_archive ORDER BY timestamp_ms DESC, id DESC LIMIT ?"
+                args = arrayOf(limit.toString())
+            }
+        } else {
+            val like = "%$cleanQ%"
+            if (chatJidFilter.isNotBlank()) {
+                sql = "SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE chat_jid = ? AND LOWER(text) LIKE ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?"
+                args = arrayOf(chatJidFilter, like, limit.toString())
+            } else {
+                sql = "SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE LOWER(text) LIKE ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?"
+                args = arrayOf(like, limit.toString())
+            }
+        }
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    c.getString(0) to ChatTurn(
+                        role = c.getString(1),
+                        text = c.getString(2),
+                        timestampMs = c.getLong(3)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun upsertAgentInstruction(
+        id: Long = 0L,
+        scopeKey: String,
+        scopeLabel: String,
+        title: String,
+        instructionText: String,
+        category: String = "behavior",
+        enabled: Boolean = true,
+        priority: Int = 10
+    ): Long = synchronized(dbLock) {
+        val cleanText = instructionText.trim().take(2500)
+        if (cleanText.isEmpty()) return@synchronized -1L
+        val cleanScope = scopeKey.trim().ifBlank { "GLOBAL" }
+        val cleanLabel = scopeLabel.trim().ifBlank { if (cleanScope == "GLOBAL") "Global (All)" else cleanScope }
+        val cleanTitle = title.trim().ifBlank { cleanText.take(48) }.take(120)
+        val now = System.currentTimeMillis()
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("scope_key", cleanScope)
+            put("scope_label", cleanLabel)
+            put("title", cleanTitle)
+            put("instruction_text", cleanText)
+            put("category", category.trim().ifBlank { "behavior" }.take(40))
+            put("enabled", if (enabled) 1 else 0)
+            put("priority", priority)
+            put("updated_at_ms", now)
+        }
+        if (id > 0L) {
+            val updated = db.update("agent_instructions", cv, "id = ?", arrayOf(id.toString()))
+            if (updated > 0) return@synchronized id
+        }
+        // Avoid accidental exact duplicates for same scope + title
+        readableDatabase.rawQuery(
+            "SELECT id FROM agent_instructions WHERE scope_key = ? AND LOWER(title) = ? LIMIT 1",
+            arrayOf(cleanScope, cleanTitle.lowercase())
+        ).use { c ->
+            if (c.moveToFirst()) {
+                val existingId = c.getLong(0)
+                db.update("agent_instructions", cv, "id = ?", arrayOf(existingId.toString()))
+                return@synchronized existingId
+            }
+        }
+        db.insert("agent_instructions", null, cv)
+    }
+
+    fun getAgentInstructions(enabledOnly: Boolean = false, limit: Int = 100): List<AgentInstructionRecord> = synchronized(dbLock) {
+        val list = ArrayList<AgentInstructionRecord>()
+        val sql = if (enabledOnly) {
+            "SELECT id, scope_key, scope_label, title, instruction_text, category, enabled, priority, updated_at_ms FROM agent_instructions WHERE enabled = 1 ORDER BY priority DESC, updated_at_ms DESC LIMIT ?"
+        } else {
+            "SELECT id, scope_key, scope_label, title, instruction_text, category, enabled, priority, updated_at_ms FROM agent_instructions ORDER BY enabled DESC, priority DESC, updated_at_ms DESC LIMIT ?"
+        }
+        readableDatabase.rawQuery(sql, arrayOf(limit.toString())).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    AgentInstructionRecord(
+                        id = c.getLong(0),
+                        scopeKey = c.getString(1),
+                        scopeLabel = c.getString(2),
+                        title = c.getString(3),
+                        instructionText = c.getString(4),
+                        category = c.getString(5),
+                        enabled = c.getInt(6) != 0,
+                        priority = c.getInt(7),
+                        updatedAtMs = c.getLong(8)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun deleteAgentInstruction(idOrQuery: String): Int = synchronized(dbLock) {
+        val clean = idOrQuery.trim().removePrefix("#")
+        if (clean.isEmpty()) return@synchronized 0
+        val db = writableDatabase
+        val idNum = clean.toLongOrNull()
+        if (idNum != null && idNum > 0L) {
+            return@synchronized db.delete("agent_instructions", "id = ?", arrayOf(idNum.toString()))
+        }
+        val lower = "%${clean.lowercase()}%"
+        db.delete(
+            "agent_instructions",
+            "LOWER(title) LIKE ? OR LOWER(instruction_text) LIKE ? OR LOWER(scope_label) LIKE ?",
+            arrayOf(lower, lower, lower)
+        )
+    }
+
+    fun setAgentInstructionEnabled(idOrQuery: String, enabled: Boolean): Int = synchronized(dbLock) {
+        val clean = idOrQuery.trim().removePrefix("#")
+        if (clean.isEmpty()) return@synchronized 0
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("enabled", if (enabled) 1 else 0)
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+        val idNum = clean.toLongOrNull()
+        if (idNum != null && idNum > 0L) {
+            return@synchronized db.update("agent_instructions", cv, "id = ?", arrayOf(idNum.toString()))
+        }
+        val lower = "%${clean.lowercase()}%"
+        db.update(
+            "agent_instructions",
+            cv,
+            "LOWER(title) LIKE ? OR LOWER(instruction_text) LIKE ? OR LOWER(scope_label) LIKE ?",
+            arrayOf(lower, lower, lower)
+        )
+    }
+
+    fun upsertCustomSetting(key: String, value: String, description: String = ""): Boolean = synchronized(dbLock) {
+        val cleanKey = key.trim().take(80)
+        if (cleanKey.isEmpty()) return@synchronized false
+        val cv = ContentValues().apply {
+            put("setting_key", cleanKey)
+            put("setting_value", value.trim().take(1500))
+            put("description", description.trim().take(400))
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("custom_settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L
+    }
+
+    fun deleteCustomSetting(key: String): Int = synchronized(dbLock) {
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) return@synchronized 0
+        writableDatabase.delete("custom_settings", "LOWER(setting_key) = ?", arrayOf(cleanKey.lowercase()))
+    }
+
+    fun getAllCustomSettings(limit: Int = 100): List<CustomSettingRecord> = synchronized(dbLock) {
+        val list = ArrayList<CustomSettingRecord>()
+        readableDatabase.rawQuery(
+            "SELECT setting_key, setting_value, description, updated_at_ms FROM custom_settings ORDER BY updated_at_ms DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    CustomSettingRecord(
+                        settingKey = c.getString(0),
+                        settingValue = c.getString(1),
+                        description = c.getString(2),
+                        updatedAtMs = c.getLong(3)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun insertScheduledTask(
+        targetJid: String,
+        targetName: String,
+        messageText: String,
+        aiPrompt: String,
+        recurrence: String,
+        scheduledAtMs: Long
+    ): Long = synchronized(dbLock) {
+        val cleanJid = targetJid.trim()
+        if (cleanJid.isEmpty()) return@synchronized -1L
+        val cv = ContentValues().apply {
+            put("target_jid", cleanJid)
+            put("target_name", targetName.trim().ifBlank { "+${cleanJid.substringBefore('@')}" }.take(100))
+            put("message_text", messageText.trim().take(2000))
+            put("ai_prompt", aiPrompt.trim().take(1200))
+            put("recurrence", if (recurrence.equals("daily", true)) "daily" else "once")
+            put("scheduled_at_ms", scheduledAtMs)
+            put("status", "pending")
+            put("last_error", "")
+            put("created_at_ms", System.currentTimeMillis())
+            put("sent_at_ms", 0L)
+        }
+        writableDatabase.insert("scheduled_tasks", null, cv)
+    }
+
+    fun getScheduledTasks(statusFilter: String = "", limit: Int = 60): List<ScheduledTaskRecord> = synchronized(dbLock) {
+        val list = ArrayList<ScheduledTaskRecord>()
+        val sql: String
+        val args: Array<String>
+        if (statusFilter.isNotBlank()) {
+            sql = """
+                SELECT id, target_jid, target_name, message_text, ai_prompt, recurrence,
+                       scheduled_at_ms, status, last_error, created_at_ms, sent_at_ms
+                FROM scheduled_tasks WHERE status = ? ORDER BY scheduled_at_ms ASC LIMIT ?
+            """.trimIndent()
+            args = arrayOf(statusFilter, limit.toString())
+        } else {
+            sql = """
+                SELECT id, target_jid, target_name, message_text, ai_prompt, recurrence,
+                       scheduled_at_ms, status, last_error, created_at_ms, sent_at_ms
+                FROM scheduled_tasks ORDER BY
+                CASE WHEN status = 'pending' THEN 0 ELSE 1 END ASC,
+                scheduled_at_ms ASC LIMIT ?
+            """.trimIndent()
+            args = arrayOf(limit.toString())
+        }
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    ScheduledTaskRecord(
+                        id = c.getLong(0),
+                        targetJid = c.getString(1),
+                        targetName = c.getString(2),
+                        messageText = c.getString(3),
+                        aiPrompt = c.getString(4),
+                        recurrence = c.getString(5),
+                        scheduledAtMs = c.getLong(6),
+                        status = c.getString(7),
+                        lastError = c.getString(8),
+                        createdAtMs = c.getLong(9),
+                        sentAtMs = c.getLong(10)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun getDueScheduledTasks(nowMs: Long): List<ScheduledTaskRecord> = synchronized(dbLock) {
+        val list = ArrayList<ScheduledTaskRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, target_jid, target_name, message_text, ai_prompt, recurrence,
+                   scheduled_at_ms, status, last_error, created_at_ms, sent_at_ms
+            FROM scheduled_tasks WHERE status = 'pending' AND scheduled_at_ms <= ?
+            ORDER BY scheduled_at_ms ASC LIMIT 20
+            """.trimIndent(),
+            arrayOf(nowMs.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    ScheduledTaskRecord(
+                        id = c.getLong(0),
+                        targetJid = c.getString(1),
+                        targetName = c.getString(2),
+                        messageText = c.getString(3),
+                        aiPrompt = c.getString(4),
+                        recurrence = c.getString(5),
+                        scheduledAtMs = c.getLong(6),
+                        status = c.getString(7),
+                        lastError = c.getString(8),
+                        createdAtMs = c.getLong(9),
+                        sentAtMs = c.getLong(10)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun getNextPendingScheduleTime(): Long = synchronized(dbLock) {
+        readableDatabase.rawQuery(
+            "SELECT MIN(scheduled_at_ms) FROM scheduled_tasks WHERE status = 'pending'",
+            null
+        ).use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
+        }
+    }
+
+    fun updateScheduledTaskStatus(
+        id: Long,
+        status: String,
+        lastError: String = "",
+        sentAtMs: Long = 0L,
+        nextScheduledAtMs: Long = 0L
+    ) = synchronized(dbLock) {
+        val cv = ContentValues().apply {
+            put("status", status)
+            put("last_error", lastError.take(300))
+            if (sentAtMs > 0L) put("sent_at_ms", sentAtMs)
+            if (nextScheduledAtMs > 0L) put("scheduled_at_ms", nextScheduledAtMs)
+        }
+        writableDatabase.update("scheduled_tasks", cv, "id = ?", arrayOf(id.toString()))
+    }
+
+    fun cancelScheduledTask(idOrQuery: String): Int = synchronized(dbLock) {
+        val clean = idOrQuery.trim().removePrefix("#")
+        if (clean.isEmpty()) return@synchronized 0
+        val db = writableDatabase
+        val cv = ContentValues().apply { put("status", "cancelled") }
+        val idNum = clean.toLongOrNull()
+        if (idNum != null && idNum > 0L) {
+            return@synchronized db.update("scheduled_tasks", cv, "id = ? AND status = 'pending'", arrayOf(idNum.toString()))
+        }
+        val like = "%${clean.lowercase()}%"
+        db.update(
+            "scheduled_tasks",
+            cv,
+            "status = 'pending' AND (LOWER(target_name) LIKE ? OR LOWER(message_text) LIKE ? OR LOWER(target_jid) LIKE ?)",
+            arrayOf(like, like, like)
+        )
+    }
+
+    fun insertVaultItem(item: VaultItemRecord): Long = synchronized(dbLock) {
+        val db = writableDatabase
+        // Prevent flooding duplicate text items within 60 seconds
+        if (item.vaultPath.isBlank() && item.summaryText.isNotBlank()) {
+            val cutoff = System.currentTimeMillis() - 60_000L
+            readableDatabase.rawQuery(
+                "SELECT id FROM vault_items WHERE chat_jid = ? AND summary_text = ? AND created_at_ms >= ? LIMIT 1",
+                arrayOf(item.chatJid, item.summaryText.take(600), cutoff.toString())
+            ).use { c ->
+                if (c.moveToFirst()) return@synchronized c.getLong(0)
+            }
+        }
+        val cv = ContentValues().apply {
+            put("chat_jid", item.chatJid.take(120))
+            put("sender_name", item.senderName.take(100))
+            put("item_type", item.itemType.ifBlank { "text" }.take(30))
+            put("original_name", item.originalName.take(200))
+            put("vault_path", item.vaultPath.take(400))
+            put("mime_type", item.mimeType.take(120))
+            put("summary_text", item.summaryText.take(800))
+            put("extracted_text", item.extractedText.take(3500))
+            put("is_self_chat", if (item.isSelfChat) 1 else 0)
+            put("created_at_ms", if (item.createdAtMs > 0L) item.createdAtMs else System.currentTimeMillis())
+        }
+        db.insert("vault_items", null, cv)
+    }
+
+    fun searchVaultItems(query: String = "", limit: Int = 25): List<VaultItemRecord> = synchronized(dbLock) {
+        val list = ArrayList<VaultItemRecord>()
+        val cleanQ = query.trim().lowercase()
+        val sql: String
+        val args: Array<String>
+        if (cleanQ.isBlank()) {
+            sql = """
+                SELECT id, chat_jid, sender_name, item_type, original_name, vault_path,
+                       mime_type, summary_text, extracted_text, is_self_chat, created_at_ms
+                FROM vault_items ORDER BY created_at_ms DESC, id DESC LIMIT ?
+            """.trimIndent()
+            args = arrayOf(limit.toString())
+        } else {
+            val like = "%$cleanQ%"
+            sql = """
+                SELECT id, chat_jid, sender_name, item_type, original_name, vault_path,
+                       mime_type, summary_text, extracted_text, is_self_chat, created_at_ms
+                FROM vault_items
+                WHERE LOWER(original_name) LIKE ? OR LOWER(summary_text) LIKE ?
+                   OR LOWER(extracted_text) LIKE ? OR LOWER(sender_name) LIKE ?
+                ORDER BY created_at_ms DESC, id DESC LIMIT ?
+            """.trimIndent()
+            args = arrayOf(like, like, like, like, limit.toString())
+        }
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    VaultItemRecord(
+                        id = c.getLong(0),
+                        chatJid = c.getString(1),
+                        senderName = c.getString(2),
+                        itemType = c.getString(3),
+                        originalName = c.getString(4),
+                        vaultPath = c.getString(5),
+                        mimeType = c.getString(6),
+                        summaryText = c.getString(7),
+                        extractedText = c.getString(8),
+                        isSelfChat = c.getInt(9) != 0,
+                        createdAtMs = c.getLong(10)
+                    )
+                )
+            }
+        }
+        list
+    }
+
     fun getDbStats(): DbStats = synchronized(dbLock) {
         fun countSql(sql: String, args: Array<String>? = null): Int =
             readableDatabase.rawQuery(sql, args).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
@@ -954,12 +1471,16 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             unresolvedNoteCount = countSql("SELECT COUNT(*) FROM inbox_notes WHERE resolved = 0"),
             skillCount = countSql("SELECT COUNT(*) FROM skills"),
             enabledSkillCount = countSql("SELECT COUNT(*) FROM skills WHERE enabled = 1"),
-            storyCount = countSql("SELECT COUNT(*) FROM story_feed WHERE posted_at_ms >= ?", arrayOf(storyCutoff.toString()))
+            storyCount = countSql("SELECT COUNT(*) FROM story_feed WHERE posted_at_ms >= ?", arrayOf(storyCutoff.toString())),
+            instructionCount = countSql("SELECT COUNT(*) FROM agent_instructions WHERE enabled = 1"),
+            customSettingCount = countSql("SELECT COUNT(*) FROM custom_settings"),
+            pendingScheduleCount = countSql("SELECT COUNT(*) FROM scheduled_tasks WHERE status = 'pending'"),
+            vaultItemCount = countSql("SELECT COUNT(*) FROM vault_items")
         )
     }
 
     companion object {
         private const val DB_NAME = "wanexus_brain.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
     }
 }

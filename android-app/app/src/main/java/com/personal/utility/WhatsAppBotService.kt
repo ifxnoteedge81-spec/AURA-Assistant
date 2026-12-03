@@ -43,10 +43,12 @@ class WhatsAppBotService : Service() {
         const val ACTION_RESET_SESSION = "com.personal.utility.ACTION_RESET_SESSION"
         const val ACTION_HEARTBEAT = "com.personal.utility.ACTION_HEARTBEAT"
         const val ACTION_RESTORE_NOTIF = "com.personal.utility.ACTION_RESTORE_NOTIF"
+        const val ACTION_RUN_SCHEDULED = "com.personal.utility.ACTION_RUN_SCHEDULED"
         const val EXTRA_PHONE = "extra_phone"
         private const val CHANNEL_ID = "wanexus_wa_channel_v2"
         private const val NOTIF_ID = 1001
         private const val HEARTBEAT_REQ_CODE = 2003
+        private const val SCHEDULE_REQ_CODE = 2006
 
         @Volatile
         var currentStatus: String = "Disconnected"
@@ -117,6 +119,38 @@ class WhatsAppBotService : Service() {
                 for (l in listeners) l.onSettingsChanged()
             }
         }
+
+        fun scheduleNextTaskAlarm(context: Context) {
+            try {
+                val appCtx = context.applicationContext
+                val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+                val intent = Intent(appCtx, WhatsAppBotService::class.java).setAction(ACTION_RUN_SCHEDULED)
+                val nextAt = try { BotConfigStore(appCtx).getNextPendingScheduleTime() } catch (_: Exception) { 0L }
+                if (nextAt <= 0L) {
+                    val existing = PendingIntent.getForegroundService(
+                        appCtx,
+                        SCHEDULE_REQ_CODE,
+                        intent,
+                        PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    if (existing != null) am.cancel(existing)
+                    return
+                }
+                val pi = PendingIntent.getForegroundService(
+                    appCtx,
+                    SCHEDULE_REQ_CODE,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val triggerAt = maxOf(nextAt, System.currentTimeMillis() + 1000L)
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                } else {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     interface ServiceUiListener {
@@ -140,6 +174,7 @@ class WhatsAppBotService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var audioKeepAlive: KeepAliveAudioEngine? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val scheduleLock = Any()
     @Volatile
     private var stopRequested = false
 
@@ -155,6 +190,7 @@ class WhatsAppBotService : Service() {
         acquireWakeLock()
         registerNetworkWatchdog()
         startKeepAliveWatchdog()
+        scheduleNextTaskAlarm(this)
         AiBrainEngine.progressReporter = { pct, eta, detail ->
             emitProgress("ai", pct, eta, detail)
         }
@@ -240,6 +276,7 @@ class WhatsAppBotService : Service() {
                 acquireWakeLock()
                 audioKeepAlive?.start()
                 scheduleWatchdogPulse()
+                scheduleNextTaskAlarm(this)
                 workerExecutor.execute {
                     if (hasInternetConnection()) {
                         try {
@@ -249,6 +286,22 @@ class WhatsAppBotService : Service() {
                         updateStatus("Waiting for Data (24/7 Standby)", lastPairingCode)
                         ensureForeground("WaNexus 24/7 Standby · Waiting for Data")
                     }
+                    processDueScheduledTasks()
+                }
+                return START_STICKY
+            }
+            ACTION_RUN_SCHEDULED -> {
+                stopRequested = false
+                acquireWakeLock()
+                audioKeepAlive?.start()
+                scheduleWatchdogPulse()
+                workerExecutor.execute {
+                    if (hasInternetConnection()) {
+                        try {
+                            Wabridge.reconnectIfNeeded(dbFile)
+                        } catch (_: Exception) {}
+                    }
+                    processDueScheduledTasks()
                 }
                 return START_STICKY
             }
@@ -291,12 +344,105 @@ class WhatsAppBotService : Service() {
                 acquireWakeLock()
                 audioKeepAlive?.start()
                 scheduleWatchdogPulse()
+                scheduleNextTaskAlarm(this)
                 workerExecutor.execute {
                     startBridgeIfNeeded()
+                    processDueScheduledTasks()
                 }
                 return START_STICKY
             }
         }
+    }
+
+    private fun processDueScheduledTasks() = synchronized(scheduleLock) {
+        val nowMs = System.currentTimeMillis()
+        val dueTasks = store.getDueScheduledTasks(nowMs)
+        if (dueTasks.isEmpty()) {
+            scheduleNextTaskAlarm(this)
+            return@synchronized
+        }
+
+        val waOnline = try {
+            hasInternetConnection() && Wabridge.isConnected()
+        } catch (_: Exception) {
+            false
+        }
+        if (!waOnline) {
+            for (task in dueTasks) {
+                if (nowMs - task.scheduledAtMs > 12 * 3_600_000L) {
+                    store.updateScheduledTaskStatus(task.id, "failed", "Offline >12h expired", 0L, 0L)
+                } else {
+                    store.updateScheduledTaskStatus(task.id, "pending", "Waiting for WA connection", 0L, 0L)
+                }
+            }
+            scheduleNextTaskAlarm(this)
+            return@synchronized
+        }
+
+        val settings = store.loadSettings()
+        val keys = store.getGeminiKeys()
+        val selfJid = try { Wabridge.getSelfJID() } catch (_: Exception) { "" }
+
+        for (task in dueTasks) {
+            try {
+                val targetPhone = BotConfigStore.normalizePhoneKey(task.targetJid)
+                val finalMsg = if (task.messageText.isNotBlank()) {
+                    task.messageText.trim()
+                } else {
+                    val prof = store.getContactProfile(task.targetJid, targetPhone)
+                    val directives = store.buildDynamicAgentDirectivesForChat(task.targetJid, targetPhone)
+                    AiBrainEngine.generateStarterMessage(
+                        settings = settings,
+                        geminiKeys = keys,
+                        targetName = task.targetName,
+                        instructionText = task.aiPrompt.ifBlank { "Scheduled message" },
+                        desiredStyle = "",
+                        starterHint = "",
+                        honorific = prof?.honorific.orEmpty(),
+                        customNickname = prof?.customNickname.orEmpty(),
+                        dynamicDirectives = directives
+                    ).trim()
+                }
+                if (finalMsg.isBlank()) {
+                    throw IllegalStateException("Scheduled message body was blank")
+                }
+
+                Wabridge.sendPresence(task.targetJid, true)
+                Thread.sleep(500L)
+                Wabridge.sendText(task.targetJid, finalMsg, "", "", "", "")
+                Wabridge.sendPresence(task.targetJid, false)
+                store.appendOwnerTurn(task.targetJid, finalMsg)
+                store.incrementDailyReplyCount()
+
+                if (task.recurrence == "daily") {
+                    var nextAt = task.scheduledAtMs + 86_400_000L
+                    while (nextAt <= nowMs) nextAt += 86_400_000L
+                    store.updateScheduledTaskStatus(task.id, "pending", "", nowMs, nextAt)
+                } else {
+                    store.updateScheduledTaskStatus(task.id, "sent", "", nowMs, 0L)
+                }
+
+                if (selfJid.isNotBlank() && selfJid != task.targetJid) {
+                    try {
+                        Wabridge.sendText(
+                            selfJid,
+                            "⏰ *[Scheduled Sent #${task.id}]* -> *${task.targetName}* (${BotConfigStore.formatBdTime(nowMs)}):\n\"$finalMsg\"",
+                            "", "", "", ""
+                        )
+                    } catch (_: Exception) {}
+                }
+                appendLog("Scheduled #${task.id} sent -> ${task.targetName}")
+            } catch (e: Exception) {
+                if (nowMs - task.scheduledAtMs > 30 * 60_000L) {
+                    store.updateScheduledTaskStatus(task.id, "failed", e.message ?: "send error", 0L, 0L)
+                } else {
+                    store.updateScheduledTaskStatus(task.id, "pending", e.message ?: "retrying", 0L, 0L)
+                }
+                appendLog("Scheduled #${task.id} error: ${e.message}")
+            }
+        }
+        scheduleNextTaskAlarm(this)
+        notifySettingsChanged()
     }
 
     private fun startBridgeIfNeeded() {
@@ -441,28 +587,110 @@ class WhatsAppBotService : Service() {
             }
         }
 
-        // 1. Self-Chat Copilot (supports text or transcribed voice commands)
+        // 1. Self-Chat Copilot (supports text, voice notes, images, videos & documents + Vault archiving)
         if (isSelfChat) {
             if (!settings.selfChatEnabled) return
             var selfInput = rawText
-            if (selfInput.isBlank() && mediaKind == "audio") {
-                if (!settings.voiceReadEnabled) {
+            if (mediaKind == "audio") {
+                if (!settings.voiceReadEnabled && selfInput.isBlank()) {
                     sendHumanizedText(chatJid, rawSenderJid, msgId, "ℹ️ ভয়েস রিডার বন্ধ আছে। চালু করতে লিখুন: *voiceread on*", msgId, rawSenderJid, "[Voice Note]", settings, markReadFirst = false, useHumanDelay = false)
                     return
                 }
-                val vr = VoiceEngine.readIncomingVoiceNote(this, store, settings, store.getGeminiKeys(), audioPath, audioMime, audioSeconds, senderName)
-                if (vr.transcript.isNotBlank()) {
-                    selfInput = vr.transcript
-                    appendLog("Self-Chat Voice (${audioSeconds}s · ${vr.method}): ${selfInput.take(60)}")
+                val vr = if (settings.voiceReadEnabled) {
+                    VoiceEngine.readIncomingVoiceNote(this, store, settings, store.getGeminiKeys(), audioPath, audioMime, audioSeconds, senderName)
+                } else null
+                val vaultedAudio = store.saveMediaFileToVault(audioPath, fileName.ifBlank { "self_voice_${System.currentTimeMillis()}.ogg" })
+                if (vaultedAudio.isNotBlank() || (vr != null && vr.transcript.isNotBlank())) {
+                    store.insertVaultItem(
+                        VaultItemRecord(
+                            id = 0L,
+                            chatJid = "SELF_COPILOT",
+                            senderName = settings.ownerName,
+                            itemType = "audio",
+                            originalName = fileName.ifBlank { "Self Voice (${audioSeconds}s)" },
+                            vaultPath = vaultedAudio,
+                            mimeType = audioMime,
+                            summaryText = "Voice Note (${audioSeconds}s · ${vr?.method ?: "saved"})",
+                            extractedText = vr?.transcript?.ifBlank { vr.acousticNote }.orEmpty(),
+                            isSelfChat = true,
+                            createdAtMs = System.currentTimeMillis()
+                        )
+                    )
+                    notifySettingsChanged()
+                }
+                if (selfInput.isBlank() && vr != null) {
+                    if (vr.transcript.isNotBlank()) {
+                        selfInput = vr.transcript
+                        appendLog("Self-Chat Voice (${audioSeconds}s · ${vr.method}): ${selfInput.take(60)}")
+                    } else {
+                        val notice = "⚠️ ভয়েস নোটটি ভল্টে সেভ হয়েছে, তবে লেখা আকারে পড়া যায়নি (${vr.method})।\n${vr.acousticNote}\n💡 অ্যাপের *Download ট্যাব -> Download Bangla (bn-BD) Pack* থেকে Google Speech Services কানেক্ট করুন, অথবা Whisper URL দিন / টেক্সটে লিখুন।"
+                        sendHumanizedText(chatJid, rawSenderJid, msgId, notice, msgId, rawSenderJid, "[Voice Note]", settings, markReadFirst = false, useHumanDelay = false)
+                        appendLog("Self-Chat Voice unreadable (${vr.method}): ${vr.acousticNote}")
+                        return
+                    }
+                }
+            } else if (mediaKind in setOf("image", "video", "gif", "document")) {
+                val mr = MediaAnalyzerEngine.analyzeIncomingMedia(
+                    context = this,
+                    store = store,
+                    settings = settings,
+                    geminiKeys = store.getGeminiKeys(),
+                    mediaKind = mediaKind,
+                    mediaPath = mediaPath,
+                    mediaMime = mediaMime,
+                    mediaWidth = mediaWidth,
+                    mediaHeight = mediaHeight,
+                    mediaDurationSec = mediaDurationSec,
+                    fileName = fileName,
+                    caption = rawText,
+                    senderName = settings.ownerName,
+                    isStory = false
+                )
+                val vaultedPath = store.saveMediaFileToVault(
+                    mediaPath,
+                    fileName.ifBlank { "self_${mediaKind}_${System.currentTimeMillis()}" }
+                )
+                val vaultItemType = if (mediaKind == "gif") "video" else mediaKind
+                store.insertVaultItem(
+                    VaultItemRecord(
+                        id = 0L,
+                        chatJid = "SELF_COPILOT",
+                        senderName = settings.ownerName,
+                        itemType = vaultItemType,
+                        originalName = fileName.ifBlank { "Self $mediaKind" },
+                        vaultPath = vaultedPath,
+                        mimeType = mediaMime,
+                        summaryText = rawText.ifBlank { mr.summaryTag },
+                        extractedText = mr.effectivePromptText,
+                        isSelfChat = true,
+                        createdAtMs = System.currentTimeMillis()
+                    )
+                )
+                notifySettingsChanged()
+                appendLog("Self-Chat $mediaKind archived to Vault (${mr.summaryTag})")
+                if (rawText.isNotBlank()) {
+                    selfInput = "${rawText.trim()}\n[Attached $mediaKind saved in Vault (${mr.summaryTag}): ${mr.effectivePromptText.take(350)}]"
                 } else {
-                    val notice = "⚠️ ভয়েস নোটটি লেখা আকারে পড়া যায়নি (${vr.method})।\n${vr.acousticNote}\n💡 অ্যাপের *Download ট্যাব -> Download Bangla (bn-BD) Pack* থেকে Google Speech Services কানেক্ট করুন, অথবা Whisper URL দিন / টেক্সটে লিখুন।"
-                    sendHumanizedText(chatJid, rawSenderJid, msgId, notice, msgId, rawSenderJid, "[Voice Note]", settings, markReadFirst = false, useHumanDelay = false)
-                    appendLog("Self-Chat Voice unreadable (${vr.method}): ${vr.acousticNote}")
+                    val noteSummary = "[Sent $mediaKind to Vault: ${mr.effectivePromptText.take(260)}]"
+                    val replyMsg = "🗄️ *${fileName.ifBlank { mediaKind.uppercase() }}* স্থায়ীভাবে ভল্টে সেভ হয়েছে!\n" +
+                        "• ধরন: *$vaultItemType* (${mr.summaryTag})\n" +
+                        "• বিশ্লেষণ: _${mr.effectivePromptText.take(260)}_\n" +
+                        "💡 যেকোনো সময় *vault* লিখে বা সাধারণ বাংলায় এটি খুঁজে দেখতে পারবেন।"
+                    store.appendTurn("SELF_COPILOT", "user", noteSummary)
+                    store.appendTurn("SELF_COPILOT", "assistant", replyMsg)
+                    sendHumanizedText(chatJid, rawSenderJid, msgId, replyMsg, msgId, rawSenderJid, "[Self-Chat $mediaKind]", settings, markReadFirst = false, useHumanDelay = false)
                     return
                 }
             }
             if (selfInput.isBlank()) return
-            val reply = SelfChatCopilot.handleCommand(selfInput, store, currentStatus, contextChatJid = "", contextGroupName = "") { updated ->
+            val reply = SelfChatCopilot.handleCommand(
+                rawText = selfInput,
+                store = store,
+                statusLabel = currentStatus,
+                contextChatJid = "",
+                contextGroupName = "",
+                context = this
+            ) { updated ->
                 appendLog("Settings updated via Self-Chat.")
                 ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
                 notifySettingsChanged()
@@ -533,6 +761,29 @@ class WhatsAppBotService : Service() {
             } else null
 
             val storyPeerJid = BotConfigStore.resolveCanonicalJidSafe(senderJid).ifBlank { senderJid }
+            if (storyMediaRes != null && mediaPath.isNotBlank()) {
+                val vaultedStoryPath = store.saveMediaFileToVault(
+                    mediaPath,
+                    fileName.ifBlank { "story_${senderName.take(20)}_${mediaKind}_${System.currentTimeMillis()}" }
+                )
+                if (vaultedStoryPath.isNotBlank()) {
+                    store.insertVaultItem(
+                        VaultItemRecord(
+                            id = 0L,
+                            chatJid = storyPeerJid,
+                            senderName = senderName,
+                            itemType = if (mediaKind == "gif") "video" else mediaKind,
+                            originalName = fileName.ifBlank { "$senderName Story ($mediaKind)" },
+                            vaultPath = vaultedStoryPath,
+                            mimeType = mediaMime,
+                            summaryText = rawText.ifBlank { storyMediaRes.summaryTag },
+                            extractedText = storyMediaRes.effectivePromptText,
+                            isSelfChat = false,
+                            createdAtMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
             val captionDesc = when {
                 storyMediaRes != null -> listOf(storyMediaRes.effectivePromptText, matchedUrl).filter { it.isNotBlank() }.joinToString(" ")
                 rawText.isNotBlank() -> "[Story ($mediaKind): $rawText]"
@@ -561,6 +812,7 @@ class WhatsAppBotService : Service() {
                 isGroup = false
             )
             // Compute suggested reply using 0-token when storyAutoEnabled is false, or full AI/0-token when active
+            val storyDirectives = store.buildDynamicAgentDirectivesForChat(storyPeerJid, senderPhone)
             val dmRes = AiBrainEngine.generateDmReply(
                 settings = if (settings.storyAutoEnabled) settings else settings.copy(zeroTokenMode = true),
                 geminiKeys = if (settings.storyAutoEnabled) store.getGeminiKeys() else emptyList(),
@@ -570,7 +822,8 @@ class WhatsAppBotService : Service() {
                 policy = storyPolicy,
                 isStoryReply = true,
                 analysis = storyAnalysis,
-                matchedSkills = storyMediaRes?.matchedSkills ?: emptyList()
+                matchedSkills = storyMediaRes?.matchedSkills ?: emptyList(),
+                dynamicDirectives = storyDirectives
             )
             val summaryForFeed = when {
                 storyMediaRes != null && storyMediaRes.spokenTranscript.isNotBlank() ->
@@ -769,6 +1022,24 @@ class WhatsAppBotService : Service() {
                 mediaSkills = vr.matchedSkills
                 val preview = if (vr.transcript.isNotBlank()) vr.transcript.take(55) else vr.acousticNote.ifBlank { "offline metadata" }
                 appendLog("Voice Note (${audioSeconds}s · ${vr.method}): $preview")
+                val vaultedPath = store.saveMediaFileToVault(audioPath, fileName.ifBlank { "${senderName.take(18)}_voice_${System.currentTimeMillis()}.ogg" })
+                if (vaultedPath.isNotBlank() || vr.transcript.isNotBlank()) {
+                    store.insertVaultItem(
+                        VaultItemRecord(
+                            id = 0L,
+                            chatJid = memoryJid,
+                            senderName = senderName,
+                            itemType = "audio",
+                            originalName = fileName.ifBlank { "$senderName Voice (${audioSeconds}s)" },
+                            vaultPath = vaultedPath,
+                            mimeType = audioMime,
+                            summaryText = "Voice Note (${audioSeconds}s · ${vr.method})",
+                            extractedText = vr.transcript.ifBlank { vr.acousticNote },
+                            isSelfChat = false,
+                            createdAtMs = System.currentTimeMillis()
+                        )
+                    )
+                }
                 vr.effectivePromptText
             }
             mediaKind in setOf("image", "video", "gif", "document") -> {
@@ -790,6 +1061,27 @@ class WhatsAppBotService : Service() {
                 )
                 mediaSkills = mr.matchedSkills
                 appendLog("Media Read (${mr.summaryTag} · ${mr.method}): ${mr.effectivePromptText.take(68)}")
+                val vaultedPath = store.saveMediaFileToVault(
+                    mediaPath,
+                    fileName.ifBlank { "${senderName.take(18)}_${mediaKind}_${System.currentTimeMillis()}" }
+                )
+                if (vaultedPath.isNotBlank() || mr.effectivePromptText.isNotBlank()) {
+                    store.insertVaultItem(
+                        VaultItemRecord(
+                            id = 0L,
+                            chatJid = memoryJid,
+                            senderName = senderName,
+                            itemType = if (mediaKind == "gif") "video" else mediaKind,
+                            originalName = fileName.ifBlank { "$senderName $mediaKind" },
+                            vaultPath = vaultedPath,
+                            mimeType = mediaMime,
+                            summaryText = rawText.ifBlank { mr.summaryTag },
+                            extractedText = mr.effectivePromptText,
+                            isSelfChat = false,
+                            createdAtMs = System.currentTimeMillis()
+                        )
+                    )
+                }
                 mr.effectivePromptText
             }
             rawText.isNotBlank() -> "[$mediaKind: $rawText]"
@@ -881,6 +1173,7 @@ class WhatsAppBotService : Service() {
                 mediaSkills.takeIf { it.isNotEmpty() }
                     ?: store.matchRelevantSkills(effectiveText, isVoiceNote = (mediaKind == "audio"), category = "", maxSkills = 2)
             } else emptyList()
+            val groupDirectives = store.buildDynamicAgentDirectivesForChat(memoryJid, senderPhone)
             val decision = AiBrainEngine.generateGroupAction(
                 settings = settings,
                 geminiKeys = store.getGeminiKeys(),
@@ -893,7 +1186,8 @@ class WhatsAppBotService : Service() {
                 effectiveGroupRule = effectiveGroupRule,
                 preferredTone = preferredTone,
                 memberHonorific = memberHonorific,
-                matchedSkills = groupSkills
+                matchedSkills = groupSkills,
+                dynamicDirectives = groupDirectives
             )
 
             store.appendTurn(memoryJid, "user", "$senderName: $effectiveText")
@@ -966,6 +1260,7 @@ class WhatsAppBotService : Service() {
                 ?: store.matchRelevantSkills(effectiveText, isVoiceNote = (mediaKind == "audio"), category = dmAnalysis.category, maxSkills = 2)
         } else emptyList()
 
+        val dmDirectives = store.buildDynamicAgentDirectivesForChat(memoryJid, senderPhone)
         val aiRes = AiBrainEngine.generateDmReply(
             settings = settings,
             geminiKeys = store.getGeminiKeys(),
@@ -975,7 +1270,8 @@ class WhatsAppBotService : Service() {
             policy = policy,
             isStoryReply = false,
             analysis = dmAnalysis,
-            matchedSkills = dmSkills
+            matchedSkills = dmSkills,
+            dynamicDirectives = dmDirectives
         )
 
         store.appendTurn(memoryJid, "user", effectiveText)
@@ -1749,7 +2045,8 @@ class WhatsAppBotService : Service() {
                 store = store,
                 statusLabel = currentStatus,
                 contextChatJid = if (isGroup) chatJid else "",
-                contextGroupName = if (isGroup) groupName else ""
+                contextGroupName = if (isGroup) groupName else "",
+                context = this
             ) { updated ->
                 ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
             }
@@ -1946,6 +2243,7 @@ class WhatsAppBotService : Service() {
                 if (hasInternetConnection()) {
                     val dbFile = File(filesDir, "whatsmeow_session.db").absolutePath
                     Wabridge.reconnectIfNeeded(dbFile)
+                    processDueScheduledTasks()
                 }
             } catch (_: Exception) {
             }
