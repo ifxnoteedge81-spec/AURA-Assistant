@@ -773,6 +773,9 @@ class BotConfigStore(context: Context) {
             }
         }
         if (includeWhatsAppStore) {
+            for (dc in ContactManager.readDeviceContacts(appCtx, 250)) {
+                mergeEntry(dc)
+            }
             try {
                 val rawJson = Wabridge.getAllContactsJSON()
                 if (rawJson.isNotBlank() && rawJson != "[]") {
@@ -831,6 +834,34 @@ class BotConfigStore(context: Context) {
         return entry
     }
 
+    fun saveContactEverywhere(phoneOrJid: String, name: String, explicitJid: String = ""): ContactSaveResult {
+        val saved = saveOrUpdateContact(phoneOrJid, name, explicitJid)
+            ?: return ContactSaveResult(null, false, ContactManager.hasFullContactsPermission(appCtx), "সঠিক ফোন নাম্বার পাওয়া যায়নি।")
+        val hasPerm = ContactManager.hasFullContactsPermission(appCtx)
+        val phoneSource = phoneOrJid.substringBefore('@').ifBlank { saved.phoneKey }
+        val (devOk, devMsg) = ContactManager.saveDeviceContact(appCtx, phoneSource, saved.name)
+        WhatsAppBotService.appendLog("Contact Saved: ${saved.name} (+${saved.phoneKey}) | PhoneBook=$devOk ($devMsg)")
+        return ContactSaveResult(saved, devOk, hasPerm, devMsg)
+    }
+
+    fun deleteContactEverywhere(queryPhoneOrNameOrJid: String): ContactDeleteResult {
+        val clean = queryPhoneOrNameOrJid.trim()
+        val normKey = normalizePhoneKey(clean)
+        val matched = if (normKey.isEmpty() && clean.length >= 2) findContactByNameOrPhone(clean) else null
+        val targetKey = normKey.ifEmpty { matched?.phoneKey.orEmpty() }
+        val botDeleted = db.deleteSavedContact(targetKey, clean)
+        val hasPerm = ContactManager.hasFullContactsPermission(appCtx)
+        val deviceQuery = targetKey.ifEmpty { clean }
+        val (devDeleted, devMsg) = ContactManager.deleteDeviceContact(appCtx, deviceQuery)
+        WhatsAppBotService.appendLog("Contact Delete: query='$clean' key='$targetKey' | BotDB=$botDeleted | PhoneBook=$devDeleted ($devMsg)")
+        return ContactDeleteResult(
+            botDeletedCount = botDeleted,
+            deviceDeletedCount = devDeleted,
+            hasDeviceWritePerm = hasPerm,
+            detailMessage = devMsg
+        )
+    }
+
     fun recordKnownContact(chatJid: String, senderPhone: String, senderName: String) {
         if (chatJid.endsWith("@g.us") || chatJid == "status@broadcast" || chatJid.isBlank()) return
         val keySource = senderPhone.ifBlank { chatJid }
@@ -848,27 +879,39 @@ class BotConfigStore(context: Context) {
 
     fun findContactByNameOrPhone(query: String): SavedContact? {
         val clean = query.trim().lowercase()
-        if (clean.isEmpty()) return null
+        if (clean.length < 2) return null
+        val systemWords = setOf(
+            "skill", "skills", "system", "list", "contacts", "contact", "logs", "log",
+            "status", "rules", "rule", "settings", "setting", "vault", "schedule", "schedules",
+            "স্কিল", "সিস্টেম", "লিস্ট", "কন্টাক্ট", "লগ", "স্ট্যাটাস", "রুল", "সেটিংস", "ভল্ট", "শিডিউল"
+        )
+        if (clean in systemWords) return null
         val norm = normalizePhoneKey(clean)
         val list = getAllUnifiedContacts(includeWhatsAppStore = true)
         if (norm.isNotEmpty()) {
             list.firstOrNull { it.phoneKey == norm }?.let { return it }
         }
         list.firstOrNull { it.name.lowercase() == clean }?.let { return it }
-        list.firstOrNull { it.name.isNotBlank() && (it.name.lowercase().contains(clean) || clean.contains(it.name.lowercase())) }?.let { return it }
+        list.firstOrNull { c ->
+            val cn = c.name.trim().lowercase()
+            cn.length >= 3 && !cn.startsWith("+") &&
+                (cn == clean || Regex("""(?<!\p{L})${Regex.escape(cn)}(?!\p{L})""").containsMatchIn(clean))
+        }?.let { return it }
 
         val qPhonetic = banglaToPhoneticSkeleton(clean)
-        if (qPhonetic.length >= 2) {
+        if (qPhonetic.length >= 3) {
             list.firstOrNull { c ->
                 c.name.isNotBlank() && !c.name.startsWith("+") && banglaToPhoneticSkeleton(c.name) == qPhonetic
             }?.let { return it }
-            list.firstOrNull { c ->
-                if (c.name.isBlank() || c.name.startsWith("+")) false
-                else {
-                    val cPhon = banglaToPhoneticSkeleton(c.name)
-                    cPhon.length >= 2 && (cPhon.contains(qPhonetic) || qPhonetic.contains(cPhon))
-                }
-            }?.let { return it }
+            if (qPhonetic.length >= 4) {
+                list.firstOrNull { c ->
+                    if (c.name.isBlank() || c.name.startsWith("+")) false
+                    else {
+                        val cPhon = banglaToPhoneticSkeleton(c.name)
+                        cPhon.length >= 4 && (cPhon.contains(qPhonetic) || qPhonetic.contains(cPhon))
+                    }
+                }?.let { return it }
+            }
         }
         return null
     }

@@ -395,6 +395,9 @@ object AiBrainEngine {
         customSettingsSummary: String = "none",
         schedulesSummary: String = "none",
         vaultSummary: String = "none",
+        skillsSummary: String = "none",
+        logsSummary: String = "none",
+        contactsPermSummary: String = "unknown",
         store: BotConfigStore? = null
     ): JSONObject? {
         if (settings.zeroTokenMode) return null
@@ -452,12 +455,24 @@ YOUR AUTONOMOUS CAPABILITIES:
    - You can also toggle per-slot API keys (`geminiKey1Enabled`..`4`, `openRouterEnabled`) via `update_setting` and inspect `API_Health` above.
    - NEVER claim you performed, or emit fake actions for, anything the app cannot actually execute (e.g., placing WhatsApp voice/video calls, regular phone calls/SMS, editing third-party apps, modifying phone OS settings automatically, or building new UI screens at runtime). If asked for an unsupported capability, leave "actions" empty (or execute only the supported parts) and clearly tell the owner honestly in Bengali inside "replyText".
 8. Ambiguity Guard: If a group target is vague ("অমুক গ্রুপ"), do NOT guess blindly or edit Global settings — ask cleanly in "replyText" listing the matching groups from Available Groups.
+9. STRICT INTENT-SEPARATION & NO RANDOM CONTACT MATCHING RULES (MANDATORY):
+   a) READ / LIST QUERIES ("লিস্ট দাও", "সব দেখাও", "কয়টি আছে", "স্কিল লিস্ট", "কন্টাক্ট লিস্ট", "লগ দেখাও", "পারমিশন দেখাও"):
+      - If the owner asks about system skills, settings, logs, permissions, rules, contacts, schedules, vault, or API keys: answer directly in "replyText" using the real data provided below (ABSORBED SKILLS, KNOWN CONTACTS, RECENT SYSTEM LOGS, CONTACTS_PERMISSION, etc.) OR use ONLY "list_skills" / "list_contacts" / "list_logs" / "check_permissions".
+      - NEVER pick a random contact phone number or talk about how to address/call/SMS someone when the owner asked a system/list question!
+      - NEVER emit "send_dm", "save_contact", "delete_contact", or "set_honorific" on a read/list question.
+   b) SAVE CONTACT ONLY ("<number> সেভ করো", "<number> রহিম নামে সেভ করো"):
+      - Emit ONLY "save_contact" (with phone & name). NEVER emit "send_dm" unless the owner explicitly wrote a second instruction to also send a message.
+   c) DELETE / REMOVE CONTACT ONLY ("<number/name> ডিলিট করো", "রিমুভ করো", "সেভ না করে ডিলিট করো"):
+      - Emit ONLY "delete_contact" (with phone and/or name). NEVER emit "save_contact" and NEVER emit "send_dm".
+      - Note: Deleting from Android's main Phone Contacts requires WRITE_CONTACTS/READ_CONTACTS permission shown in CONTACTS_PERMISSION; if missing, still emit "delete_contact" (to remove from Bot SQLite DB) and honestly tell the owner to tap "Allow Contacts" in the app so the phonebook contact can also be deleted.
+   d) SEND MESSAGE / SMS ONLY ("<number/name> এ মেসেজ/এসএমএস পাঠাও", "সেভ না করে মেসেজ পাঠাও"):
+      - Emit ONLY "send_dm". NEVER emit "save_contact" unless the owner explicitly asked to save the contact too. Respect "সেভ না করে" ("without saving") strictly!
 
 OUTPUT STRICT JSON ONLY (no markdown fences):
 {
   "actions": [
     {
-      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_model|set_limit|set_cooldown|clear_pause|reply_only",
+      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|delete_contact|list_skills|list_contacts|list_logs|check_permissions|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_model|set_limit|set_cooldown|clear_pause|reply_only",
       "key": "setting key for update_setting (e.g. ownerName, ownerBio, ownerBoundaries, strictLogicRules, assistantTone, groupAiMode, dailyLimit, dmCooldownSec, groupCooldownSec, groupMaxPeople, zeroTokenMode, geminiKey1Enabled, geminiKey2Enabled, geminiKey3Enabled, geminiKey4Enabled, openRouterEnabled, autoReplyEnabled, groupAiEnabled, storyAutoEnabled, reactionsEnabled, voiceReadEnabled, voiceReplyEnabled, humanTypingEnabled, ownerTakeoverEnabled, takeoverPauseMin, antiLinkEnabled, antiLinkAction, antiStickerEnabled, antiStickerAction, strictAdminModeration, skillsEnabled, or a new custom key)",
       "value": "value string for update_setting / toggle_group_feature / set_tone / set_model / set_limit / set_cooldown",
       "description": "short explanation when creating a new custom setting",
@@ -492,6 +507,8 @@ OUTPUT STRICT JSON ONLY (no markdown fences):
 }
 
 LIVE BOT STATE & ALL SETTINGS: $liveState
+CONTACTS_PERMISSION: $contactsPermSummary
+ABSORBED SKILLS: $skillsSummary
 ACTIVE CUSTOM INSTRUCTIONS: $instructionsSummary
 CUSTOM NAMED SETTINGS: $customSettingsSummary
 PENDING & RECENT SCHEDULED TASKS: $schedulesSummary
@@ -500,6 +517,7 @@ AVAILABLE GROUPS & MODERATION: $groupsSummary
 RECENT WHATSAPP STORIES/STATUSES: $storiesSummary
 KNOWN CONTACTS: $savedContactsSummary
 URGENT INBOX NOTES: $inboxNotesSummary
+RECENT SYSTEM LOGS: $logsSummary
 CONTEXT CHAT: ${contextGroupJid.ifBlank { "Self-Chat" }}
 RECENT SELF-CHAT HISTORY:
 $recentChat

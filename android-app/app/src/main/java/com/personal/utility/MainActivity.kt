@@ -38,6 +38,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
 
     companion object {
+        private const val REQ_CONTACTS_PERMISSION = 102
+        private const val REQ_ALL_RUNTIME_PERMS = 103
         private const val REQ_PICK_ZIP_OR_BACKUP = 301
         private const val REQ_PICK_VOICE_SAMPLE = 302
 
@@ -98,6 +100,9 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var progressTimerText: TextView
     private lateinit var masterSwitch: Switch
     private lateinit var batteryStatusText: TextView
+    private lateinit var contactsPermissionStatusText: TextView
+    private lateinit var btnAllowContactsPerm: Button
+    private lateinit var btnAllowAllPerms: Button
     private lateinit var phoneInput: EditText
     private lateinit var pairingCodeText: TextView
     private lateinit var pairingTimerText: TextView
@@ -209,6 +214,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         wireActions()
         requestNotificationPermissionIfNeeded()
         refreshBatteryStatus()
+        refreshPermissionStatus()
         refreshSpeechEngineStatus(showToast = false)
         if (store.loadSettings().serviceShouldRun && WhatsAppBotService.currentStatus == "Disconnected") {
             startForegroundService(Intent(this, WhatsAppBotService::class.java).setAction(WhatsAppBotService.ACTION_START))
@@ -220,6 +226,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         activeRef = WeakReference(this)
         WhatsAppBotService.addUiListener(this)
         refreshBatteryStatus()
+        refreshPermissionStatus()
         loadUiFromStore()
         refreshSpeechEngineStatus(showToast = false)
     }
@@ -262,6 +269,9 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         progressTimerText = findViewById(R.id.progressTimerText)
         masterSwitch = findViewById(R.id.masterSwitch)
         batteryStatusText = findViewById(R.id.batteryStatusText)
+        contactsPermissionStatusText = findViewById(R.id.contactsPermissionStatusText)
+        btnAllowContactsPerm = findViewById(R.id.btnAllowContactsPerm)
+        btnAllowAllPerms = findViewById(R.id.btnAllowAllPerms)
         phoneInput = findViewById(R.id.phoneInput)
         pairingCodeText = findViewById(R.id.pairingCodeText)
         pairingTimerText = findViewById(R.id.pairingTimerText)
@@ -1030,9 +1040,19 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
 
         btnRefreshDbStats.setOnClickListener {
             loadUiFromStore()
+            refreshBatteryStatus()
+            refreshPermissionStatus()
             refreshSpeechEngineStatus(showToast = false)
             logText.text = WhatsAppBotService.getLogsSnapshot()
             Toast.makeText(this, "Logs & Engine DB refreshed.", Toast.LENGTH_SHORT).show()
+        }
+
+        btnAllowContactsPerm.setOnClickListener {
+            requestContactsPermissionFlow()
+        }
+
+        btnAllowAllPerms.setOnClickListener {
+            requestAllRuntimePermissionsFlow()
         }
 
         findViewById<Button>(R.id.btnBatteryExempt).setOnClickListener {
@@ -1380,6 +1400,93 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+            }
+        }
+    }
+
+    private fun refreshPermissionStatus() {
+        val readOk = ContactManager.hasReadPermission(this)
+        val writeOk = ContactManager.hasWritePermission(this)
+        val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        contactsPermissionStatusText.text = "Permissions: Contacts Read ${if (readOk) "✅" else "❌"} | Write/Delete ${if (writeOk) "✅" else "❌"} | Notif ${if (notifOk) "✅" else "❌"}"
+        btnAllowContactsPerm.text = if (readOk && writeOk) "Contacts Allowed ✅" else "Allow Contacts"
+    }
+
+    private fun requestContactsPermissionFlow() {
+        if (ContactManager.hasFullContactsPermission(this)) {
+            refreshPermissionStatus()
+            WhatsAppBotService.appendLog("Permissions Check: Contacts Read & Write/Delete already granted.")
+            Toast.makeText(this, "Contacts Read/Save/Delete permission already granted!", Toast.LENGTH_SHORT).show()
+            return
+        }
+        requestPermissions(
+            arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.WRITE_CONTACTS),
+            REQ_CONTACTS_PERMISSION
+        )
+    }
+
+    private fun requestAllRuntimePermissionsFlow() {
+        val missing = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.READ_CONTACTS)
+        }
+        if (checkSelfPermission(Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.WRITE_CONTACTS)
+        }
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), REQ_ALL_RUNTIME_PERMS)
+        } else {
+            refreshPermissionStatus()
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm?.isIgnoringBatteryOptimizations(packageName) != true) {
+                promptBatteryOptimizationExemption()
+            } else {
+                WhatsAppBotService.appendLog("All Permissions Check: Contacts, Notifications & Battery all granted.")
+                Toast.makeText(this, "All Contacts, Notification & 24/7 permissions are active!", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        refreshPermissionStatus()
+        if (requestCode == REQ_CONTACTS_PERMISSION || requestCode == REQ_ALL_RUNTIME_PERMS || requestCode == 101) {
+            val contactsOk = ContactManager.hasFullContactsPermission(this)
+            WhatsAppBotService.appendLog("Permission Result (code=$requestCode): ${ContactManager.getPermissionStatusSummary(this)}")
+            if (requestCode != 101) {
+                if (contactsOk) {
+                    Toast.makeText(this, "Contacts Read/Save/Delete permission granted!", Toast.LENGTH_SHORT).show()
+                } else {
+                    val canAskAgain = shouldShowRequestPermissionRationale(Manifest.permission.READ_CONTACTS) ||
+                        shouldShowRequestPermissionRationale(Manifest.permission.WRITE_CONTACTS)
+                    if (!canAskAgain) {
+                        AlertDialog.Builder(this)
+                            .setTitle("Contacts Permission Needed")
+                            .setMessage("ফোনের কন্টাক্ট পড়া, সেভ ও ডিলিট করার জন্য App Settings -> Permissions -> Contacts থেকে Allow করে দিন।")
+                            .setPositiveButton("Open Settings") { _, _ ->
+                                try {
+                                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                                } catch (_: Exception) {}
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    } else {
+                        Toast.makeText(this, "Contacts permission denied. Tap Allow Contacts when ready.", Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         }
     }

@@ -106,7 +106,7 @@ class WhatsAppBotService : Service() {
             val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
             synchronized(recentLogs) {
                 recentLogs.add(0, "[$ts] $msg")
-                if (recentLogs.size > 60) recentLogs.removeAt(recentLogs.lastIndex)
+                if (recentLogs.size > 150) recentLogs.removeAt(recentLogs.lastIndex)
             }
             val snap = getLogsSnapshot()
             synchronized(listeners) {
@@ -698,7 +698,7 @@ class WhatsAppBotService : Service() {
             }
             val selfQuoteFallback = selfInput.ifBlank { "[Self-Chat Command]" }
             sendHumanizedText(chatJid, rawSenderJid, msgId, reply, msgId, rawSenderJid, selfQuoteFallback, settings, markReadFirst = false, useHumanDelay = false)
-            appendLog("Self-Chat handled command.")
+            appendLog("Self-Chat Cmd: '${selfInput.take(45)}' -> '${reply.lineSequence().firstOrNull()?.take(50).orEmpty()}'")
             return
         }
 

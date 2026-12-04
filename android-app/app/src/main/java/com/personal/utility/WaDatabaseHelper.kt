@@ -691,6 +691,43 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
         list
     }
 
+    fun deleteSavedContact(phoneKey: String, nameOrJid: String = ""): Int = synchronized(dbLock) {
+        val db = writableDatabase
+        val keysToDelete = LinkedHashSet<String>()
+        val cleanKey = phoneKey.trim()
+        val cleanQuery = nameOrJid.trim()
+        if (cleanKey.isNotEmpty()) keysToDelete.add(cleanKey)
+
+        if (cleanQuery.isNotEmpty()) {
+            readableDatabase.rawQuery(
+                "SELECT phone_key FROM saved_contacts WHERE LOWER(name) = LOWER(?) OR jid = ? OR phone_key = ?",
+                arrayOf(cleanQuery, cleanQuery, cleanQuery)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val k = c.getString(0)
+                    if (!k.isNullOrBlank()) keysToDelete.add(k)
+                }
+            }
+            readableDatabase.rawQuery(
+                "SELECT phone_key FROM contact_profiles WHERE LOWER(contact_name) = LOWER(?) OR chat_jid = ? OR phone_key = ?",
+                arrayOf(cleanQuery, cleanQuery, cleanQuery)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val k = c.getString(0)
+                    if (!k.isNullOrBlank()) keysToDelete.add(k)
+                }
+            }
+        }
+
+        var removed = 0
+        for (k in keysToDelete) {
+            removed += db.delete("saved_contacts", "phone_key = ?", arrayOf(k))
+            removed += db.delete("contact_profiles", "phone_key = ?", arrayOf(k))
+            removed += db.delete("contact_policies", "phone_key = ?", arrayOf(k))
+        }
+        removed
+    }
+
     fun upsertContactPolicy(policy: ContactPolicy) = synchronized(dbLock) {
         val db = writableDatabase
         if (policy.mode == "normal" && policy.note.isBlank()) {
