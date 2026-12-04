@@ -458,7 +458,7 @@ object SkillAndBackupImporter {
                     acc.detectedEnvNames.add("OPENROUTER")
                 }
                 k == "GEMINI_MODEL" && v.isNotBlank() -> {
-                    s = s.copy(geminiModel = v)
+                    s = s.copy(geminiModel = "auto")
                 }
                 k == "OWNER_NAME" && v.isNotBlank() -> {
                     s = s.copy(ownerName = v)

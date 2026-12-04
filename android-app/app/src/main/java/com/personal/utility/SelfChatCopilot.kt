@@ -456,7 +456,7 @@ object SelfChatCopilot {
                 appendLine("• Anti-Sticker (Global): *${if (settings.antiStickerEnabled) "ON (${settings.antiStickerAction})" else "OFF"}*")
                 appendLine("• Strict Admin Mod: *${if (settings.strictAdminModeration) "ON" else "OFF"}*")
                 appendLine("• Typing Delay: *${if (settings.humanTypingEnabled) "ON" else "OFF"}* | Owner Pause: *${if (settings.ownerTakeoverEnabled) "ON (${settings.takeoverPauseMin}m)" else "OFF"}*")
-                appendLine("• AI Model: *${settings.geminiModel}* | Tone: *${settings.assistantTone}*")
+                appendLine("• AI Model: *Auto (All Available Models)* | Tone: *${settings.assistantTone}*")
                 appendLine("• Group People Cap: *${if (settings.groupMaxPeople <= 0) "ALL" else "${settings.groupMaxPeople}"}* | Cooldown: *${settings.groupCooldownSec}s*")
                 if (activeFocus != null) {
                     appendLine("• Group Focus: *${activeFocus.targetName.ifBlank { activeFocus.targetKey }}* (Exclude Others: *${activeFocus.excludeOthers}*, Tone: *${activeFocus.preferredTone.ifBlank { "default" }}*)")
@@ -1208,15 +1208,10 @@ object SelfChatCopilot {
                 store.saveSettings(updated); onSettingsChanged(updated)
                 return "🔥 AI Tone set to *sharp_shut_down*!"
             }
-            Regex("""^model\s+(flash|2\.5|2\.0|pro)$""", RegexOption.IGNORE_CASE).find(lower) != null -> {
-                val m = when {
-                    lower.contains("pro") -> "gemini-2.5-pro"
-                    lower.contains("2.0") -> "gemini-2.0-flash"
-                    else -> "gemini-2.5-flash"
-                }
-                val updated = settings.copy(geminiModel = m)
+            Regex("""^(?:model|মডেল)(?:\s+.+)?$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                val updated = settings.copy(geminiModel = "auto")
                 store.saveSettings(updated); onSettingsChanged(updated)
-                return "🧠 Gemini Model switched to *$m*!"
+                return "🧠 কাস্টম মডেল সিলেকশন রিমুভ করা হয়েছে — এখন *Auto Multi-Model Mode* চালু আছে (যতগুলো Gemini ও OpenRouter মডেল অ্যাভেইলেবল আছে সব অটোমেটিক কাজ করবে)!"
             }
             Regex("""^(?:voice|voiceread|ভয়েস|ভয়েস)\s*(?:on|enable|অন|চালু)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
                 val updated = settings.copy(voiceReadEnabled = true)
@@ -2018,12 +2013,7 @@ object SelfChatCopilot {
                 saveAndNotify(cur.copy(assistantTone = mapped), "assistantTone ($mapped)")
             }
             "geminimodel", "model" -> {
-                val mapped = when {
-                    vLower.contains("pro") -> "gemini-2.5-pro"
-                    vLower.contains("2.0") -> "gemini-2.0-flash"
-                    else -> "gemini-2.5-flash"
-                }
-                saveAndNotify(cur.copy(geminiModel = mapped), "geminiModel ($mapped)")
+                saveAndNotify(cur.copy(geminiModel = "auto"), "geminiModel (auto)")
             }
             "dailylimit", "limit" -> {
                 val n = banglaDigitsToAscii(vTrim).filter { it.isDigit() }.toIntOrNull()?.coerceIn(5, 2000) ?: cur.dailyLimit
@@ -2507,15 +2497,9 @@ object SelfChatCopilot {
                     results.add("🎭 AI টোন পরিবর্তন হয়েছে: *$mapped*")
                 }
                 "set_model" -> {
-                    val valMod = a.optString("value", "").lowercase()
-                    val mapped = when {
-                        valMod.contains("pro") -> "gemini-2.5-pro"
-                        valMod.contains("2.0") -> "gemini-2.0-flash"
-                        else -> "gemini-2.5-flash"
-                    }
-                    val u = settings.copy(geminiModel = mapped)
+                    val u = settings.copy(geminiModel = "auto")
                     store.saveSettings(u); onSettingsChanged(u)
-                    results.add("🧠 মডেল পরিবর্তন হয়েছে: *$mapped*")
+                    results.add("🧠 কাস্টম মডেল লক রিমুভ করা হয়েছে — সব অ্যাভেইলেবল মডেল অটো মোডে চলবে।")
                 }
                 "set_limit" -> {
                     val cap = a.optString("value", "").filter { it.isDigit() }.toIntOrNull()?.coerceIn(5, 2000)
@@ -2973,7 +2957,7 @@ ${store.buildCompactApiAlert(settings)}
 • *groups* / *contacts* / *policies* / *profiles* / *notes* / *speech*
 • *017... নাম নামে সেভ করো* | *017... ডিলিট করো* -> Save or delete contact (Bot DB + Phonebook)
 • *bot on|off* | *autoreply on|off* | *groupai on|off|mode* | *react on|off* | *story on|off*
-• *tone formal|polite|flirty|sharp* | *model flash|2.0|pro* | *limit <n>* | *cooldown <s>*
+• *tone formal|polite|flirty|sharp* | *limit <n>* | *cooldown <s>* (AI Models: Auto)
 • *send <phone> <message>* | *mute/hold/engage/normal <phone>*
 
 🛡️ *2. GROUP MODERATION & ADMIN (`.cmd` inside group OR `#1` in Self-Chat)*

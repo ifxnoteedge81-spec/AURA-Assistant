@@ -67,7 +67,7 @@ data class BotSettings(
     val geminiKeysRaw: String = "",
     val openRouterKey: String = "",
     val openRouterEnabled: Boolean = true,
-    val geminiModel: String = "gemini-2.5-flash",
+    val geminiModel: String = "auto",
     val assistantTone: String = "witty_flirty",
     val groupAiMode: String = "smart_blend",
     val ownerName: String = "Sir",
@@ -297,7 +297,7 @@ class BotConfigStore(context: Context) {
             geminiKeysRaw = "",
             openRouterKey = orKey,
             openRouterEnabled = prefs.getBoolean("openRouterEnabled", true),
-            geminiModel = prefs.getString("geminiModel", "gemini-2.5-flash") ?: "gemini-2.5-flash",
+            geminiModel = "auto",
             assistantTone = prefs.getString("assistantTone", "witty_flirty") ?: "witty_flirty",
             groupAiMode = prefs.getString("groupAiMode", "smart_blend") ?: "smart_blend",
             ownerName = prefs.getString("ownerName", "Sir") ?: "Sir",
@@ -375,7 +375,7 @@ class BotConfigStore(context: Context) {
             .remove("geminiKeysRaw")
             .putString("openRouterKey", if (orKey.isNotEmpty()) ApiKeyCrypto.encrypt(appCtx, orKey) else "")
             .putBoolean("openRouterEnabled", s.openRouterEnabled)
-            .putString("geminiModel", s.geminiModel)
+            .putString("geminiModel", "auto")
             .putString("assistantTone", s.assistantTone)
             .putString("groupAiMode", s.groupAiMode)
             .putString("ownerName", s.ownerName.trim().ifEmpty { "Sir" })

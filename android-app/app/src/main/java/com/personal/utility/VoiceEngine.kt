@@ -213,7 +213,7 @@ object VoiceEngine {
             if (transcript.isBlank() && !settings.zeroTokenMode && geminiKeys.isNotEmpty() && audioBytes.isNotEmpty() && audioBytes.size <= 6 * 1024 * 1024) {
                 val (gText, gMethod) = AiBrainEngine.transcribeAudioWithGemini(
                     geminiKeys = geminiKeys,
-                    model = settings.geminiModel,
+                    model = "auto",
                     audioBytes = audioBytes,
                     mimeType = audioMime,
                     store = store

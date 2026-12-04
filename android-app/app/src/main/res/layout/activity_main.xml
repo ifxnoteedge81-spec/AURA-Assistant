@@ -889,20 +889,15 @@
                 android:textSize="11sp" />
 
             <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="Gemini Model"
-                android:textColor="#94A3B8"
-                android:textSize="12sp" />
-
-            <Spinner
-                android:id="@+id/geminiModelSpinner"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
+                android:layout_marginTop="10dp"
                 android:background="@drawable/bg_3d_input"
-                android:padding="6dp" />
+                android:padding="10dp"
+                android:text="🧠 AI Model Mode: AUTO (All available Gemini &amp; OpenRouter models discover &amp; failover automatically)"
+                android:textColor="#34D399"
+                android:textSize="11sp"
+                android:textStyle="bold" />
 
             <TextView
                 android:layout_width="wrap_content"

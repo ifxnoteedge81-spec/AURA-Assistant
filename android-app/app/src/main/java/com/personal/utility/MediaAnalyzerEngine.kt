@@ -599,48 +599,58 @@ object MediaAnalyzerEngine {
         for ((slotNum, rawKey) in slotKeys) {
             val key = rawKey.trim()
             if (key.isEmpty()) continue
-            var conn: HttpURLConnection? = null
-            val t0 = System.currentTimeMillis()
-            try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key")
-                conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 9000
-                    readTimeout = 20000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                }
-                conn.outputStream.use { it.write(payload.toString().toByteArray(StandardCharsets.UTF_8)) }
-                val code = conn.responseCode
-                val latency = System.currentTimeMillis() - t0
-                if (code in 200..299) {
-                    val body = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
-                    val txt = JSONObject(body)
-                        .optJSONArray("candidates")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?.optJSONObject(0)
-                        ?.optString("text", "")
-                        ?.trim()
-                        .orEmpty()
-                    if (txt.isNotBlank()) {
-                        store.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${latency}ms · Vision)", latency)
-                        return txt to "gemini_vision_slot_$slotNum"
+            val candidateModels = AiBrainEngine.resolveGeminiModelsForKey(key, multimodalOnly = true)
+            var slotLastErr = ""
+            var slotLastLatency = 0L
+            for (candModel in candidateModels) {
+                var conn: HttpURLConnection? = null
+                val t0 = System.currentTimeMillis()
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$candModel:generateContent?key=$key")
+                    conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 9000
+                        readTimeout = 20000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                     }
-                    store.recordApiSlotHealth("gemini_$slotNum", "FAIL", "Empty response ($model Vision)", latency)
-                } else {
-                    val errText = try {
-                        conn.errorStream?.let { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
-                    } catch (_: Exception) { "" }
-                    val friendly = AiBrainEngine.formatHttpFailureReason(code, errText, model)
-                    store.recordApiSlotHealth("gemini_$slotNum", "FAIL", friendly, latency)
+                    conn.outputStream.use { it.write(payload.toString().toByteArray(StandardCharsets.UTF_8)) }
+                    val code = conn.responseCode
+                    val latency = System.currentTimeMillis() - t0
+                    slotLastLatency = latency
+                    if (code in 200..299) {
+                        val body = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { it.readText() }
+                        val txt = JSONObject(body)
+                            .optJSONArray("candidates")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("content")
+                            ?.optJSONArray("parts")
+                            ?.optJSONObject(0)
+                            ?.optString("text", "")
+                            ?.trim()
+                            .orEmpty()
+                        if (txt.isNotBlank()) {
+                            AiBrainEngine.markGeminiModelWorking(key, candModel)
+                            store.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${latency}ms · Auto Vision: $candModel)", latency)
+                            return txt to "gemini_vision_slot_${slotNum}_$candModel"
+                        }
+                        slotLastErr = "Empty response ($candModel Vision)"
+                    } else {
+                        val errText = try {
+                            conn.errorStream?.let { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
+                        } catch (_: Exception) { "" }
+                        slotLastErr = AiBrainEngine.formatHttpFailureReason(code, errText, candModel)
+                        if (code == 401 || code == 403) break
+                    }
+                } catch (e: Exception) {
+                    slotLastLatency = System.currentTimeMillis() - t0
+                    slotLastErr = "Network error ($candModel): ${e.message ?: "Timeout"}"
+                } finally {
+                    conn?.disconnect()
                 }
-            } catch (e: Exception) {
-                val latency = System.currentTimeMillis() - t0
-                store.recordApiSlotHealth("gemini_$slotNum", "FAIL", "Network error: ${e.message ?: "Timeout"}", latency)
-            } finally {
-                conn?.disconnect()
+            }
+            if (slotLastErr.isNotBlank()) {
+                store.recordApiSlotHealth("gemini_$slotNum", "FAIL", slotLastErr, slotLastLatency)
             }
         }
         return "" to ""

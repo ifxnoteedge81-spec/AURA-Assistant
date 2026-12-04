@@ -13,6 +13,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -50,6 +51,238 @@ object AiBrainEngine {
         RegexOption.IGNORE_CASE
     )
     private val keyIndex = AtomicInteger(0)
+
+    private data class CachedModelList(
+        val models: List<String>,
+        val fetchedAtMs: Long
+    )
+
+    private const val MODEL_CACHE_TTL_MS = 30 * 60_000L
+    private val geminiModelCache = ConcurrentHashMap<String, CachedModelList>()
+    private val lastWorkingGeminiModel = ConcurrentHashMap<String, String>()
+    private val openRouterModelCache = ConcurrentHashMap<String, CachedModelList>()
+    private val lastWorkingOpenRouterModel = ConcurrentHashMap<String, String>()
+
+    private val CURATED_GEMINI_TEXT_MODELS = listOf(
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+        "gemini-1.5-flash",
+        "gemini-1.5-pro"
+    )
+
+    private val CURATED_GEMINI_MULTIMODAL_MODELS = listOf(
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+        "gemini-1.5-flash",
+        "gemini-1.5-pro"
+    )
+
+    private val CURATED_OPENROUTER_MODELS = listOf(
+        "openrouter/free",
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "google/gemini-2.0-flash-exp:free",
+        "google/gemma-3-27b-it:free",
+        "qwen/qwen3-32b:free",
+        "mistralai/mistral-small-3.1-24b-instruct:free",
+        "deepseek/deepseek-chat-v3-0324:free",
+        "google/gemini-2.0-flash-001"
+    )
+
+    private fun keyFingerprint(apiKey: String): String =
+        "${apiKey.hashCode()}_${apiKey.takeLast(6)}"
+
+    fun markGeminiModelWorking(apiKey: String, model: String) {
+        val cleanKey = apiKey.trim()
+        val cleanModel = model.trim()
+        if (cleanKey.isNotEmpty() && cleanModel.isNotEmpty()) {
+            lastWorkingGeminiModel[keyFingerprint(cleanKey)] = cleanModel
+        }
+    }
+
+    private fun markOpenRouterModelWorking(apiKey: String, model: String) {
+        val cleanKey = apiKey.trim()
+        val cleanModel = model.trim()
+        if (cleanKey.isNotEmpty() && cleanModel.isNotEmpty()) {
+            lastWorkingOpenRouterModel[keyFingerprint(cleanKey)] = cleanModel
+        }
+    }
+
+    private fun geminiModelPriority(model: String): Int {
+        val m = model.lowercase(Locale.US)
+        return when {
+            m == "gemini-2.5-flash" -> 0
+            m == "gemini-2.5-flash-lite" -> 1
+            m == "gemini-2.0-flash" -> 2
+            m == "gemini-2.0-flash-lite" -> 3
+            m.startsWith("gemini-3") && m.contains("flash") -> 4
+            m.contains("flash") && m.startsWith("gemini-2.5") -> 5
+            m == "gemini-2.5-pro" -> 6
+            m.startsWith("gemini-3") && m.contains("pro") -> 7
+            m.contains("flash") && !m.contains("exp") -> 8
+            m == "gemini-1.5-flash" -> 9
+            m == "gemini-1.5-pro" -> 10
+            m.startsWith("gemini-") && !m.contains("exp") -> 11
+            m.startsWith("gemini-") -> 12
+            m.startsWith("gemma-") -> 15
+            else -> 20
+        }
+    }
+
+    private fun isEligibleGeminiModel(modelId: String, multimodalOnly: Boolean): Boolean {
+        val m = modelId.lowercase(Locale.US)
+        if (m.isBlank()) return false
+        val blockedFragments = listOf(
+            "embedding", "aqa", "imagen", "veo", "lyria",
+            "tts", "native-audio", "dialog", "live",
+            "robotics", "computer-use", "deep-research", "bisheng"
+        )
+        if (blockedFragments.any { m.contains(it) }) return false
+        if (multimodalOnly && m.startsWith("gemma")) return false
+        return m.startsWith("gemini") || (!multimodalOnly && m.startsWith("gemma"))
+    }
+
+    private fun fetchGeminiGenerateContentModels(apiKey: String): List<String> {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=$apiKey")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 7000
+            }
+            if (conn.responseCode !in 200..299) return emptyList()
+            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            val arr = JSONObject(body).optJSONArray("models") ?: return emptyList()
+            val found = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                var supportsGen = false
+                for (j in 0 until methods.length()) {
+                    if (methods.optString(j) == "generateContent") {
+                        supportsGen = true
+                        break
+                    }
+                }
+                if (!supportsGen) continue
+                val id = obj.optString("name", "").removePrefix("models/").trim()
+                if (id.isNotEmpty() && isEligibleGeminiModel(id, multimodalOnly = false)) {
+                    found.add(id)
+                }
+            }
+            found.toList()
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun resolveGeminiModelsForKey(
+        apiKey: String,
+        multimodalOnly: Boolean = false,
+        forceRefresh: Boolean = false
+    ): List<String> {
+        val cleanKey = apiKey.trim()
+        val curated = if (multimodalOnly) CURATED_GEMINI_MULTIMODAL_MODELS else CURATED_GEMINI_TEXT_MODELS
+        if (cleanKey.isEmpty()) return curated
+
+        val fp = keyFingerprint(cleanKey)
+        val now = System.currentTimeMillis()
+        val cached = geminiModelCache[fp]
+        val discovered = if (!forceRefresh && cached != null && (now - cached.fetchedAtMs) < MODEL_CACHE_TTL_MS) {
+            cached.models
+        } else {
+            val live = fetchGeminiGenerateContentModels(cleanKey)
+            if (live.isNotEmpty()) {
+                geminiModelCache[fp] = CachedModelList(live, now)
+                live
+            } else {
+                cached?.models ?: emptyList()
+            }
+        }
+
+        val merged = LinkedHashSet<String>()
+        for (m in discovered) {
+            if (isEligibleGeminiModel(m, multimodalOnly)) merged.add(m)
+        }
+        for (m in curated) {
+            merged.add(m)
+        }
+
+        val sorted = merged.sortedWith(compareBy<String> { geminiModelPriority(it) }.thenBy { it }).toMutableList()
+        val sticky = lastWorkingGeminiModel[fp]
+        if (!sticky.isNullOrBlank() && isEligibleGeminiModel(sticky, multimodalOnly) && sorted.remove(sticky)) {
+            sorted.add(0, sticky)
+        }
+        return sorted
+    }
+
+    private fun fetchOpenRouterFreeModels(apiKey: String): List<String> {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("https://openrouter.ai/api/v1/models")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 7000
+                if (apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer $apiKey")
+            }
+            if (conn.responseCode !in 200..299) return emptyList()
+            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            val arr = JSONObject(body).optJSONArray("data") ?: return emptyList()
+            val freeList = LinkedHashSet<String>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isEmpty()) continue
+                if (id == "openrouter/free" || id.endsWith(":free", ignoreCase = true)) {
+                    freeList.add(id)
+                }
+                if (freeList.size >= 18) break
+            }
+            freeList.toList()
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun resolveOpenRouterModelsForKey(apiKey: String, forceRefresh: Boolean = false): List<String> {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) return CURATED_OPENROUTER_MODELS
+        val fp = keyFingerprint(cleanKey)
+        val now = System.currentTimeMillis()
+        val cached = openRouterModelCache[fp]
+        val discovered = if (!forceRefresh && cached != null && (now - cached.fetchedAtMs) < MODEL_CACHE_TTL_MS) {
+            cached.models
+        } else {
+            val live = fetchOpenRouterFreeModels(cleanKey)
+            if (live.isNotEmpty()) {
+                openRouterModelCache[fp] = CachedModelList(live, now)
+                live
+            } else {
+                cached?.models ?: emptyList()
+            }
+        }
+        val merged = LinkedHashSet<String>()
+        merged.add("openrouter/free")
+        for (m in CURATED_OPENROUTER_MODELS) merged.add(m)
+        for (m in discovered) merged.add(m)
+        val sorted = merged.toMutableList()
+        val sticky = lastWorkingOpenRouterModel[fp]
+        if (!sticky.isNullOrBlank() && sorted.remove(sticky)) {
+            sorted.add(0, sticky)
+        }
+        return sorted
+    }
 
     @Volatile
     var progressReporter: ((percent: Int, etaSec: Int, detail: String) -> Unit)? = null
@@ -181,18 +414,41 @@ object AiBrainEngine {
         val total = activeToTest.size
         for (sp in activeToTest) {
             val pct = (10 + (done * 85) / total).coerceIn(10, 95)
-            onProgress(pct, (total - done) * 2, "Testing ${sp.label}...")
+            onProgress(pct, (total - done) * 2, "Auto-discovering & testing ${sp.label}...")
             val t0 = System.currentTimeMillis()
-            val (out, errNote) = if (sp.isOpenRouter) {
-                callOpenRouterRestDetailed(sp.key, "Reply OK", "Say OK")
+            var okOut = ""
+            var workingModel = ""
+            var errNote = "Unknown API failure"
+            var modelCount = 0
+
+            if (sp.isOpenRouter) {
+                val orModels = resolveOpenRouterModelsForKey(sp.key, forceRefresh = true)
+                modelCount = orModels.size
+                val (out, usedModel, err) = callOpenRouterWithModels(sp.key, orModels, "Reply OK", "Say OK")
+                okOut = out
+                workingModel = usedModel
+                errNote = err
             } else {
-                callGeminiRestDetailed(sp.key, s.geminiModel, "Reply OK", "Say OK", expectJson = false)
+                val gModels = resolveGeminiModelsForKey(sp.key, multimodalOnly = false, forceRefresh = true)
+                modelCount = gModels.size
+                for (m in gModels) {
+                    val (out, err) = callGeminiRestDetailed(sp.key, m, "Reply OK", "Say OK", expectJson = false)
+                    if (out.isNotBlank()) {
+                        markGeminiModelWorking(sp.key, m)
+                        okOut = out
+                        workingModel = m
+                        break
+                    }
+                    errNote = err
+                    if (err.contains("Invalid API Key") || err.contains("401") || err.contains("403")) break
+                }
             }
+
             val ms = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-            if (out.isNotBlank()) {
-                val okMsg = if (sp.isOpenRouter) "Active ✅ (${ms}ms)" else "Active ✅ (${ms}ms · ${s.geminiModel})"
+            if (okOut.isNotBlank()) {
+                val okMsg = "Active ✅ (${ms}ms · Auto: $workingModel · $modelCount models)"
                 store.recordApiSlotHealth(sp.slotId, "OK", okMsg, ms)
-                results.add("${sp.label}: OK (${ms}ms)")
+                results.add("${sp.label}: OK (${ms}ms · Auto: $workingModel · $modelCount models)")
             } else {
                 val failMsg = errNote.ifBlank { "Unknown API failure" }
                 store.recordApiSlotHealth(sp.slotId, "FAIL", failMsg, ms)
@@ -201,14 +457,14 @@ object AiBrainEngine {
             done += 1
         }
         val summary = results.joinToString(" | ")
-        onProgress(100, 0, "API key health check finished")
+        onProgress(100, 0, "Auto Multi-Model API health check finished")
         return summary
     }
 
     fun testApiKeys(
         geminiKeys: List<String>,
         openRouterKey: String,
-        model: String,
+        model: String = "auto",
         onProgress: (percent: Int, etaSec: Int, detail: String) -> Unit
     ): String {
         val total = geminiKeys.size + if (openRouterKey.isNotBlank()) 1 else 0
@@ -220,20 +476,35 @@ object AiBrainEngine {
         var done = 0
         for ((idx, key) in geminiKeys.withIndex()) {
             val pct = ((done * 90) / total).coerceIn(10, 95)
-            onProgress(pct, (total - done) * 2, "Testing Gemini Key #${idx + 1}...")
+            onProgress(pct, (total - done) * 2, "Testing Gemini Key #${idx + 1} (Auto Models)...")
             val t0 = System.currentTimeMillis()
-            val (out, errNote) = callGeminiRestDetailed(key, model, "Reply OK", "Say OK", expectJson = false)
+            val models = resolveGeminiModelsForKey(key, multimodalOnly = false, forceRefresh = true)
+            var out = ""
+            var working = ""
+            var errNote = "Failed"
+            for (m in models) {
+                val (r, e) = callGeminiRestDetailed(key, m, "Reply OK", "Say OK", expectJson = false)
+                if (r.isNotBlank()) {
+                    markGeminiModelWorking(key, m)
+                    out = r
+                    working = m
+                    break
+                }
+                errNote = e
+                if (e.contains("Invalid API Key") || e.contains("401") || e.contains("403")) break
+            }
             val ms = System.currentTimeMillis() - t0
-            results.add(if (out.isNotBlank()) "Key#${idx + 1}: OK (${ms}ms)" else "Key#${idx + 1}: FAIL ($errNote)")
+            results.add(if (out.isNotBlank()) "Key#${idx + 1}: OK (${ms}ms · $working)" else "Key#${idx + 1}: FAIL ($errNote)")
             done += 1
         }
         if (openRouterKey.isNotBlank()) {
             val pct = ((done * 90) / total).coerceIn(10, 95)
-            onProgress(pct, 2, "Testing OpenRouter Key...")
+            onProgress(pct, 2, "Testing OpenRouter Key (Auto Models)...")
             val t0 = System.currentTimeMillis()
-            val (out, errNote) = callOpenRouterRestDetailed(openRouterKey, "Reply OK", "Say OK")
+            val orModels = resolveOpenRouterModelsForKey(openRouterKey, forceRefresh = true)
+            val (out, working, errNote) = callOpenRouterWithModels(openRouterKey, orModels, "Reply OK", "Say OK")
             val ms = System.currentTimeMillis() - t0
-            results.add(if (out.isNotBlank()) "OpenRouter: OK (${ms}ms)" else "OpenRouter: FAIL ($errNote)")
+            results.add(if (out.isNotBlank()) "OpenRouter: OK (${ms}ms · $working)" else "OpenRouter: FAIL ($errNote)")
         }
         val summary = results.joinToString(" | ")
         onProgress(100, 0, summary)
@@ -428,7 +699,7 @@ object AiBrainEngine {
             append("GeminiSlots=${settings.geminiKey1Enabled}/${settings.geminiKey2Enabled}/${settings.geminiKey3Enabled}/${settings.geminiKey4Enabled}, ")
             append("OpenRouterSlot=${settings.openRouterEnabled}, ")
             append("DailyLimit=${settings.dailyLimit}, DmCooldown=${settings.dmCooldownSec}s, GroupCooldown=${settings.groupCooldownSec}s, GroupPeopleCap=${settings.groupMaxPeople}, ")
-            append("OwnerName=${settings.ownerName}, Model=${settings.geminiModel}, Tone=${settings.assistantTone}, ")
+            append("OwnerName=${settings.ownerName}, Model=Auto(All_Available_Models), Tone=${settings.assistantTone}, ")
             append("API_Health=[$apiHealthLine]")
         }
 
@@ -444,7 +715,7 @@ You are WaNexus Autonomous Co-Pilot — the owner's intelligent, warm, sharp, co
 Speak naturally like a trusted human co-pilot in Bengali (আপনি) or matching the owner's Banglish/English.
 
 YOUR AUTONOMOUS CAPABILITIES:
-1. Full Settings Control: You have full read/write access to all built-in BotSettings AND can create/update custom named settings via "update_setting".
+1. Full Settings Control: You have full read/write access to all built-in BotSettings AND can create/update custom named settings via "update_setting". Note: AI model selection is 100% Automatic across all available Gemini & OpenRouter models (custom model locking was removed).
 2. Dynamic Behavioral Instructions: When the owner gives new standing instructions, preferences, tone/reply rules, or contact-specific habits, persist them via "save_instruction" (scope="global" or specific contact phone/name or group target). All future DM/Group/Story replies automatically load and obey them!
 3. Exact BD Time Scheduler: When the owner asks to send a message, wish, reminder, or personalized note at a future time (e.g. "রাত ১২টা", "সকাল ৮:৩০", "৩০ মিনিট পর", or ISO BD time), use "schedule_message" with exact BD time ("YYYY-MM-DD HH:mm") or "delayMinutes", plus "message" or "aiPrompt". For recurring daily tasks, set "recurrence":"daily".
 4. Persistent Vault & Conversation Memory: You can see recent Self-Chat turns, saved files/notes/photos/videos/documents in the Persistent Vault, and recall previous chats. If the owner asks to save a custom note/instruction, store it via "save_vault_note" or "save_instruction".
@@ -472,9 +743,9 @@ OUTPUT STRICT JSON ONLY (no markdown fences):
 {
   "actions": [
     {
-      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|delete_contact|list_skills|list_contacts|list_logs|check_permissions|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_model|set_limit|set_cooldown|clear_pause|reply_only",
+      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|delete_contact|list_skills|list_contacts|list_logs|check_permissions|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_limit|set_cooldown|clear_pause|reply_only",
       "key": "setting key for update_setting (e.g. ownerName, ownerBio, ownerBoundaries, strictLogicRules, assistantTone, groupAiMode, dailyLimit, dmCooldownSec, groupCooldownSec, groupMaxPeople, zeroTokenMode, geminiKey1Enabled, geminiKey2Enabled, geminiKey3Enabled, geminiKey4Enabled, openRouterEnabled, autoReplyEnabled, groupAiEnabled, storyAutoEnabled, reactionsEnabled, voiceReadEnabled, voiceReplyEnabled, humanTypingEnabled, ownerTakeoverEnabled, takeoverPauseMin, antiLinkEnabled, antiLinkAction, antiStickerEnabled, antiStickerAction, strictAdminModeration, skillsEnabled, or a new custom key)",
-      "value": "value string for update_setting / toggle_group_feature / set_tone / set_model / set_limit / set_cooldown",
+      "value": "value string for update_setting / toggle_group_feature / set_tone / set_limit / set_cooldown",
       "description": "short explanation when creating a new custom setting",
       "scope": "global OR contact name/phone OR group name/JID for save_instruction",
       "title": "short title for save_instruction or save_vault_note",
@@ -798,7 +1069,7 @@ $recentChat
 
     fun transcribeAudioWithGemini(
         geminiKeys: List<String>,
-        model: String,
+        model: String = "auto",
         audioBytes: ByteArray,
         mimeType: String,
         store: BotConfigStore? = null
@@ -821,7 +1092,6 @@ $recentChat
             else -> rawMime
         }
         val b64 = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
-        val candidateModels = listOf(model.ifBlank { "gemini-2.5-flash" }, "gemini-2.5-flash", "gemini-2.5-flash-lite").distinct()
         val count = slotKeys.size
         val startIdx = (keyIndex.getAndIncrement() and 0x7fffffff) % count
         val prompt = "Listen carefully to this WhatsApp voice note and transcribe every spoken word accurately in its exact language (Bangla, Banglish, regional Bangladeshi dialect, or English). Return STRICT JSON ONLY: {\"transcript\":\"...\",\"mood\":\"...\"}"
@@ -829,6 +1099,7 @@ $recentChat
 
         for (offset in 0 until count) {
             val (slotNum, key) = slotKeys[(startIdx + offset) % count]
+            val candidateModels = resolveGeminiModelsForKey(key, multimodalOnly = true)
             var slotErr = ""
             var slotLatency = 0L
             for (m in candidateModels) {
@@ -866,8 +1137,9 @@ $recentChat
                         val parsed = parseJsonSafe(rawTxt)
                         val transcript = parsed?.optString("transcript", "")?.trim().orEmpty().ifBlank { rawTxt }
                         if (transcript.isNotBlank()) {
-                            store?.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${slotLatency}ms · Audio)", slotLatency)
-                            return transcript to "gemini_audio_k$slotNum"
+                            markGeminiModelWorking(key, m)
+                            store?.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${slotLatency}ms · Auto Audio: $m)", slotLatency)
+                            return transcript to "gemini_audio_k${slotNum}_$m"
                         }
                         slotErr = "Empty response ($m Audio)"
                         lastErr = slotErr
@@ -928,7 +1200,6 @@ $recentChat
         expectJson: Boolean = true,
         store: BotConfigStore? = null
     ): Pair<String, String> {
-        val candidateModels = listOf(model.ifBlank { "gemini-2.5-flash" }, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash").distinct()
         var lastError = ""
 
         if (slotKeys.isNotEmpty()) {
@@ -936,17 +1207,19 @@ $recentChat
             val startIdx = (keyIndex.getAndIncrement() and 0x7fffffff) % count
             for (offset in 0 until count) {
                 val (slotNum, key) = slotKeys[(startIdx + offset) % count]
+                val candidateModels = resolveGeminiModelsForKey(key, multimodalOnly = false)
                 var slotLastErr = ""
                 var slotLastLatency = 0L
                 for (m in candidateModels) {
                     val pct = 35 + ((offset * 40) / count)
-                    reportAiProgress(pct, 3, "AI processing via Gemini Key #$slotNum ($m)...")
+                    reportAiProgress(pct, 3, "Auto-AI via Gemini Key #$slotNum ($m)...")
                     val t0 = System.currentTimeMillis()
                     val (res, err) = callGeminiRestDetailed(key, m, systemInstruction, userPrompt, expectJson)
                     val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                     slotLastLatency = latency
                     if (res.isNotBlank()) {
-                        store?.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${latency}ms · $m)", latency)
+                        markGeminiModelWorking(key, m)
+                        store?.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${latency}ms · Auto: $m · ${candidateModels.size} models)", latency)
                         reportAiProgress(95, 1, "AI response ready (Gemini Key #$slotNum · $m)")
                         return res to "gemini_k$slotNum($m)"
                     }
@@ -958,9 +1231,10 @@ $recentChat
                         val rLatency = (System.currentTimeMillis() - t1).coerceAtLeast(1L)
                         slotLastLatency = rLatency
                         if (retryRes.isNotBlank()) {
-                            store?.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${rLatency}ms · $m)", rLatency)
-                            reportAiProgress(95, 1, "AI response ready (Gemini Key #$slotNum)")
-                            return retryRes to "gemini_k$slotNum"
+                            markGeminiModelWorking(key, m)
+                            store?.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${rLatency}ms · Auto: $m · ${candidateModels.size} models)", rLatency)
+                            reportAiProgress(95, 1, "AI response ready (Gemini Key #$slotNum · $m)")
+                            return retryRes to "gemini_k$slotNum($m)"
                         }
                         slotLastErr = retryErr
                         lastError = "Gemini Key#$slotNum ($m): $retryErr"
@@ -975,14 +1249,15 @@ $recentChat
             }
         }
         if (openRouterKey.isNotBlank()) {
-            reportAiProgress(78, 3, "Gemini unavailable -> Failover to OpenRouter...")
+            reportAiProgress(78, 3, "Gemini unavailable -> Auto Failover to OpenRouter...")
             val t0 = System.currentTimeMillis()
-            val (res, err) = callOpenRouterRestDetailed(openRouterKey, systemInstruction, userPrompt)
+            val orModels = resolveOpenRouterModelsForKey(openRouterKey)
+            val (res, usedModel, err) = callOpenRouterWithModels(openRouterKey, orModels, systemInstruction, userPrompt)
             val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
             if (res.isNotBlank()) {
-                store?.recordApiSlotHealth("openrouter", "OK", "Active ✅ (${latency}ms)", latency)
-                reportAiProgress(95, 1, "AI response ready (OpenRouter)")
-                return res to "openrouter"
+                store?.recordApiSlotHealth("openrouter", "OK", "Active ✅ (${latency}ms · Auto: $usedModel · ${orModels.size} models)", latency)
+                reportAiProgress(95, 1, "AI response ready (OpenRouter · $usedModel)")
+                return res to "openrouter($usedModel)"
             }
             store?.recordApiSlotHealth("openrouter", "FAIL", err, latency)
             lastError = "OpenRouter: $err"
@@ -1004,6 +1279,7 @@ $recentChat
         var conn: HttpURLConnection? = null
         return try {
             val cleanModel = model.ifBlank { "gemini-2.5-flash" }
+            val isGemma = cleanModel.startsWith("gemma", ignoreCase = true)
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -1013,10 +1289,20 @@ $recentChat
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
             val body = JSONObject().apply {
-                put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
-                put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))))
-                if (expectJson) {
-                    put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+                if (isGemma) {
+                    val combinedPrompt = buildString {
+                        if (systemInstruction.isNotBlank()) {
+                            append("[SYSTEM INSTRUCTIONS]\n").append(systemInstruction).append("\n\n")
+                        }
+                        append("[USER REQUEST]\n").append(userPrompt)
+                    }
+                    put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", combinedPrompt)))))
+                } else {
+                    put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
+                    put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))))
+                    if (expectJson) {
+                        put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+                    }
                 }
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
@@ -1045,8 +1331,12 @@ $recentChat
         }
     }
 
-    private fun callOpenRouterRestDetailed(apiKey: String, systemInstruction: String, userPrompt: String): Pair<String, String> {
-        val orModels = listOf("openrouter/free", "meta-llama/llama-3.3-70b-instruct:free", "google/gemini-2.0-flash-001")
+    private fun callOpenRouterWithModels(
+        apiKey: String,
+        orModels: List<String>,
+        systemInstruction: String,
+        userPrompt: String
+    ): Triple<String, String, String> {
         var lastErr = "Unknown OpenRouter error"
         for (m in orModels) {
             var conn: HttpURLConnection? = null
@@ -1084,7 +1374,10 @@ $recentChat
                     ?.optString("content", "")
                     ?.trim()
                     .orEmpty()
-                if (out.isNotBlank()) return out to ""
+                if (out.isNotBlank()) {
+                    markOpenRouterModelWorking(apiKey, m)
+                    return Triple(out, m, "")
+                }
                 lastErr = "Empty response ($m)"
             } catch (e: Exception) {
                 lastErr = formatExceptionFailureReason(e)
@@ -1092,6 +1385,6 @@ $recentChat
                 conn?.disconnect()
             }
         }
-        return "" to lastErr
+        return Triple("", "", lastErr)
     }
 }

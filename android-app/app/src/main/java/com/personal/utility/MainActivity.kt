@@ -133,7 +133,6 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var statusGemini3Text: TextView
     private lateinit var statusGemini4Text: TextView
     private lateinit var statusOpenRouterText: TextView
-    private lateinit var geminiModelSpinner: Spinner
     private lateinit var toneSpinner: Spinner
     private lateinit var groupModeSpinner: Spinner
     private lateinit var ownerNameInput: EditText
@@ -196,7 +195,6 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var btnRefreshDbStats: Button
     private lateinit var logText: TextView
 
-    private val modelOptions = listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-pro")
     private val toneOptions = listOf("witty_flirty", "warm_polite", "executive_formal", "sharp_shut_down")
     private val groupModeOptions = listOf("smart_blend", "mention_only", "active_chat")
 
@@ -302,7 +300,6 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         statusGemini3Text = findViewById(R.id.statusGemini3Text)
         statusGemini4Text = findViewById(R.id.statusGemini4Text)
         statusOpenRouterText = findViewById(R.id.statusOpenRouterText)
-        geminiModelSpinner = findViewById(R.id.geminiModelSpinner)
         toneSpinner = findViewById(R.id.toneSpinner)
         groupModeSpinner = findViewById(R.id.groupModeSpinner)
         ownerNameInput = findViewById(R.id.ownerNameInput)
@@ -773,9 +770,6 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     }
 
     private fun setupSpinners() {
-        geminiModelSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, modelOptions).apply {
-            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        }
         toneSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, toneOptions).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
@@ -838,7 +832,6 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
         renderApiDiagnosticsUI(s)
 
-        geminiModelSpinner.setSelection(modelOptions.indexOf(s.geminiModel).coerceAtLeast(0))
         toneSpinner.setSelection(toneOptions.indexOf(s.assistantTone).coerceAtLeast(0))
         groupModeSpinner.setSelection(groupModeOptions.indexOf(s.groupAiMode).coerceAtLeast(0))
         ownerNameInput.setText(s.ownerName)
@@ -971,7 +964,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             geminiKey3Enabled = switchGemini3Enabled.isChecked,
             geminiKey4Enabled = switchGemini4Enabled.isChecked,
             openRouterEnabled = switchOpenRouterEnabled.isChecked,
-            geminiModel = modelOptions[geminiModelSpinner.selectedItemPosition.coerceIn(0, modelOptions.lastIndex)],
+            geminiModel = "auto",
             assistantTone = toneOptions[toneSpinner.selectedItemPosition.coerceIn(0, toneOptions.lastIndex)],
             groupAiMode = groupModeOptions[groupModeSpinner.selectedItemPosition.coerceIn(0, groupModeOptions.lastIndex)],
             ownerName = ownerNameInput.text.toString().trim().ifEmpty { "Sir" },

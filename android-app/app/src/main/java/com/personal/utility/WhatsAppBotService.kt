@@ -1673,14 +1673,8 @@ class WhatsAppBotService : Service() {
             }
             "model" -> {
                 if (!authorizedControl) return false
-                val mod = when {
-                    argLower.contains("pro") -> "gemini-2.5-pro"
-                    argLower.contains("2.0") -> "gemini-2.0-flash"
-                    argLower.contains("flash") || argLower.contains("2.5") -> "gemini-2.5-flash"
-                    else -> ""
-                }
-                if (mod.isEmpty()) replyCmd("Usage: *.model flash|2.0|pro*")
-                else { store.saveSettings(settings.copy(geminiModel = mod)); replyCmd("🧠 Model set to *$mod*.") }
+                store.saveSettings(settings.copy(geminiModel = "auto"))
+                replyCmd("🧠 Custom model selection removed. *Auto Multi-Model Mode* is active — all available Gemini & OpenRouter models run automatically.")
                 return true
             }
             "limit" -> {
