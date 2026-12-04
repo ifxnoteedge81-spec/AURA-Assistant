@@ -370,7 +370,7 @@ object SelfChatCopilot {
 
         // 3a00. API Keys & Health Diagnostics from Self-Chat
         if (Regex("""^(?:api|apikeys?|api\s*health|key\s*status|এপিআই|কি\s*অবস্থা)$""", RegexOption.IGNORE_CASE).matches(lower)) {
-            return store.getAllApiDiagnostics(settings)
+            return store.buildCompactApiAlert(settings)
         }
 
         // 3a0. Google Speech Services status from Self-Chat

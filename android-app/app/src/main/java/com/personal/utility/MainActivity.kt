@@ -895,26 +895,22 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         for (row in slotRows()) {
             val storedKey = storedKeyForSlot(s, row.slotId)
             val enabled = isSlotEnabledInSettings(s, row.slotId)
-            val health = store.getApiSlotHealth(row.slotId, storedKey, enabled)
+            val health = store.getApiSlotHealth(row.slotId, storedKey.isNotBlank(), enabled, row.label)
             when {
                 storedKey.isBlank() -> {
                     row.statusView.text = "Empty ⚪"
                     row.statusView.setTextColor(Color.parseColor("#94A3B8"))
                 }
                 !enabled -> {
-                    row.statusView.text = if (health.lastMessage.isNotBlank() && health.status == "FAIL") {
-                        "Disabled ⏸️ (Prev error: ${health.lastMessage})"
-                    } else {
-                        "Disabled ⏸️ (Paused by switch)"
-                    }
+                    row.statusView.text = health.message.ifBlank { "Disabled ⏸️ (Paused by switch)" }
                     row.statusView.setTextColor(Color.parseColor("#FBBF24"))
                 }
-                health.status == "OK" -> {
+                health.state == "OK" -> {
                     row.statusView.text = "OK ✅ (${health.latencyMs}ms · Working)"
                     row.statusView.setTextColor(Color.parseColor("#34D399"))
                 }
-                health.status == "FAIL" -> {
-                    row.statusView.text = "Failed ❌ · ${health.lastMessage}"
+                health.state == "FAIL" -> {
+                    row.statusView.text = "Failed ❌ · ${health.message}"
                     row.statusView.setTextColor(Color.parseColor("#F87171"))
                 }
                 else -> {
@@ -923,7 +919,20 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                 }
             }
         }
-        apiDiagnosticsText.text = store.getAllApiDiagnostics(s)
+        val diagnostics = store.getAllApiDiagnostics(s)
+        apiDiagnosticsText.text = buildString {
+            for (d in diagnostics) {
+                val icon = when (d.state) {
+                    "OK" -> "✅"
+                    "FAIL" -> "❌"
+                    "DISABLED" -> "⏸️"
+                    "EMPTY" -> "⚪"
+                    else -> "🔒"
+                }
+                val ts = if (d.checkedAtMs > 0L) " [${BotConfigStore.formatBdTime(d.checkedAtMs)}]" else ""
+                appendLine("$icon ${d.label}: ${d.message}$ts")
+            }
+        }.trim()
     }
 
     private fun resolveEditedKey(slotId: String, rawInput: String, prevKey: String): String {
