@@ -31,7 +31,6 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
 class WhatsAppBotService : Service() {
@@ -395,7 +394,7 @@ class WhatsAppBotService : Service() {
                     task.messageText.trim()
                 } else {
                     val prof = store.getContactProfile(task.targetJid, targetPhone)
-                    val directives = store.buildDynamicAgentDirectivesForChat(task.targetJid, targetPhone)
+                    val directives = store.buildDynamicAgentDirectivesForChat(task.targetJid, targetPhone, task.targetName)
                     AiBrainEngine.generateStarterMessage(
                         settings = settings,
                         geminiKeys = keys,
@@ -849,8 +848,11 @@ class WhatsAppBotService : Service() {
                     if (vr.transcript.isNotBlank()) {
                         selfInput = vr.transcript
                         appendLog("Self-Chat Voice (${audioSeconds}s · ${vr.method}): ${selfInput.take(60)}")
+                    } else if (!settings.zeroTokenMode) {
+                        selfInput = "আমি সেলফ-চ্যাটে ${audioSeconds} সেকেন্ডের একটি ভয়েস নোট পাঠিয়েছি যা ভল্টে সেভ হয়েছে, তবে বট স্পিচ-টু-টেক্সটে শব্দ পরিষ্কার ধরতে পারেনি (${vr.method} · ${vr.acousticNote})। সুন্দর ও ভদ্রভাবে বাংলায় আমাকে এটি জানান।"
+                        appendLog("Self-Chat Voice (${vr.method}) -> forwarded to AI")
                     } else {
-                        val notice = "⚠️ ভয়েস নোটটি ভল্টে সেভ হয়েছে, তবে লেখা আকারে পড়া যায়নি (${vr.method})।\n${vr.acousticNote}\n💡 অ্যাপের *Download ট্যাব -> Download Bangla (bn-BD) Pack* থেকে Google Speech Services কানেক্ট করুন, অথবা Whisper URL দিন / টেক্সটে লিখুন।"
+                        val notice = "⚠️ ভয়েস নোটটি ভল্টে সেভ হয়েছে, তবে AI পজ থাকায় ও স্পিচ-টু-টেক্সটে কথা না বোঝায় প্রসেস হয়নি (${vr.method})।\n${vr.acousticNote}"
                         sendHumanizedText(chatJid, rawSenderJid, msgId, notice, msgId, rawSenderJid, "[Voice Note]", settings, markReadFirst = false, useHumanDelay = false)
                         appendLog("Self-Chat Voice unreadable (${vr.method}): ${vr.acousticNote}")
                         return
@@ -894,50 +896,25 @@ class WhatsAppBotService : Service() {
                     )
                 )
                 notifySettingsChanged()
-                appendLog("Self-Chat $mediaKind archived to Vault (${mr.summaryTag})")
+                appendLog("Self-Chat $mediaKind read & archived (${mr.summaryTag}) -> forwarding to AI")
                 if (rawText.isNotBlank()) {
-                    selfInput = "${rawText.trim()}\n[Attached $mediaKind saved in Vault (${mr.summaryTag}): ${mr.effectivePromptText.take(350)}]"
+                    selfInput = "${rawText.trim()}\n[Bot Silent Read & Vaulted $mediaKind (${mr.summaryTag}): ${mr.effectivePromptText.take(400)}]"
                 } else {
-                    val noteSummary = "[Sent $mediaKind to Vault: ${mr.effectivePromptText.take(260)}]"
-                    val replyMsg = "🗄️ *${fileName.ifBlank { mediaKind.uppercase() }}* স্থায়ীভাবে ভল্টে সেভ হয়েছে!\n" +
-                        "• ধরন: *$vaultItemType* (${mr.summaryTag})\n" +
-                        "• বিশ্লেষণ: _${mr.effectivePromptText.take(260)}_\n" +
-                        "💡 যেকোনো সময় *vault* লিখে বা সাধারণ বাংলায় এটি খুঁজে দেখতে পারবেন।"
-                    store.appendTurn("SELF_COPILOT", "user", noteSummary)
-                    store.appendTurn("SELF_COPILOT", "assistant", replyMsg)
-                    sendHumanizedText(chatJid, rawSenderJid, msgId, replyMsg, msgId, rawSenderJid, "[Self-Chat $mediaKind]", settings, markReadFirst = false, useHumanDelay = false)
-                    return
+                    selfInput = "আমি একটি $vaultItemType (${fileName.ifBlank { mr.summaryTag }}) সেলফ-চ্যাটে পাঠিয়েছি যা বট নীরবে পড়ে ভল্টে সেভ করেছে। বটের রিডার বিশ্লেষণ: ${mr.effectivePromptText.take(420)}। এটি সম্পর্কে আমাকে সুন্দর ও পরিষ্কার একটি বাংলা উত্তর দিন।"
                 }
             }
             if (selfInput.isBlank()) return
-            val commandDone = AtomicBoolean(false)
-            val progressAckFuture = watchdogExecutor.schedule({
-                if (!commandDone.get()) {
-                    try {
-                        if (Wabridge.isConnected()) {
-                            val ack = "⏳ *আপনার কাজটি প্রসেস হচ্ছে...*\n• ডাটাবেস ও AI ইঞ্জিন যাচাই চলছে (আনুমানিক সময়: ~১০–২০ সেকেন্ড)।\n• ফলাফল পেলেই এখানে জানাচ্ছি।"
-                            Wabridge.sendText(chatJid, ack, msgId, rawSenderJid, selfInput.take(80), "")
-                        }
-                    } catch (_: Exception) {}
-                }
-            }, 4L, TimeUnit.SECONDS)
-
-            val reply = try {
-                SelfChatCopilot.handleCommand(
-                    rawText = selfInput,
-                    store = store,
-                    statusLabel = currentStatus,
-                    contextChatJid = "",
-                    contextGroupName = "",
-                    context = this
-                ) { updated ->
-                    appendLog("Settings updated via Self-Chat.")
-                    ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
-                    notifySettingsChanged()
-                }
-            } finally {
-                commandDone.set(true)
-                progressAckFuture.cancel(false)
+            val reply = SelfChatCopilot.handleCommand(
+                rawText = selfInput,
+                store = store,
+                statusLabel = currentStatus,
+                contextChatJid = "",
+                contextGroupName = "",
+                context = this
+            ) { updated ->
+                appendLog("Settings updated via Self-Chat.")
+                ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
+                notifySettingsChanged()
             }
             val selfQuoteFallback = selfInput.ifBlank { "[Self-Chat Command]" }
             sendHumanizedText(chatJid, rawSenderJid, msgId, reply, msgId, rawSenderJid, selfQuoteFallback, settings, markReadFirst = false, useHumanDelay = false)
@@ -1056,7 +1033,7 @@ class WhatsAppBotService : Service() {
                 isGroup = false
             )
             // Generate suggested/live reply ONLY via real AI API when storyAutoEnabled is ON
-            val storyDirectives = store.buildDynamicAgentDirectivesForChat(storyPeerJid, senderPhone)
+            val storyDirectives = store.buildDynamicAgentDirectivesForChat(storyPeerJid, senderPhone, senderName)
             val dmRes = if (settings.storyAutoEnabled) {
                 AiBrainEngine.generateDmReply(
                     settings = settings,
@@ -1429,7 +1406,7 @@ class WhatsAppBotService : Service() {
                 mediaSkills.takeIf { it.isNotEmpty() }
                     ?: store.matchRelevantSkills(effectiveText, isVoiceNote = (mediaKind == "audio"), category = "", maxSkills = 2)
             } else emptyList()
-            val groupDirectives = store.buildDynamicAgentDirectivesForChat(memoryJid, senderPhone)
+            val groupDirectives = store.buildDynamicAgentDirectivesForChat(memoryJid, senderPhone, senderName)
             val decision = AiBrainEngine.generateGroupAction(
                 settings = settings,
                 geminiKeys = store.getGeminiKeys(),
@@ -1518,7 +1495,7 @@ class WhatsAppBotService : Service() {
                 ?: store.matchRelevantSkills(effectiveText, isVoiceNote = (mediaKind == "audio"), category = dmAnalysis.category, maxSkills = 2)
         } else emptyList()
 
-        val dmDirectives = store.buildDynamicAgentDirectivesForChat(memoryJid, senderPhone)
+        val dmDirectives = store.buildDynamicAgentDirectivesForChat(memoryJid, senderPhone, senderName)
         val aiRes = AiBrainEngine.generateDmReply(
             settings = settings,
             geminiKeys = store.getGeminiKeys(),

@@ -278,9 +278,27 @@ class BotConfigStore(context: Context) {
                     changed = true
                 }
 
-                if (!prefs.getBoolean("ai_only_mode_migrated_v1", false)) {
+                if (!prefs.getBoolean("ai_connected_gateway_v2", false)) {
+                    // Turn OFF offline/fallback blocking flags and turn ON online AI + 0-Token Bot reading/group connectivity
                     ed.putBoolean("zeroTokenMode", false)
+                    ed.putBoolean("smartHybridAgent", true)
+                    ed.putBoolean("masterEnabled", true)
+                    ed.putBoolean("autoReplyEnabled", true)
+                    ed.putBoolean("groupAiEnabled", true)
+                    ed.putBoolean("reactionsEnabled", true)
+                    ed.putBoolean("storyAutoEnabled", true)
+                    ed.putBoolean("selfChatEnabled", true)
+                    ed.putBoolean("skillsEnabled", true)
+                    ed.putBoolean("voiceReadEnabled", true)
+                    ed.putBoolean("humanTypingEnabled", true)
+                    ed.putBoolean("geminiKey1Enabled", true)
+                    ed.putBoolean("geminiKey2Enabled", true)
+                    ed.putBoolean("geminiKey3Enabled", true)
+                    ed.putBoolean("geminiKey4Enabled", true)
+                    ed.putBoolean("openRouterEnabled", true)
+                    ed.putString("geminiModel", "auto")
                     ed.putBoolean("ai_only_mode_migrated_v1", true)
+                    ed.putBoolean("ai_connected_gateway_v2", true)
                     changed = true
                 }
 
@@ -446,6 +464,7 @@ class BotConfigStore(context: Context) {
             .putBoolean("zeroTokenMode", s.zeroTokenMode)
             .putBoolean("smartHybridAgent", s.smartHybridAgent)
             .putBoolean("ai_only_mode_migrated_v1", true)
+            .putBoolean("ai_connected_gateway_v2", true)
             .apply()
     }
 
@@ -1248,22 +1267,39 @@ class BotConfigStore(context: Context) {
     fun setAgentInstructionEnabled(idOrQuery: String, enabled: Boolean): Int =
         db.setAgentInstructionEnabled(idOrQuery, enabled)
 
-    fun buildDynamicAgentDirectivesForChat(chatJid: String, senderPhone: String): String {
-        val allInstr = db.getAgentInstructions(enabledOnly = true, limit = 60)
+    fun buildDynamicAgentDirectivesForChat(
+        chatJid: String,
+        senderPhone: String,
+        contactName: String = ""
+    ): String {
+        val allInstr = db.getAgentInstructions(enabledOnly = true, limit = 80)
         val normPhone = normalizePhoneKey(senderPhone.ifBlank { chatJid })
         val canonJid = resolveCanonicalJidSafe(chatJid)
+        val candidateJids = LinkedHashSet<String>().apply {
+            if (chatJid.isNotBlank()) add(chatJid)
+            if (canonJid.isNotBlank()) add(canonJid)
+            if (normPhone.isNotEmpty()) {
+                add("$normPhone@s.whatsapp.net")
+                addAll(db.findChatJidsByPhoneKey(normPhone))
+            }
+        }
+        val cleanName = contactName.trim()
         val matched = allInstr.filter { instr ->
-            instr.scopeKey == "GLOBAL" ||
-                (canonJid.isNotBlank() && instr.scopeKey.equals(canonJid, true)) ||
-                (chatJid.isNotBlank() && instr.scopeKey.equals(chatJid, true)) ||
-                (normPhone.isNotEmpty() && normalizePhoneKey(instr.scopeKey) == normPhone)
+            instr.scopeKey.equals("GLOBAL", true) ||
+                candidateJids.any { it.equals(instr.scopeKey, true) } ||
+                (normPhone.isNotEmpty() && normalizePhoneKey(instr.scopeKey) == normPhone) ||
+                (cleanName.length >= 2 && (
+                    instr.scopeKey.equals(cleanName, true) ||
+                        instr.scopeLabel.contains(cleanName, ignoreCase = true) ||
+                        instr.title.contains(cleanName, ignoreCase = true)
+                    ))
         }
         val customSettings = db.getAllCustomSettings(30)
         if (matched.isEmpty() && customSettings.isEmpty()) return ""
         return buildString {
             if (matched.isNotEmpty()) {
-                appendLine("OWNER DYNAMIC CUSTOM INSTRUCTIONS (MUST FOLLOW STRICTLY):")
-                matched.take(15).forEach { ins ->
+                appendLine("OWNER STANDING CUSTOM INSTRUCTIONS FOR THIS CHAT (MANDATORY — ALWAYS OBEY!):")
+                matched.take(20).forEach { ins ->
                     appendLine("- [${ins.scopeLabel} · ${ins.title}]: ${ins.instructionText}")
                 }
             }

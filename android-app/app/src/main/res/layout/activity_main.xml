@@ -1464,8 +1464,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="Pause AI API Replies (Bot Read-Only + Settings Only)"
-                android:textColor="#FBBF24" />
+                android:checked="true"
+                android:text="0-Token Bot Connectivity Wired to AI (Group + Settings + Read -> AI · No Fallback)"
+                android:textColor="#34D399" />
 
             <Switch
                 android:id="@+id/switchSkillsEnabled"
@@ -1645,7 +1646,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:checked="true"
-                android:text="AI-First Self-Chat Gateway (AI #1 Primary · Bot Separated)"
+                android:text="AI Primary Engine (All Self-Chat, DM &amp; Instructions · Zero Fallback)"
                 android:textColor="#34D399"
                 android:textSize="12sp" />
 
@@ -1700,7 +1701,7 @@
                     android:layout_marginStart="6dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_3d_btn_secondary"
-                    android:text="0-Token ON"
+                    android:text="Sync AI"
                     android:textAllCaps="false"
                     android:textColor="#FFFFFF"
                     android:textSize="11sp"

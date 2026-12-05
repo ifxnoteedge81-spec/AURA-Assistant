@@ -853,7 +853,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         githubRepoInput.setText(s.githubRepo)
 
         skillRepoUrlInput.setText(s.skillRepoUrl)
-        switchZeroToken.isChecked = s.zeroTokenMode
+        switchZeroToken.isChecked = !s.zeroTokenMode
         switchSmartHybridAgent.isChecked = s.smartHybridAgent
         switchSkillsEnabled.isChecked = s.skillsEnabled
         switchVoiceRead.isChecked = s.voiceReadEnabled
@@ -883,9 +883,9 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         val orReady = s.openRouterEnabled && s.openRouterKey.isNotBlank()
         val totalActive = activeGemCount + (if (orReady) 1 else 0)
         apiStatusBadge.text = when {
-            s.zeroTokenMode -> "🔒 Bot Read-Only (AI API Replies Paused · 0 external SMS)"
-            totalActive > 0 -> "🌐 AI API Replies Active ($activeGemCount Gemini${if (orReady) " + OpenRouter" else ""} slot(s) enabled)"
-            else -> "⚠️ Bot Read-Only Idle (Add & enable an API Key for AI replies)"
+            s.zeroTokenMode -> "⏸️ AI Paused (Bot Group/Settings/Read Only · No Fallback)"
+            totalActive > 0 -> "🌐 Online: AI Primary + 0-Token Bot Connected ($activeGemCount Gemini${if (orReady) " + OpenRouter" else ""} slot(s) · No Fallback)"
+            else -> "⚠️ AI Idle (Add & enable an API Key · Zero Offline Fallback)"
         }
         apiStatusBadge.setTextColor(
             when {
@@ -983,7 +983,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             humanTypingEnabled = switchHumanTyping.isChecked,
             selfChatEnabled = switchSelfChat.isChecked,
             githubRepo = githubRepoInput.text.toString().trim().ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" },
-            zeroTokenMode = switchZeroToken.isChecked,
+            zeroTokenMode = !switchZeroToken.isChecked,
             smartHybridAgent = switchSmartHybridAgent.isChecked,
             skillsEnabled = switchSkillsEnabled.isChecked,
             skillRepoUrl = skillRepoUrlInput.text.toString().trim(),
@@ -1022,7 +1022,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             executeSelfChatCommandFromApp(selfChatCommandInput.text.toString())
         }
         btnQuickStatus.setOnClickListener { executeSelfChatCommandFromApp("status") }
-        btnQuickZeroToken.setOnClickListener { executeSelfChatCommandFromApp(".zerotoken on") }
+        btnQuickZeroToken.setOnClickListener { executeSelfChatCommandFromApp("zerotoken off") }
         btnQuickAntiLink.setOnClickListener { executeSelfChatCommandFromApp("antilink delete on") }
         btnQuickClearPause.setOnClickListener { executeSelfChatCommandFromApp("clearpause") }
         btnQuickContacts.setOnClickListener { executeSelfChatCommandFromApp("contacts") }
@@ -1126,7 +1126,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                 } else if (sw.id == R.id.masterSwitch) {
                     WhatsAppBotService.appendLog(if (updated.masterEnabled) "Master Bot enabled." else "Master Bot paused (OFF).")
                 } else if (sw.id == R.id.switchZeroToken) {
-                    WhatsAppBotService.appendLog(if (updated.zeroTokenMode) "AI API Replies PAUSED (Bot Read-Only)." else "AI API Replies ACTIVE.")
+                    WhatsAppBotService.appendLog(if (!updated.zeroTokenMode) "0-Token Bot Connectivity wired to AI (No Fallback)." else "AI API Replies PAUSED (Bot Group/Settings/Read Only · No Fallback).")
                 } else {
                     WhatsAppBotService.appendLog("Switch updated & saved automatically.")
                 }
