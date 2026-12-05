@@ -3,12 +3,15 @@ package com.personal.utility
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.media.MediaMetadataRetriever
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
@@ -152,7 +155,8 @@ object MediaAnalyzerEngine {
                 mimeType = mediaMime.ifBlank { "image/jpeg" },
                 caption = caption,
                 isStory = isStory,
-                isSticker = false
+                isSticker = false,
+                isScreenshot = (metrics.visualClass == "screenshot_or_document")
             )
             if (vOut.isNotBlank()) {
                 visionNote = vOut
@@ -309,17 +313,20 @@ object MediaAnalyzerEngine {
         val file = mediaPath.takeIf { it.isNotBlank() }?.let { File(it) }
         var width = mediaWidth
         var height = mediaHeight
+        var durationMs = (mediaDurationSec.coerceAtLeast(0)) * 1000L
         var durationSec = mediaDurationSec
         var hasAudio = false
         var frameMetrics: BitmapVisualMetrics? = null
+        val sampledFrames = mutableListOf<Bitmap>()
 
         if (file != null && file.exists() && file.length() > 0) {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(file.absolutePath)
-                if (durationSec <= 0) {
-                    val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                    durationSec = (durMs / 1000L).toInt()
+                val durMeta = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                if (durMeta > 0L) durationMs = durMeta
+                if (durationSec <= 0 && durationMs > 0L) {
+                    durationSec = (durationMs / 1000L).toInt()
                 }
                 val vw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                 val vh = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
@@ -327,11 +334,21 @@ object MediaAnalyzerEngine {
                 if (vh > 0) height = vh
                 hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
 
-                val probeUs = ((durationSec.coerceAtLeast(2) * 250_000L)).coerceAtLeast(300_000L)
-                val frame = retriever.getFrameAtTime(probeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                if (frame != null) {
-                    frameMetrics = inspectBitmap(frame, width, height)
-                    try { frame.recycle() } catch (_: Exception) {}
+                val totalUs = (durationMs.coerceAtLeast(1500L)) * 1000L
+                val fractions = if (mediaKind == "gif" || durationSec <= 2) listOf(0.15, 0.72) else listOf(0.12, 0.50, 0.84)
+                for (f in fractions) {
+                    val tUs = (totalUs * f).toLong().coerceAtLeast(100_000L)
+                    val rawFrame = try {
+                        retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (rawFrame != null) {
+                        if (frameMetrics == null) {
+                            frameMetrics = inspectBitmap(rawFrame, width, height)
+                        }
+                        sampledFrames.add(rawFrame)
+                    }
                 }
             } catch (_: Exception) {
             } finally {
@@ -339,7 +356,7 @@ object MediaAnalyzerEngine {
             }
         }
 
-        // Extract spoken audio track inside video (0-token on-device STT or Whisper)
+        // Extract spoken audio track inside video (0-token on-device STT / Whisper / Gemini Audio)
         var spoken = ""
         var method = "0token_video_algo"
         var audioSkills: List<SkillRecord> = emptyList()
@@ -361,6 +378,48 @@ object MediaAnalyzerEngine {
             audioSkills = vr.matchedSkills
         }
 
+        // Visual multi-frame storyboard analysis via Gemini Vision so AI actually SEES what is inside videos & video stories!
+        var videoVisionNote = ""
+        val slotKeys = store.getActiveGeminiKeysWithSlots().ifEmpty {
+            geminiKeys.mapIndexed { i, k -> (i + 1) to k }
+        }
+        try {
+            if (!settings.zeroTokenMode && slotKeys.isNotEmpty() && sampledFrames.isNotEmpty()) {
+                val stripBytes = buildStoryboardJpeg(sampledFrames)
+                if (stripBytes.isNotEmpty() && stripBytes.size <= MAX_GEMINI_VISION_BYTES) {
+                    val vPrompt = buildString {
+                        if (isStory) {
+                            append("These sequential frames are from a WhatsApp Story video (${durationSec}s")
+                            if (spoken.isNotBlank()) append(", spoken audio: \"$spoken\"")
+                            if (caption.isNotBlank()) append(", caption: \"$caption\"")
+                            append("). Describe clearly in 2-3 Bangla/English lines what is ACTUALLY happening inside this video (video type: vlog/reel/scenic/funny/quote/selfie/screen, people/objects/action, any visible on-screen text, and emotional mood) so a close friend can react and reply naturally to the exact video content.")
+                        } else {
+                            append("These sequential frames are from a WhatsApp ${if (mediaKind == "gif") "GIF" else "video"} (${durationSec}s")
+                            if (spoken.isNotBlank()) append(", spoken audio: \"$spoken\"")
+                            if (caption.isNotBlank()) append(", caption: \"$caption\"")
+                            append("). Analyze clearly in 2-4 Bangla/English lines what this video shows (screen recording/chat/tutorial vs camera clip, key people/actions/objects, any readable on-screen text/numbers, and overall intent/mood).")
+                        }
+                    }
+                    val (vOut, vMethod) = describeRawImageBytesWithGeminiVision(
+                        store = store,
+                        slotKeys = slotKeys,
+                        imageBytes = stripBytes,
+                        mimeType = "image/jpeg",
+                        prompt = vPrompt,
+                        maxOutputTokens = 260
+                    )
+                    if (vOut.isNotBlank()) {
+                        videoVisionNote = vOut
+                        method = if (spoken.isNotBlank()) "${method}+${vMethod}" else "video_${vMethod}"
+                    }
+                }
+            }
+        } finally {
+            for (bmp in sampledFrames) {
+                try { bmp.recycle() } catch (_: Exception) {}
+            }
+        }
+
         val vClass = when {
             mediaKind == "gif" -> "animated_gif"
             frameMetrics?.visualClass == "screenshot_or_document" -> "screen_recording_or_tutorial"
@@ -379,6 +438,7 @@ object MediaAnalyzerEngine {
 
         val prompt = buildString {
             append("[$label (${details.joinToString(" · ")})")
+            if (videoVisionNote.isNotBlank()) append(" Visual Content: \"$videoVisionNote\"")
             if (spoken.isNotBlank()) append(" Spoken Audio: \"$spoken\"")
             if (cleanCap.isNotBlank()) append(" Caption: \"$cleanCap\"")
             append("]")
@@ -388,7 +448,7 @@ object MediaAnalyzerEngine {
             audioSkills
         } else if (settings.skillsEnabled) {
             store.matchRelevantSkills(
-                incomingText = listOf(cleanCap, spoken, vClass, senderName).filter { it.isNotBlank() }.joinToString(" "),
+                incomingText = listOf(cleanCap, spoken, videoVisionNote, vClass, senderName).filter { it.isNotBlank() }.joinToString(" "),
                 isVoiceNote = hasAudio,
                 category = "",
                 maxSkills = 2
@@ -398,7 +458,7 @@ object MediaAnalyzerEngine {
         val (bScore, mood) = computeVisualStoryScore(
             visualClass = vClass,
             toneDesc = frameMetrics?.toneDesc ?: "",
-            visionNote = "",
+            visionNote = videoVisionNote,
             caption = cleanCap,
             spoken = spoken,
             width = width,
@@ -410,13 +470,53 @@ object MediaAnalyzerEngine {
             summaryTag = "$label:$vClass",
             visualClass = vClass,
             spokenTranscript = spoken,
-            visionNote = frameMetrics?.summaryDesc ?: vClass,
+            visionNote = videoVisionNote.ifBlank { frameMetrics?.summaryDesc ?: vClass },
             effectivePromptText = prompt,
             matchedSkills = skills,
             method = method,
             beautyScore = bScore,
             moodTag = mood
         )
+    }
+
+    private fun buildStoryboardJpeg(frames: List<Bitmap>): ByteArray {
+        if (frames.isEmpty()) return ByteArray(0)
+        val thumbMaxW = 420
+        val thumbMaxH = 420
+        val scaled = ArrayList<Bitmap>(frames.size)
+        try {
+            for (src in frames) {
+                val sw = src.width.coerceAtLeast(1)
+                val sh = src.height.coerceAtLeast(1)
+                val ratio = minOf(thumbMaxW.toFloat() / sw, thumbMaxH.toFloat() / sh, 1f)
+                val tw = (sw * ratio).toInt().coerceAtLeast(64)
+                val th = (sh * ratio).toInt().coerceAtLeast(64)
+                scaled.add(Bitmap.createScaledBitmap(src, tw, th, true))
+            }
+            val gap = 6
+            val totalW = scaled.sumOf { it.width } + gap * (scaled.size - 1)
+            val maxH = scaled.maxOf { it.height }
+            val canvasBmp = Bitmap.createBitmap(totalW.coerceAtLeast(64), maxH.coerceAtLeast(64), Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(canvasBmp)
+            canvas.drawColor(Color.BLACK)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            var x = 0f
+            for (sb in scaled) {
+                val y = ((maxH - sb.height) / 2f).coerceAtLeast(0f)
+                canvas.drawBitmap(sb, x, y, paint)
+                x += sb.width + gap
+            }
+            val out = ByteArrayOutputStream()
+            canvasBmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+            try { canvasBmp.recycle() } catch (_: Exception) {}
+            return out.toByteArray()
+        } catch (_: Exception) {
+            return ByteArray(0)
+        } finally {
+            for (sb in scaled) {
+                try { sb.recycle() } catch (_: Exception) {}
+            }
+        }
     }
 
     private fun analyzeDocument(
@@ -564,19 +664,40 @@ object MediaAnalyzerEngine {
         mimeType: String,
         caption: String,
         isStory: Boolean,
-        isSticker: Boolean = false
+        isSticker: Boolean = false,
+        isScreenshot: Boolean = false
     ): Pair<String, String> {
         val bytes = try { imageFile.readBytes() } catch (_: Exception) { return "" to "" }
         if (bytes.isEmpty() || bytes.size > MAX_GEMINI_VISION_BYTES) return "" to ""
-        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
         val prompt = buildString {
             when {
                 isSticker -> append("Read this WhatsApp sticker in 1 short line: mention character/emoji expression, mood, and any embedded Bangla/English text.")
-                isStory -> append("Briefly describe this WhatsApp Story image in 1-2 short Bangla/English lines (key subject, mood, and any readable text).")
-                else -> append("Briefly describe this WhatsApp image in 1-2 short Bangla/English lines (subject, mood, and any key text/receipt amount).")
+                isStory -> append("Inspect this WhatsApp Story image carefully in 2-3 clear Bangla/English lines: describe EXACTLY what is inside (people, objects, scene/location, meme/quote), transcribe any readable text/caption overlay, and state the mood so a friend can react and reply specifically to what's in the story.")
+                isScreenshot -> append("Inspect this WhatsApp screenshot carefully in 2-4 clear Bangla/English lines: read ALL important visible text, chat/UI context, names, numbers/amounts/receipts, error messages, and explain clearly what the screenshot shows.")
+                else -> append("Inspect this WhatsApp photo/image carefully in 2-4 clear Bangla/English lines: describe what is inside (people/objects/action/scene, mood), and if it contains any text/receipt/screenshot/UI details, read and summarize them accurately.")
             }
             if (caption.isNotBlank()) append(" Caption: $caption")
         }
+        return describeRawImageBytesWithGeminiVision(
+            store = store,
+            slotKeys = slotKeys,
+            imageBytes = bytes,
+            mimeType = mimeType,
+            prompt = prompt,
+            maxOutputTokens = 260
+        )
+    }
+
+    private fun describeRawImageBytesWithGeminiVision(
+        store: BotConfigStore,
+        slotKeys: List<Pair<Int, String>>,
+        imageBytes: ByteArray,
+        mimeType: String,
+        prompt: String,
+        maxOutputTokens: Int = 260
+    ): Pair<String, String> {
+        if (imageBytes.isEmpty() || imageBytes.size > MAX_GEMINI_VISION_BYTES) return "" to ""
+        val b64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
         val payload = JSONObject().apply {
             put("contents", JSONArray().apply {
                 put(JSONObject().apply {
@@ -592,7 +713,7 @@ object MediaAnalyzerEngine {
             })
             put("generationConfig", JSONObject().apply {
                 put("temperature", 0.2)
-                put("maxOutputTokens", 120)
+                put("maxOutputTokens", maxOutputTokens)
             })
         }
 

@@ -590,6 +590,9 @@ class BotConfigStore(context: Context) {
         db.insertArchiveTurn(chatJid, "owner", text, System.currentTimeMillis())
     }
 
+    fun getOwnerStyleSamples(chatJid: String): Pair<List<ChatTurn>, List<ChatTurn>> =
+        db.getOwnerStyleSamples(chatJid)
+
     fun recallOlderTurns(
         chatJid: String,
         incomingText: String,
@@ -1742,6 +1745,78 @@ class BotConfigStore(context: Context) {
                 }
             }
         }.trim()
+    }
+
+    fun importHistoryBatchFromBridge(jsonPayload: String): Pair<Int, Int> {
+        if (jsonPayload.isBlank()) return 0 to 0
+        val obj = try { JSONObject(jsonPayload) } catch (_: Exception) { return 0 to 0 }
+        val contactArr = obj.optJSONArray("contacts")
+        val turnArr = obj.optJSONArray("turns")
+
+        val contacts = ArrayList<SavedContact>(contactArr?.length() ?: 0)
+        val contactNamesByJid = HashMap<String, String>()
+        if (contactArr != null) {
+            for (i in 0 until contactArr.length()) {
+                val cObj = contactArr.optJSONObject(i) ?: continue
+                val jid = resolveCanonicalJidSafe(cObj.optString("jid", "").trim())
+                if (jid.isBlank() || jid.endsWith("@g.us") || jid == "status@broadcast") continue
+                val phone = cObj.optString("phone", "").trim()
+                val rawName = cObj.optString("name", "").trim().ifBlank { cObj.optString("pushName", "").trim() }
+                val pk = normalizePhoneKey(phone.ifBlank { jid })
+                if (pk.isEmpty()) continue
+                val cleanName = rawName.ifBlank { "+$pk" }.take(80)
+                contacts.add(SavedContact(pk, jid, cleanName, System.currentTimeMillis()))
+                if (!cleanName.startsWith("+")) {
+                    contactNamesByJid[jid] = cleanName
+                }
+            }
+        }
+
+        val turns = ArrayList<HistoryTurnInput>(turnArr?.length() ?: 0)
+        val syncedDmJids = LinkedHashSet<String>()
+        if (turnArr != null) {
+            for (i in 0 until turnArr.length()) {
+                val tObj = turnArr.optJSONObject(i) ?: continue
+                val rawJid = tObj.optString("chatJid", "").trim()
+                val chatJid = if (rawJid.endsWith("@g.us")) rawJid else resolveCanonicalJidSafe(rawJid)
+                val role = tObj.optString("role", "user").trim()
+                val text = tObj.optString("text", "").trim()
+                val ts = tObj.optLong("timestampMs", 0L)
+                if (chatJid.isBlank() || text.isEmpty() || chatJid == "status@broadcast") continue
+                turns.add(HistoryTurnInput(chatJid, role, text, ts))
+                if (!chatJid.endsWith("@g.us") && (chatJid.endsWith("@s.whatsapp.net") || chatJid.endsWith("@lid"))) {
+                    syncedDmJids.add(chatJid)
+                }
+            }
+        }
+
+        val res = db.insertHistoryBatch(contacts, turns)
+        if (syncedDmJids.isNotEmpty()) {
+            val s = loadSettings()
+            for (dmJid in syncedDmJids.take(40)) {
+                val lastTurn = turns.lastOrNull { it.chatJid == dmJid } ?: continue
+                val phone = normalizePhoneKey(dmJid)
+                val cName = contactNamesByJid[dmJid]
+                    ?: db.getSavedContacts().firstOrNull { it.phoneKey == phone }?.name
+                    ?: "+$phone"
+                val policy = findContactPolicy(dmJid, phone)
+                try {
+                    ConversationAlgorithmEngine.analyzeAndPersist(
+                        store = this,
+                        settings = s,
+                        chatJid = dmJid,
+                        senderJid = dmJid,
+                        senderPhone = phone,
+                        contactName = cName,
+                        incomingText = lastTurn.text,
+                        policy = policy,
+                        isGroup = false
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return res
     }
 
     companion object {

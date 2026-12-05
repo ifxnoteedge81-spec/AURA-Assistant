@@ -20,7 +20,13 @@ data class ConversationAnalysis(
     val customNickname: String = "",
     val mirrorSource: String = "default_safe",
     val intentTag: String = "general",
-    val topicHint: String = ""
+    val topicHint: String = "",
+    val languageStyle: String = "Bangla/Banglish",
+    val lengthStyle: String = "medium",
+    val burstPattern: String = "single_or_double",
+    val recommendedBubbleCount: Int = 1,
+    val ownerStyleExamples: List<String> = emptyList(),
+    val isFirstTimeUnknown: Boolean = false
 )
 
 object ConversationAlgorithmEngine {
@@ -101,6 +107,117 @@ object ConversationAlgorithmEngine {
         """^(ok|okay|k|kk|hmm+|hm+|ha+|haa+|ji|achha|accha|lol|lmao|haha+|nice|thik ase|ঠিক আছে|হুম+|ওকে|হাহা+|[\s.,!?-]+)$""",
         RegexOption.IGNORE_CASE
     )
+
+    private val BANGLA_UNICODE_REGEX = Regex("""[\u0980-\u09FF]""")
+    private val BANGLISH_WORD_REGEX = Regex(
+        """\b(?:kemon|aso|acho|korcho|korso|koro|tumi|tui|apni|bhai|vai|apu|ki|bol|bolo|hobe|na|nai|ache|ase|accha|achha|valo|bhalo|amake|toke|tomar|kothay|kire|shona|jaan|thak|jabo|khaiso|kheyecho|korbi|bolbi|keno|kn|kisu|kichu)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    data class OwnerStyleMetrics(
+        val languageStyle: String,
+        val lengthStyle: String,
+        val burstPattern: String,
+        val recommendedBubbleCount: Int,
+        val examples: List<String>
+    )
+
+    fun computeOwnerStyleMetrics(
+        chatSamples: List<ChatTurn>,
+        globalSamples: List<ChatTurn>,
+        fallbackText: String = ""
+    ): OwnerStyleMetrics {
+        val cleanFilter: (ChatTurn) -> Boolean = { t ->
+            val s = t.text.trim()
+            s.isNotEmpty() && !(s.startsWith("[") && s.endsWith("]") && s.length < 40)
+        }
+        val chatClean = chatSamples.filter(cleanFilter)
+        val globalClean = globalSamples.filter(cleanFilter)
+        val primary = when {
+            chatClean.size >= 4 -> chatClean
+            chatClean.isNotEmpty() -> (chatClean + globalClean).distinctBy { "${it.timestampMs}|${it.text}" }
+            else -> globalClean
+        }
+
+        val textCorpus = primary.map { it.text.trim() }.filter { it.isNotEmpty() }
+            .ifEmpty { listOf(fallbackText.trim()).filter { it.isNotEmpty() } }
+
+        var banglaCount = 0
+        var banglishCount = 0
+        var englishCount = 0
+        var totalLen = 0
+        for (txt in textCorpus) {
+            totalLen += txt.length
+            val hasBn = BANGLA_UNICODE_REGEX.containsMatchIn(txt)
+            val hasBanglish = BANGLISH_WORD_REGEX.containsMatchIn(txt)
+            when {
+                hasBn && hasBanglish -> { banglaCount++; banglishCount++ }
+                hasBn -> banglaCount++
+                hasBanglish -> banglishCount++
+                txt.any { it in 'a'..'z' || it in 'A'..'Z' } -> englishCount++
+            }
+        }
+        val totalN = max(1, textCorpus.size)
+        val languageStyle = when {
+            banglaCount >= totalN * 0.45 && banglishCount >= totalN * 0.2 -> "Bangla_and_Banglish"
+            banglaCount >= banglishCount && banglaCount >= englishCount && banglaCount > 0 -> "Bangla_Unicode"
+            banglishCount >= englishCount && banglishCount > 0 -> "Banglish_Roman"
+            englishCount > 0 -> "English"
+            else -> "Bangla/Banglish"
+        }
+
+        val avgLen = totalLen / totalN
+        val lengthStyle = when {
+            primary.isEmpty() -> "medium"
+            avgLen < 38 -> "short_punchy"
+            avgLen <= 110 -> "medium"
+            else -> "detailed_long"
+        }
+
+        val sorted = (if (chatClean.size >= 3) chatClean else primary)
+            .filter { it.timestampMs > 0L }
+            .sortedBy { it.timestampMs }
+        var burstPairs = 0
+        for (i in 1 until sorted.size) {
+            val gap = sorted[i].timestampMs - sorted[i - 1].timestampMs
+            if (gap in 1L..90_000L) burstPairs++
+        }
+        val burstRatio = if (sorted.size > 1) burstPairs.toDouble() / (sorted.size - 1) else 0.0
+        val (burstPattern, recommendedBubbles) = when {
+            burstPairs >= 2 || burstRatio >= 0.25 ->
+                "multi_burst_2_4" to (if (avgLen < 55) 3 else 2)
+            lengthStyle == "detailed_long" ->
+                "long_detailed" to 1
+            else ->
+                "short_single" to 1
+        }
+
+        val examples = LinkedHashSet<String>()
+        for (t in chatClean.asReversed()) {
+            val clean = t.text.replace(Regex("""\s+"""), " ").trim()
+            if (clean.length >= 2 && !NOISE_ONLY_REGEX.matches(clean)) {
+                examples.add(clean.take(140))
+            }
+            if (examples.size >= 6) break
+        }
+        if (examples.size < 4) {
+            for (t in globalClean.asReversed()) {
+                val clean = t.text.replace(Regex("""\s+"""), " ").trim()
+                if (clean.length >= 2 && !NOISE_ONLY_REGEX.matches(clean)) {
+                    examples.add(clean.take(140))
+                }
+                if (examples.size >= 6) break
+            }
+        }
+
+        return OwnerStyleMetrics(
+            languageStyle = languageStyle,
+            lengthStyle = lengthStyle,
+            burstPattern = burstPattern,
+            recommendedBubbleCount = recommendedBubbles,
+            examples = examples.toList()
+        )
+    }
 
     fun extractPetNameChain(text: String): String {
         if (text.isBlank()) return ""
@@ -401,6 +518,14 @@ object ConversationAlgorithmEngine {
             )
         }
 
+        val (chatOwnerSamples, globalOwnerSamples) = store.getOwnerStyleSamples(canonChat)
+        val ownerStyle = computeOwnerStyleMetrics(chatOwnerSamples, globalOwnerSamples, incomingText)
+        val hasPriorInteraction = ownerTurns.isNotEmpty() ||
+            historyTurns.any { it.role == "assistant" } ||
+            userTurns.size > 1 ||
+            (existingProfile != null && existingProfile.msgCount > 0)
+        val isFirstTimeUnknown = !hasPriorInteraction
+
         return ConversationAnalysis(
             phoneKey = phoneKey,
             category = resolvedCategory,
@@ -419,7 +544,13 @@ object ConversationAlgorithmEngine {
             customNickname = detectedPetName,
             mirrorSource = mirrorSource,
             intentTag = intentTag,
-            topicHint = topicHint
+            topicHint = topicHint,
+            languageStyle = ownerStyle.languageStyle,
+            lengthStyle = ownerStyle.lengthStyle,
+            burstPattern = ownerStyle.burstPattern,
+            recommendedBubbleCount = ownerStyle.recommendedBubbleCount,
+            ownerStyleExamples = ownerStyle.examples,
+            isFirstTimeUnknown = isFirstTimeUnknown
         )
     }
 

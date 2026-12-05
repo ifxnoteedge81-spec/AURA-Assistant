@@ -15,6 +15,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	waHistorySync "go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -30,6 +31,7 @@ type EventCallback interface {
 	OnProgress(task string, percent int32, etaSeconds int32, detail string)
 	OnIncomingMessage(jsonPayload string)
 	OnOwnerManualMessage(chatJid string, text string)
+	OnHistoryBatch(jsonPayload string)
 	OnLog(level string, msg string)
 }
 
@@ -107,6 +109,18 @@ type groupSummary struct {
 	JID              string `json:"jid"`
 	Name             string `json:"name"`
 	ParticipantCount int    `json:"participantCount"`
+}
+
+type historyTurnPayload struct {
+	ChatJid     string `json:"chatJid"`
+	Role        string `json:"role"`
+	Text        string `json:"text"`
+	TimestampMs int64  `json:"timestampMs"`
+}
+
+type historyBatchPayload struct {
+	Contacts []contactSummary     `json:"contacts"`
+	Turns    []historyTurnPayload `json:"turns"`
 }
 
 var (
@@ -278,7 +292,7 @@ func tryDownloadIncomingMedia(cli *whatsmeow.Client, raw *waE2E.Message, msgID s
 		out.MediaHeight = vid.GetHeight()
 		out.MediaDurationSec = vid.GetSeconds()
 		fileLen = vid.GetFileLength()
-		maxBytes = 16 * 1024 * 1024
+		maxBytes = 20 * 1024 * 1024
 		defExt = ".mp4"
 	} else if doc := msg.GetDocumentMessage(); doc != nil {
 		mimeLower := strings.ToLower(doc.GetMimetype())
@@ -364,8 +378,12 @@ func tryDownloadIncomingMedia(cli *whatsmeow.Client, raw *waE2E.Message, msgID s
 		}
 	}
 	if err != nil || len(bytes) == 0 {
-		if err != nil && !isStory {
-			emitLog("WARN", "Media download failed: "+err.Error())
+		if err != nil {
+			if isStory {
+				emitLog("WARN", "Story media download note: "+err.Error())
+			} else {
+				emitLog("WARN", "Media download failed: "+err.Error())
+			}
 		}
 		return out
 	}
@@ -606,6 +624,246 @@ func lookupContactDisplayName(ctx context.Context, cli *whatsmeow.Client, primar
 	return ""
 }
 
+func emitHistoryBatch(cb EventCallback, contacts []contactSummary, turns []historyTurnPayload) {
+	if cb == nil || (len(contacts) == 0 && len(turns) == 0) {
+		return
+	}
+	payload := historyBatchPayload{
+		Contacts: contacts,
+		Turns:    turns,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	cb.OnHistoryBatch(string(raw))
+}
+
+func syncAllContactsToCallback(cli *whatsmeow.Client, cb EventCallback) {
+	if cli == nil || cli.Store == nil || cli.Store.Contacts == nil || cb == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	all, err := cli.Store.Contacts.GetAllContacts(ctx)
+	if err != nil || len(all) == 0 {
+		return
+	}
+	batch := make([]contactSummary, 0, len(all))
+	for j, info := range all {
+		nonAD := j.ToNonAD()
+		canon := nonAD
+		if nonAD.Server == types.HiddenUserServer && cli.Store.LIDs != nil {
+			if pn, pErr := cli.Store.LIDs.GetPNForLID(ctx, nonAD); pErr == nil && !pn.IsEmpty() {
+				canon = pn.ToNonAD()
+			}
+		}
+		if canon.Server != types.DefaultUserServer && canon.Server != types.HiddenUserServer {
+			continue
+		}
+		bestName := strings.TrimSpace(info.FullName)
+		if bestName == "" {
+			bestName = strings.TrimSpace(info.FirstName)
+		}
+		if bestName == "" {
+			bestName = strings.TrimSpace(info.BusinessName)
+		}
+		if bestName == "" {
+			bestName = strings.TrimSpace(info.PushName)
+		}
+		phone := ""
+		if canon.Server == types.DefaultUserServer {
+			phone = canon.User
+		}
+		batch = append(batch, contactSummary{
+			JID:      canon.String(),
+			Phone:    phone,
+			Name:     bestName,
+			PushName: strings.TrimSpace(info.PushName),
+		})
+		if len(batch) >= 200 {
+			emitHistoryBatch(cb, batch, nil)
+			batch = batch[:0]
+		}
+	}
+	if len(batch) > 0 {
+		emitHistoryBatch(cb, batch, nil)
+	}
+}
+
+func processHistorySyncEvent(cli *whatsmeow.Client, cb EventCallback, evt *events.HistorySync) {
+	if cli == nil || cb == nil || evt == nil || evt.Data == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	var selfID types.JID
+	var selfLID types.JID
+	if cli.Store != nil && cli.Store.ID != nil {
+		selfID = cli.Store.ID.ToNonAD()
+		selfLID = cli.Store.LID.ToNonAD()
+	}
+
+	contacts := make([]contactSummary, 0, 128)
+	turns := make([]historyTurnPayload, 0, 250)
+	seenContactJids := make(map[string]bool)
+
+	addContact := func(jidStr, phone, name, pushName string) {
+		if jidStr == "" || seenContactJids[jidStr] {
+			return
+		}
+		seenContactJids[jidStr] = true
+		contacts = append(contacts, contactSummary{
+			JID:      jidStr,
+			Phone:    phone,
+			Name:     strings.TrimSpace(name),
+			PushName: strings.TrimSpace(pushName),
+		})
+	}
+
+	for _, pn := range evt.Data.GetPushnames() {
+		rawID := strings.TrimSpace(pn.GetID())
+		pName := strings.TrimSpace(pn.GetPushname())
+		if rawID == "" || pName == "" {
+			continue
+		}
+		j, err := types.ParseJID(rawID)
+		if err != nil {
+			continue
+		}
+		canon := resolveCanonicalUserJID(ctx, cli, j, types.EmptyJID, types.EmptyJID)
+		if canon.Server != types.DefaultUserServer && canon.Server != types.HiddenUserServer {
+			continue
+		}
+		phone := ""
+		if canon.Server == types.DefaultUserServer {
+			phone = canon.User
+		}
+		addContact(canon.String(), phone, pName, pName)
+	}
+
+	for _, conv := range evt.Data.GetConversations() {
+		if conv == nil {
+			continue
+		}
+		rawConvID := strings.TrimSpace(conv.GetID())
+		if rawConvID == "" {
+			continue
+		}
+		chatJID, err := types.ParseJID(rawConvID)
+		if err != nil {
+			continue
+		}
+		if chatJID.Server == "newsletter" || (chatJID.Server == "broadcast" && chatJID != types.StatusBroadcastJID) {
+			continue
+		}
+		isGroup := chatJID.Server == types.GroupServer
+		isStory := chatJID == types.StatusBroadcastJID
+		if isStory {
+			continue
+		}
+
+		canonChat := chatJID.ToNonAD()
+		if !isGroup {
+			canonChat = resolveCanonicalUserJID(ctx, cli, chatJID, types.EmptyJID, types.EmptyJID)
+		}
+		isSelf := !isGroup && !selfID.IsEmpty() && (canonChat.User == selfID.User || (!selfLID.IsEmpty() && canonChat.User == selfLID.User))
+		if isSelf {
+			continue
+		}
+
+		if !isGroup && (canonChat.Server == types.DefaultUserServer || canonChat.Server == types.HiddenUserServer) {
+			convName := strings.TrimSpace(conv.GetDisplayName())
+			if convName == "" {
+				convName = strings.TrimSpace(conv.GetName())
+			}
+			if convName == "" {
+				convName = lookupContactDisplayName(ctx, cli, canonChat, chatJID)
+			}
+			phone := ""
+			if canonChat.Server == types.DefaultUserServer {
+				phone = canonChat.User
+			}
+			addContact(canonChat.String(), phone, convName, convName)
+		}
+
+		targetChatStr := canonChat.String()
+		for _, hMsg := range conv.GetMessages() {
+			if hMsg == nil || hMsg.GetMessage() == nil {
+				continue
+			}
+			parsed, pErr := cli.ParseWebMessage(chatJID, hMsg.GetMessage())
+			if pErr != nil || parsed == nil || parsed.Message == nil {
+				continue
+			}
+			text, matchedURL, mediaKind, _, _ := extractTextAndMedia(parsed.Message)
+			if mediaKind == "reaction" {
+				continue
+			}
+			cleanText := strings.TrimSpace(text)
+			if matchedURL != "" && !strings.Contains(cleanText, matchedURL) {
+				cleanText = strings.TrimSpace(cleanText + " " + matchedURL)
+			}
+			if cleanText == "" {
+				switch mediaKind {
+				case "image":
+					cleanText = "[Photo]"
+				case "video", "gif":
+					cleanText = "[Video]"
+				case "audio":
+					cleanText = "[Voice Note]"
+				case "sticker":
+					cleanText = "[Sticker]"
+				case "document":
+					cleanText = "[Document]"
+				}
+			}
+			if cleanText == "" {
+				continue
+			}
+			role := "user"
+			if parsed.Info.IsFromMe {
+				role = "owner"
+			} else if isGroup {
+				sName := strings.TrimSpace(parsed.Info.PushName)
+				if sName == "" {
+					resolvedS := resolveSenderPhoneJID(ctx, cli, parsed.Info)
+					sName = lookupContactDisplayName(ctx, cli, resolvedS, parsed.Info.Sender)
+					if sName == "" && resolvedS.User != "" {
+						sName = "+" + resolvedS.User
+					}
+				}
+				if sName != "" {
+					cleanText = sName + ": " + cleanText
+				}
+			}
+			tsMs := parsed.Info.Timestamp.UnixMilli()
+			if tsMs <= 0 {
+				tsMs = time.Now().UnixMilli()
+			}
+			turns = append(turns, historyTurnPayload{
+				ChatJid:     targetChatStr,
+				Role:        role,
+				Text:        cleanText,
+				TimestampMs: tsMs,
+			})
+			if len(turns) >= 220 {
+				emitHistoryBatch(cb, contacts, turns)
+				contacts = contacts[:0]
+				turns = turns[:0]
+			}
+		}
+	}
+
+	if len(contacts) > 0 || len(turns) > 0 {
+		emitHistoryBatch(cb, contacts, turns)
+	}
+	if evt.Data.GetSyncType() != waHistorySync.HistorySync_PUSH_NAME {
+		emitLog("INFO", fmt.Sprintf("WhatsApp HistorySync (%s) processed into local DB.", evt.Data.GetSyncType().String()))
+	}
+}
+
 func handleWhatsAppEvent(rawEvt any) {
 	mu.Lock()
 	cli := client
@@ -624,6 +882,9 @@ func handleWhatsAppEvent(rawEvt any) {
 		emitProgress("connected", 100, 0, "WhatsApp Connected & Listening")
 		emitStatus("connected")
 		emitLog("INFO", "WhatsApp linked and connected online.")
+		go syncAllContactsToCallback(cli, cb)
+	case *events.HistorySync:
+		go processHistorySyncEvent(cli, cb, evt)
 	case *events.Disconnected:
 		emitStatus("disconnected")
 		emitLog("INFO", "WhatsApp socket disconnected; auto-reconnecting if paired.")
@@ -706,8 +967,25 @@ func handleWhatsAppEvent(rawEvt any) {
 
 		trimmedText := strings.TrimSpace(text)
 		if evt.Info.IsFromMe && !isSelfChat {
-			if !isStory && trimmedText != "" && !strings.HasPrefix(trimmedText, ".") {
-				cb.OnOwnerManualMessage(canonicalChat.String(), text)
+			if !isStory && !strings.HasPrefix(trimmedText, ".") {
+				ownerCapture := text
+				if trimmedText == "" {
+					switch mediaKind {
+					case "image":
+						ownerCapture = "[Photo]"
+					case "video", "gif":
+						ownerCapture = "[Video]"
+					case "audio":
+						ownerCapture = "[Voice Note]"
+					case "sticker":
+						ownerCapture = "[Sticker]"
+					case "document":
+						ownerCapture = "[Document]"
+					}
+				}
+				if strings.TrimSpace(ownerCapture) != "" {
+					cb.OnOwnerManualMessage(canonicalChat.String(), ownerCapture)
+				}
 				return
 			}
 			if isStory || !strings.HasPrefix(trimmedText, ".") {

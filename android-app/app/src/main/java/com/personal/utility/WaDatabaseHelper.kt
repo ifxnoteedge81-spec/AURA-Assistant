@@ -155,6 +155,13 @@ data class AgentTaskRecord(
     val notifiedOwner: Boolean
 )
 
+data class HistoryTurnInput(
+    val chatJid: String,
+    val role: String,
+    val text: String,
+    val timestampMs: Long
+)
+
 data class DbStats(
     val totalArchiveTurns: Int,
     val profileCount: Int,
@@ -544,8 +551,8 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             "owner" -> "owner"
             else -> "user"
         }
-        val bucketMin = timestampMs / 60_000L
-        val dedupe = "${chatJid}|$cleanRole|${clean.take(160)}|$bucketMin"
+        val bucketSec = timestampMs / 2_000L
+        val dedupe = "${chatJid}|$cleanRole|${clean.take(160)}|$bucketSec"
         val db = writableDatabase
         val cv = ContentValues().apply {
             put("chat_jid", chatJid)
@@ -1918,6 +1925,99 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             "status = 'running' AND (LOWER(target_name) LIKE ? OR LOWER(target_phone) LIKE ? OR LOWER(title) LIKE ?)",
             arrayOf(like, like, like)
         )
+    }
+
+    fun insertHistoryBatch(
+        contacts: List<SavedContact>,
+        turns: List<HistoryTurnInput>
+    ): Pair<Int, Int> = synchronized(dbLock) {
+        if (contacts.isEmpty() && turns.isEmpty()) return@synchronized 0 to 0
+        val db = writableDatabase
+        var contactsInserted = 0
+        var turnsInserted = 0
+        db.beginTransaction()
+        try {
+            val now = System.currentTimeMillis()
+            for (c in contacts) {
+                if (c.phoneKey.isBlank() || c.jid.isBlank()) continue
+                val existing = db.rawQuery(
+                    "SELECT name, last_seen_ms FROM saved_contacts WHERE phone_key = ? LIMIT 1",
+                    arrayOf(c.phoneKey)
+                ).use { cur ->
+                    if (cur.moveToFirst()) (cur.getString(0) ?: "") to cur.getLong(1) else null
+                }
+                val cleanName = c.name.trim()
+                val chosenName = when {
+                    cleanName.isNotBlank() && cleanName != "Friend" && !cleanName.startsWith("+") -> cleanName
+                    existing != null && existing.first.isNotBlank() && !existing.first.startsWith("+") -> existing.first
+                    cleanName.isNotBlank() -> cleanName
+                    else -> "+${c.phoneKey}"
+                }
+                val cv = ContentValues().apply {
+                    put("phone_key", c.phoneKey)
+                    put("jid", c.jid)
+                    put("name", chosenName.take(80))
+                    put("last_seen_ms", maxOf(now, existing?.second ?: 0L))
+                }
+                db.insertWithOnConflict("saved_contacts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                if (existing == null) contactsInserted++
+            }
+            for (t in turns) {
+                val clean = t.text.trim().take(2000)
+                if (t.chatJid.isBlank() || clean.isEmpty()) continue
+                val cleanRole = when (t.role) {
+                    "assistant" -> "assistant"
+                    "owner" -> "owner"
+                    else -> "user"
+                }
+                val ts = if (t.timestampMs > 0L) t.timestampMs else now
+                val bucketSec = ts / 2_000L
+                val dedupe = "${t.chatJid}|$cleanRole|${clean.take(160)}|$bucketSec"
+                val cv = ContentValues().apply {
+                    put("chat_jid", t.chatJid)
+                    put("role", cleanRole)
+                    put("text", clean)
+                    put("timestamp_ms", ts)
+                    put("dedupe_key", dedupe)
+                }
+                val rowId = db.insertWithOnConflict("chat_archive", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+                if (rowId != -1L) turnsInserted++
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        contactsInserted to turnsInserted
+    }
+
+    fun getOwnerStyleSamples(
+        chatJid: String,
+        maxChatTurns: Int = 45,
+        maxGlobalTurns: Int = 60
+    ): Pair<List<ChatTurn>, List<ChatTurn>> = synchronized(dbLock) {
+        val chatList = ArrayList<ChatTurn>()
+        if (chatJid.isNotBlank()) {
+            readableDatabase.rawQuery(
+                "SELECT role, text, timestamp_ms FROM chat_archive WHERE chat_jid = ? AND role = 'owner' ORDER BY timestamp_ms DESC, id DESC LIMIT ?",
+                arrayOf(chatJid, maxChatTurns.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    chatList.add(ChatTurn(c.getString(0), c.getString(1), c.getLong(2)))
+                }
+            }
+            chatList.reverse()
+        }
+        val globalList = ArrayList<ChatTurn>()
+        readableDatabase.rawQuery(
+            "SELECT role, text, timestamp_ms FROM chat_archive WHERE role = 'owner' AND chat_jid != 'SELF_COPILOT' ORDER BY timestamp_ms DESC, id DESC LIMIT ?",
+            arrayOf(maxGlobalTurns.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                globalList.add(ChatTurn(c.getString(0), c.getString(1), c.getLong(2)))
+            }
+        }
+        globalList.reverse()
+        chatList to globalList
     }
 
     companion object {

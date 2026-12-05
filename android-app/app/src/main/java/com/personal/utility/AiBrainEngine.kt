@@ -29,7 +29,8 @@ data class TimeLapseInfo(
 data class DmAiResult(
     val replyText: String,
     val reactionEmoji: String,
-    val providerUsed: String
+    val providerUsed: String,
+    val replyMessages: List<String> = emptyList()
 )
 
 data class GroupAiResult(
@@ -37,7 +38,8 @@ data class GroupAiResult(
     val replyText: String,
     val reactionEmoji: String,
     val shouldQuote: Boolean,
-    val providerUsed: String
+    val providerUsed: String,
+    val replyMessages: List<String> = emptyList()
 )
 
 object AiBrainEngine {
@@ -861,13 +863,26 @@ $recentChat
 
         val prevAssistant = turns.filter { it.role == "assistant" || it.role == "owner" }.takeLast(5).map { it.text }
         val timeLapse = buildTimeLapse(turns)
-        val hasMemory = turns.isNotEmpty()
+        val isFirstTimeUnknown = analysis?.isFirstTimeUnknown ?: turns.isEmpty()
 
-        val identityRule = if (hasMemory) {
-            "IDENTITY & MEMORY VERIFICATION: You ALREADY KNOW \"$contactName\" from the recent messages below. Reply with full continuity."
+        val identityRule = if (!isFirstTimeUnknown) {
+            "100% OWNER CLONE IDENTITY RULE: You ARE \"${settings.ownerName}\" chatting directly in first person with \"$contactName\". NEVER say you are a bot or AI. Continue seamlessly with full memory and match ${settings.ownerName}'s exact texting style."
         } else {
-            "IDENTITY & MEMORY VERIFICATION: \"$contactName\" is a first-time/unrecognized contact in memory. Do NOT invent fake past chats; greet warmly as ${settings.ownerName}'s personal assistant."
+            "FIRST-TIME UNKNOWN CONTACT RULE: \"$contactName\" has NO prior chat history in memory yet. On this FIRST reply only, clearly introduce who you are (acting for \"${settings.ownerName}\") matching their language, do NOT invent fake past chats, and reply naturally."
         }
+
+        val styleSamplesBlock = buildString {
+            if (analysis != null) {
+                appendLine("OWNER STYLE CLONING PROFILE:")
+                appendLine("- Preferred Language: ${analysis.languageStyle} | Typical Length: ${analysis.lengthStyle} | Burst Pattern: ${analysis.burstPattern} | Suggested Bubbles: ${analysis.recommendedBubbleCount}")
+                if (analysis.ownerStyleExamples.isNotEmpty()) {
+                    appendLine("- Real messages sent by ${settings.ownerName} (mirror this exact vibe, phrasing, script & punctuation):")
+                    analysis.ownerStyleExamples.take(6).forEach { ex ->
+                        appendLine("  * \"$ex\"")
+                    }
+                }
+            }
+        }.trim()
 
         val activeTone = when (policy?.mode) {
             "flirt" -> "flirt"
@@ -904,7 +919,7 @@ $recentChat
         }
 
         val storyHint = if (isStoryReply) {
-            "STORY CONTEXT: The user posted a WhatsApp Story/Status described in the message. React warmly or playfully like a close acquaintance noticing their story."
+            "STORY DEEP VISUAL & CONTENT RULE: The message below describes the ACTUAL video frames, photo details, on-screen text, or spoken audio inside $contactName's WhatsApp Story. React with a fitting emoji in \"reactionEmoji\" AND write a specific reply directly referencing what was seen/heard in the story — NEVER give a vague generic 'nice story' reply."
         } else ""
 
         val skillsDirective = if (matchedSkills.isNotEmpty()) {
@@ -913,12 +928,19 @@ $recentChat
             }
         } else ""
 
+        val bubbleGuidance = if ((analysis?.recommendedBubbleCount ?: 1) >= 2 && !isStoryReply) {
+            "MULTI-MESSAGE BURST RULE: Like ${settings.ownerName}'s real texting habit, when natural, split your response into 2-${minOf(4, (analysis?.recommendedBubbleCount ?: 2) + 1)} short consecutive chat bubbles inside \"replyMessages\" (e.g. [\"হুম দেখলাম\", \"একটু পর কল দিচ্ছি\"]) rather than one stiff paragraph. For a quick 1-line reply, 1 bubble is fine."
+        } else {
+            "Put your message inside \"replyMessages\" as 1 bubble (or 2-3 short sequential bubbles only if a multi-part thought feels genuinely more human)."
+        }
+
         val systemPrompt = listOf(
-            "You are the emotionally expressive, logically sharp, human-like 24/7 WhatsApp Personal Assistant acting for \"${settings.ownerName}\".",
+            "You are acting directly as \"${settings.ownerName}\" on WhatsApp — emotionally expressive, sharp, and 100% natural.",
             "Bio: ${settings.ownerBio}",
             "Boundaries: ${settings.ownerBoundaries}",
             "Tone: ${toneInstruction(activeTone)}",
             identityRule,
+            styleSamplesBlock,
             honorificDirective,
             recalledText,
             skillsDirective,
@@ -928,12 +950,13 @@ $recentChat
             policyDirective,
             storyHint,
             if (prevAssistant.isNotEmpty()) "Previously sent replies (DO NOT repeat):\n" + prevAssistant.joinToString("\n") { "- \"$it\"" } else "",
-            "OUTPUT FORMAT: Return STRICT JSON ONLY (no markdown fences) with keys: {\"replyText\":\"...\",\"reactionEmoji\":\"\" or single emoji like ❤️/😂/👀/🔥/👍 if fitting}",
-            "Write 1-3 natural WhatsApp sentences matching the sender's language (Bangla, Banglish, or English)."
+            bubbleGuidance,
+            "OUTPUT FORMAT: Return STRICT JSON ONLY (no markdown fences): {\"replyText\":\"primary or joined reply\",\"replyMessages\":[\"msg1\",\"msg2\"],\"reactionEmoji\":\"\" or single emoji like ❤️/😂/👀/🔥/👍}",
+            "Match the contact's and owner's language (Bangla, Banglish, or English) naturally. If incoming contains analyzed media/screenshot/video details, respond directly to what is inside that media."
         ).filter { it.isNotBlank() }.joinToString("\n\n")
 
         val historyText = turns.takeLast(14).joinToString("\n") {
-            val who = if (it.role == "user") contactName else "${settings.ownerName}/Assistant"
+            val who = if (it.role == "user") contactName else settings.ownerName
             "$who: ${it.text}"
         }
         val userPrompt = if (historyText.isNotBlank()) {
@@ -953,16 +976,27 @@ $recentChat
         )
         if (rawJson.isNotBlank()) {
             val parsed = parseJsonSafe(rawJson)
-            val reply = parsed?.optString("replyText", "")?.trim().orEmpty()
-            val react = if (settings.reactionsEnabled) sanitizeReaction(parsed?.optString("reactionEmoji", "") ?: "") else ""
+            val fallbackReply = parsed?.optString("replyText", "")?.trim().orEmpty()
             val prevLower = prevAssistant.map { it.lowercase().trim() }.toSet()
-            if (reply.isNotBlank() && reply.lowercase().trim() !in prevLower) {
-                return DmAiResult(replyText = reply, reactionEmoji = react, providerUsed = provider)
+            val bubbles = extractReplyBubbles(parsed, fallbackReply, maxBubbles = 4)
+                .filter { it.lowercase().trim() !in prevLower }
+            val joinedReply = bubbles.joinToString("\n").ifBlank {
+                if (fallbackReply.lowercase().trim() !in prevLower) fallbackReply else ""
+            }
+            val react = if (settings.reactionsEnabled) sanitizeReaction(parsed?.optString("reactionEmoji", "") ?: "") else ""
+            if (joinedReply.isNotBlank()) {
+                val finalBubbles = if (bubbles.isNotEmpty()) bubbles else listOf(joinedReply)
+                return DmAiResult(
+                    replyText = joinedReply,
+                    reactionEmoji = react,
+                    providerUsed = provider,
+                    replyMessages = finalBubbles
+                )
             }
         }
 
         // Strict Bot-Read-Only: NEVER generate or send offline/fallback SMS when AI API fails
-        return DmAiResult(replyText = "", reactionEmoji = "", providerUsed = "bot_read_only_api_failed")
+        return DmAiResult(replyText = "", reactionEmoji = "", providerUsed = "bot_read_only_api_failed", replyMessages = emptyList())
     }
 
     fun generateGroupAction(
@@ -979,7 +1013,8 @@ $recentChat
         memberHonorific: String = "",
         matchedSkills: List<SkillRecord> = emptyList(),
         dynamicDirectives: String = "",
-        store: BotConfigStore? = null
+        store: BotConfigStore? = null,
+        groupJid: String = ""
     ): GroupAiResult {
         if (settings.zeroTokenMode) {
             return GroupAiResult("silent", "", "", false, "bot_read_only_paused")
@@ -1011,9 +1046,21 @@ $recentChat
             "APPLIED SKILLS:\n" + matchedSkills.joinToString("\n") { "[${it.skillName}] ${it.content.take(900)}" }
         } else ""
 
+        val ownerGroupStyleBlock = if (store != null) {
+            val (grpSamples, globalSamples) = store.getOwnerStyleSamples(groupJid)
+            val metrics = ConversationAlgorithmEngine.computeOwnerStyleMetrics(grpSamples, globalSamples, incomingText)
+            buildString {
+                appendLine("OWNER GROUP STYLE CLONING: Language=${metrics.languageStyle} | Length=${metrics.lengthStyle} | Burst=${metrics.burstPattern}")
+                if (metrics.examples.isNotEmpty()) {
+                    appendLine("Recent owner samples to mirror: " + metrics.examples.take(4).joinToString(" | ") { "\"$it\"" })
+                }
+            }.trim()
+        } else ""
+
         val systemPrompt = listOf(
             "CRITICAL IDENTITY CLONE RULE: You are NOT an AI and NOT a bot! You ARE \"$ownerLabel\", chatting directly in first person inside WhatsApp group \"$groupName\".",
             "NEVER say \"স্যার\", \"বট\", or \"অ্যাসিস্ট্যান্ট\". Act 100% like a sharp Bangladeshi person in the group.",
+            ownerGroupStyleBlock,
             "Address \"$senderName\" individually and logically when appropriate${if (memberHonorific.isNotBlank()) " using natural Bengali honorific \"$memberHonorific\" when fitting" else ""} so each group member feels directly answered.",
             if (effectiveGroupRule.isNotBlank()) "OWNER CUSTOM GROUP RULE (MUST OBEY):\n$effectiveGroupRule" else "",
             dynamicDirectives,
@@ -1021,10 +1068,11 @@ $recentChat
             "STRICT LOGIC & CONTINUITY RULES:\n${settings.strictLogicRules}",
             "Tone: ${toneInstruction(effectiveTone)}",
             "Mode: $mode. ${if (isDirectlyAddressed) "You were directly @mentioned/quoted—DO NOT choose silent." else if (!canTextReply) "Cooldown active—pick ONLY react or silent." else "Respond naturally and logically to \"$senderName\" (avoid staying silent unless it's spam/noise)."}",
-            "Keep replies natural and punchy (1-3 lines), Bangla/Banglish matching the sender.",
+            "Keep replies natural and punchy matching $ownerLabel's style (Bangla/Banglish/English). When natural, split into 1-3 short bubbles in \"replyMessages\".",
+            "If the message contains analyzed image/screenshot/video/voice/sticker details, react directly to what is inside that media.",
             "BD Time: ${timeLapse.bdTimeLabel} | ${timeLapse.guidance}",
             if (prevReplies.isNotEmpty()) "Do NOT repeat:\n" + prevReplies.joinToString("\n") { "- \"$it\"" } else "",
-            "OUTPUT FORMAT: Return STRICT JSON ONLY: {\"action\":\"reply|react|reply_and_react|silent\",\"replyText\":\"...\",\"reactionEmoji\":\"😂/🔥/💀/❤️/😏/👀/👏/👍 or empty\",\"shouldQuote\":true|false}"
+            "OUTPUT FORMAT: Return STRICT JSON ONLY: {\"action\":\"reply|react|reply_and_react|silent\",\"replyText\":\"...\",\"replyMessages\":[\"...\"],\"reactionEmoji\":\"😂/🔥/💀/❤️/😏/👀/👏/👍 or empty\",\"shouldQuote\":true|false}"
         ).filter { it.isNotBlank() }.joinToString("\n\n")
 
         val historyText = turns.takeLast(14).joinToString("\n") {
@@ -1047,7 +1095,9 @@ $recentChat
             if (parsed != null) {
                 var action = parsed.optString("action", "silent").lowercase().trim()
                 if (action !in setOf("reply", "react", "reply_and_react", "silent")) action = "silent"
-                val replyText = parsed.optString("replyText", "").trim()
+                val rawReplyText = parsed.optString("replyText", "").trim()
+                val bubbles = extractReplyBubbles(parsed, rawReplyText, maxBubbles = 3)
+                val replyText = bubbles.joinToString("\n").ifBlank { rawReplyText }
                 val react = if (settings.reactionsEnabled) sanitizeReaction(parsed.optString("reactionEmoji", "")) else ""
                 val quote = parsed.optBoolean("shouldQuote", isDirectlyAddressed)
                 if (!canTextReply && !isDirectlyAddressed && (action == "reply" || action == "reply_and_react")) {
@@ -1056,12 +1106,16 @@ $recentChat
                 if ((action == "reply" || action == "reply_and_react") && replyText.isBlank()) {
                     action = if (react.isNotEmpty()) "react" else "silent"
                 }
+                val finalBubbles = if (action == "reply" || action == "reply_and_react") {
+                    if (bubbles.isNotEmpty()) bubbles else if (replyText.isNotBlank()) listOf(replyText) else emptyList()
+                } else emptyList()
                 return GroupAiResult(
                     action = action,
                     replyText = if (action == "reply" || action == "reply_and_react") replyText else "",
                     reactionEmoji = if (action == "react" || action == "reply_and_react") react else "",
                     shouldQuote = quote,
-                    providerUsed = provider
+                    providerUsed = provider,
+                    replyMessages = finalBubbles
                 )
             }
         }
@@ -1212,6 +1266,25 @@ $recentChat
         if (clean in VALID_REACTIONS) return clean
         val first = clean.take(2)
         return if (first.any { Character.getType(it) == Character.SURROGATE.toInt() }) first else ""
+    }
+
+    private fun extractReplyBubbles(parsed: JSONObject?, fallbackText: String, maxBubbles: Int = 4): List<String> {
+        val out = ArrayList<String>()
+        val arr = parsed?.optJSONArray("replyMessages")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "").trim()
+                if (item.isNotBlank() && out.lastOrNull() != item) {
+                    out.add(item)
+                }
+                if (out.size >= maxBubbles) break
+            }
+        }
+        if (out.isEmpty()) {
+            val clean = fallbackText.trim()
+            if (clean.isNotBlank()) out.add(clean)
+        }
+        return out
     }
 
     private fun parseJsonSafe(raw: String): JSONObject? {
