@@ -1645,7 +1645,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:checked="true"
-                android:text="Smart Hybrid Self-Chat &amp; Complex Task Auto-API (Saves Tokens)"
+                android:text="AI-First Self-Chat Gateway (AI #1 Primary · Bot Separated)"
                 android:textColor="#34D399"
                 android:textSize="12sp" />
 

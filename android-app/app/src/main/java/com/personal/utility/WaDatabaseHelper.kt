@@ -1089,38 +1089,202 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    fun findChatJidsByPhoneKey(phoneKey: String): List<String> = synchronized(dbLock) {
+        val cleanKey = phoneKey.filter { it.isDigit() }
+        if (cleanKey.length < 7) return@synchronized emptyList()
+        val tail = if (cleanKey.length >= 10) cleanKey.takeLast(10) else cleanKey
+        val out = LinkedHashSet<String>()
+        readableDatabase.rawQuery(
+            "SELECT DISTINCT chat_jid FROM chat_archive WHERE chat_jid LIKE ? AND chat_jid NOT LIKE '%@g.us' AND chat_jid != 'status@broadcast' LIMIT 12",
+            arrayOf("%$tail%")
+        ).use { c ->
+            while (c.moveToNext()) {
+                val j = c.getString(0)?.trim().orEmpty()
+                if (j.isNotBlank()) out.add(j)
+            }
+        }
+        readableDatabase.rawQuery(
+            "SELECT chat_jid FROM contact_profiles WHERE phone_key = ? LIMIT 4",
+            arrayOf(tail)
+        ).use { c ->
+            while (c.moveToNext()) {
+                val j = c.getString(0)?.trim().orEmpty()
+                if (j.isNotBlank()) out.add(j)
+            }
+        }
+        readableDatabase.rawQuery(
+            "SELECT jid FROM saved_contacts WHERE phone_key = ? LIMIT 4",
+            arrayOf(tail)
+        ).use { c ->
+            while (c.moveToNext()) {
+                val j = c.getString(0)?.trim().orEmpty()
+                if (j.isNotBlank()) out.add(j)
+            }
+        }
+        out.toList()
+    }
+
+    fun getVaultItemsForContact(
+        chatJids: List<String>,
+        senderName: String,
+        phoneKey: String,
+        limit: Int = 10
+    ): List<VaultItemRecord> = synchronized(dbLock) {
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        val cleanJids = chatJids.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        for (j in cleanJids) {
+            clauses.add("chat_jid = ?")
+            args.add(j)
+        }
+        val tail = phoneKey.filter { it.isDigit() }.let { if (it.length >= 10) it.takeLast(10) else it }
+        if (tail.length >= 8) {
+            clauses.add("chat_jid LIKE ?")
+            args.add("%$tail%")
+        }
+        val cleanName = senderName.trim()
+        if (cleanName.length >= 2 && !cleanName.startsWith("+") && cleanName != "Friend") {
+            clauses.add("LOWER(sender_name) = ?")
+            args.add(cleanName.lowercase())
+        }
+        if (clauses.isEmpty()) return@synchronized emptyList()
+        args.add(limit.toString())
+        val sql = """
+            SELECT id, chat_jid, sender_name, item_type, original_name, vault_path,
+                   mime_type, summary_text, extracted_text, is_self_chat, created_at_ms
+            FROM vault_items
+            WHERE ${clauses.joinToString(" OR ")}
+            ORDER BY created_at_ms DESC, id DESC LIMIT ?
+        """.trimIndent()
+        val list = ArrayList<VaultItemRecord>()
+        readableDatabase.rawQuery(sql, args.toTypedArray()).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    VaultItemRecord(
+                        id = c.getLong(0),
+                        chatJid = c.getString(1),
+                        senderName = c.getString(2),
+                        itemType = c.getString(3),
+                        originalName = c.getString(4),
+                        vaultPath = c.getString(5),
+                        mimeType = c.getString(6),
+                        summaryText = c.getString(7),
+                        extractedText = c.getString(8),
+                        isSelfChat = c.getInt(9) != 0,
+                        createdAtMs = c.getLong(10)
+                    )
+                )
+            }
+        }
+        list
+    }
+
+    fun getInboxNotesForContact(
+        chatJids: List<String>,
+        contactName: String,
+        phoneKey: String,
+        limit: Int = 8
+    ): List<InboxNoteRecord> = synchronized(dbLock) {
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        for (j in chatJids.map { it.trim() }.filter { it.isNotBlank() }.distinct()) {
+            clauses.add("contact_jid = ?")
+            args.add(j)
+        }
+        val tail = phoneKey.filter { it.isDigit() }.let { if (it.length >= 10) it.takeLast(10) else it }
+        if (tail.length >= 8) {
+            clauses.add("contact_jid LIKE ?")
+            args.add("%$tail%")
+        }
+        val cleanName = contactName.trim()
+        if (cleanName.length >= 2 && !cleanName.startsWith("+") && cleanName != "Friend") {
+            clauses.add("LOWER(contact_name) = ?")
+            args.add(cleanName.lowercase())
+        }
+        if (clauses.isEmpty()) return@synchronized emptyList()
+        args.add(limit.toString())
+        val sql = """
+            SELECT id, contact_jid, contact_name, summary, urgency, resolved, created_at_ms
+            FROM inbox_notes
+            WHERE (${clauses.joinToString(" OR ")})
+            ORDER BY created_at_ms DESC LIMIT ?
+        """.trimIndent()
+        val list = ArrayList<InboxNoteRecord>()
+        readableDatabase.rawQuery(sql, args.toTypedArray()).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    InboxNoteRecord(
+                        id = c.getLong(0),
+                        contactJid = c.getString(1),
+                        contactName = c.getString(2),
+                        summary = c.getString(3),
+                        urgency = c.getString(4),
+                        resolved = c.getInt(5) != 0,
+                        createdAtMs = c.getLong(6)
+                    )
+                )
+            }
+        }
+        list
+    }
+
     fun searchChatArchive(query: String, chatJidFilter: String = "", limit: Int = 20): List<Pair<String, ChatTurn>> = synchronized(dbLock) {
         val cleanQ = query.trim().lowercase()
         val list = ArrayList<Pair<String, ChatTurn>>()
-        val sql: String
-        val args: Array<String>
-        if (cleanQ.isBlank()) {
-            if (chatJidFilter.isNotBlank()) {
-                sql = "SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE chat_jid = ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?"
-                args = arrayOf(chatJidFilter, limit.toString())
-            } else {
-                sql = "SELECT chat_jid, role, text, timestamp_ms FROM chat_archive ORDER BY timestamp_ms DESC, id DESC LIMIT ?"
-                args = arrayOf(limit.toString())
-            }
-        } else {
-            val like = "%$cleanQ%"
-            if (chatJidFilter.isNotBlank()) {
-                sql = "SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE chat_jid = ? AND LOWER(text) LIKE ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?"
-                args = arrayOf(chatJidFilter, like, limit.toString())
-            } else {
-                sql = "SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE LOWER(text) LIKE ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?"
-                args = arrayOf(like, limit.toString())
+        fun runQuery(sql: String, args: Array<String>) {
+            readableDatabase.rawQuery(sql, args).use { c ->
+                while (c.moveToNext()) {
+                    list.add(
+                        c.getString(0) to ChatTurn(
+                            role = c.getString(1),
+                            text = c.getString(2),
+                            timestampMs = c.getLong(3)
+                        )
+                    )
+                }
             }
         }
-        readableDatabase.rawQuery(sql, args).use { c ->
-            while (c.moveToNext()) {
-                list.add(
-                    c.getString(0) to ChatTurn(
-                        role = c.getString(1),
-                        text = c.getString(2),
-                        timestampMs = c.getLong(3)
+        if (cleanQ.isBlank()) {
+            if (chatJidFilter.isNotBlank()) {
+                runQuery("SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE chat_jid = ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?", arrayOf(chatJidFilter, limit.toString()))
+            } else {
+                runQuery("SELECT chat_jid, role, text, timestamp_ms FROM chat_archive ORDER BY timestamp_ms DESC, id DESC LIMIT ?", arrayOf(limit.toString()))
+            }
+            return@synchronized list
+        }
+
+        val like = "%$cleanQ%"
+        if (chatJidFilter.isNotBlank()) {
+            runQuery("SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE chat_jid = ? AND LOWER(text) LIKE ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?", arrayOf(chatJidFilter, like, limit.toString()))
+        } else {
+            runQuery("SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE LOWER(text) LIKE ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?", arrayOf(like, limit.toString()))
+        }
+
+        if (list.isEmpty() && cleanQ.contains(' ')) {
+            val skipTokens = setOf(
+                "হিস্ট্রি", "চেক", "করে", "বলো", "বলে", "দাও", "দেখাও", "আমার", "তার", "সাথে", "ভিতরে", "ভিতরের",
+                "এসএমএস", "মেসেজ", "কথা", "হয়েছে", "হয়েছে", "নাম্বার", "নাম্বারে", "নম্বর", "কী", "হয়", "হয়", "কে",
+                "history", "check", "tell", "show", "what", "who", "with", "this", "that", "number", "messages", "chat"
+            )
+            val tokens = cleanQ.split(Regex("""[\s,.!?;:'"()\[\]{}।]+"""))
+                .map { it.trim() }
+                .filter { it.length >= 3 && it !in skipTokens }
+                .distinct()
+                .take(5)
+            if (tokens.isNotEmpty()) {
+                val orClause = tokens.joinToString(" OR ") { "LOWER(text) LIKE ?" }
+                val tokenArgs = tokens.map { "%$it%" }
+                if (chatJidFilter.isNotBlank()) {
+                    runQuery(
+                        "SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE chat_jid = ? AND ($orClause) ORDER BY timestamp_ms DESC, id DESC LIMIT ?",
+                        (listOf(chatJidFilter) + tokenArgs + listOf(limit.toString())).toTypedArray()
                     )
-                )
+                } else {
+                    runQuery(
+                        "SELECT chat_jid, role, text, timestamp_ms FROM chat_archive WHERE ($orClause) ORDER BY timestamp_ms DESC, id DESC LIMIT ?",
+                        (tokenArgs + listOf(limit.toString())).toTypedArray()
+                    )
+                }
             }
         }
         list

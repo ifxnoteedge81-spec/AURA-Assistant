@@ -53,6 +53,20 @@ data class ApiSlotHealth(
     val latencyMs: Long
 )
 
+data class ContactHistoryInspection(
+    val queryLabel: String,
+    val resolvedName: String,
+    val phoneKey: String,
+    val primaryJid: String,
+    val matchedJids: List<String>,
+    val profile: ContactRelationshipProfile?,
+    val policy: ContactPolicy?,
+    val turns: List<ChatTurn>,
+    val totalArchiveCount: Int,
+    val vaultItems: List<VaultItemRecord>,
+    val inboxNotes: List<InboxNoteRecord>
+)
+
 data class BotSettings(
     val masterEnabled: Boolean = true,
     val phoneNumber: String = "",
@@ -1309,6 +1323,127 @@ class BotConfigStore(context: Context) {
 
     fun searchChatArchive(query: String, chatJidFilter: String = "", limit: Int = 20): List<Pair<String, ChatTurn>> =
         db.searchChatArchive(query, chatJidFilter, limit)
+
+    fun inspectContactHistoryAndRelationship(queryOrSentence: String, turnLimit: Int = 40): ContactHistoryInspection? {
+        val raw = queryOrSentence.trim()
+        if (raw.isEmpty()) return null
+
+        val banglaDigits = mapOf('০' to '0', '১' to '1', '২' to '2', '৩' to '3', '৪' to '4', '৫' to '5', '৬' to '6', '৭' to '7', '৮' to '8', '৯' to '9')
+        val ascii = buildString(raw.length) { for (ch in raw) append(banglaDigits[ch] ?: ch) }
+        val extractedPhones = Regex("""(?:\+?880|880|0)?1[3-9]\d{8}|\+?\d{10,15}""").findAll(ascii)
+            .map { normalizePhoneKey(it.value) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+
+        val firstPhoneKey = extractedPhones.firstOrNull().orEmpty()
+        var savedMatch: SavedContact? = if (firstPhoneKey.isNotEmpty()) findContactByNameOrPhone(firstPhoneKey) else null
+        if (savedMatch == null) {
+            savedMatch = findContactByNameOrPhone(raw)
+        }
+        if (savedMatch == null) {
+            val stop = setOf(
+                "হিস্ট্রি", "চেক", "করে", "বলো", "বলে", "দাও", "দেখাও", "আমার", "তার", "সাথে", "ভিতরে", "ভিতরের",
+                "এসএমএস", "মেসেজ", "কথা", "হয়েছে", "হয়েছে", "নাম্বার", "নাম্বারে", "নম্বর", "নম্বরে", "কী", "হয়", "হয়",
+                "কে", "সে", "ও", "ওর", "সম্পর্ক", "প্রোফাইল", "ইনবক্স", "ইনবক্সে", "পড়", "পড়ো", "রিড",
+                "history", "check", "tell", "show", "read", "who", "what", "relationship", "profile", "number", "sms", "chat"
+            )
+            val words = ascii.lowercase().split(Regex("""[\s,.!?;:'"()\[\]{}।]+"""))
+                .map { it.replace(Regex("""(?:ের|কে|র|তে|য়ে|য়ে)$"""), "").trim() }
+                .filter { it.length >= 3 && it !in stop }
+            for (w in words) {
+                val found = findContactByNameOrPhone(w)
+                if (found != null) {
+                    savedMatch = found
+                    break
+                }
+            }
+        }
+
+        val allProfiles = db.getAllContactProfiles(200)
+        var profile = when {
+            firstPhoneKey.isNotEmpty() -> db.getContactProfile(firstPhoneKey)
+            savedMatch != null -> db.getContactProfile(savedMatch.phoneKey)
+            else -> allProfiles.firstOrNull { p ->
+                val pn = p.contactName.trim().lowercase()
+                pn.length >= 3 && (raw.lowercase().contains(pn) || banglaToPhoneticSkeleton(pn) == banglaToPhoneticSkeleton(raw))
+            }
+        }
+
+        val finalPhoneKey = firstPhoneKey
+            .ifBlank { savedMatch?.phoneKey.orEmpty() }
+            .ifBlank { profile?.phoneKey.orEmpty() }
+        if (finalPhoneKey.isBlank() && savedMatch == null && profile == null) return null
+
+        if (profile == null && finalPhoneKey.isNotBlank()) {
+            profile = db.getContactProfile(finalPhoneKey)
+        }
+
+        val candidateJids = LinkedHashSet<String>()
+        savedMatch?.jid?.takeIf { it.isNotBlank() }?.let { candidateJids.add(it) }
+        profile?.chatJid?.takeIf { it.isNotBlank() }?.let { candidateJids.add(it) }
+        if (finalPhoneKey.isNotBlank()) {
+            val fullDial = if (finalPhoneKey.length == 10 && !finalPhoneKey.startsWith("0")) "880$finalPhoneKey" else finalPhoneKey
+            val directJid = "$fullDial@s.whatsapp.net"
+            candidateJids.add(directJid)
+            val resolved = resolveCanonicalJidSafe(directJid)
+            if (resolved.isNotBlank()) candidateJids.add(resolved)
+            for (j in db.findChatJidsByPhoneKey(finalPhoneKey)) {
+                candidateJids.add(j)
+            }
+        }
+
+        val matchedJids = candidateJids.filter { it.isNotBlank() && !it.endsWith("@g.us") && it != "status@broadcast" }.distinct()
+        val dedupTurns = LinkedHashMap<String, ChatTurn>()
+        var totalArchiveCount = 0
+        for (jid in matchedJids) {
+            totalArchiveCount += db.getArchiveCount(jid)
+            for (t in db.getTurnsForChat(jid, turnLimit)) {
+                val tk = "${t.role}|${t.text}|${t.timestampMs / 60_000L}"
+                if (!dedupTurns.containsKey(tk)) {
+                    dedupTurns[tk] = t
+                }
+            }
+        }
+        val sortedTurns = dedupTurns.values.sortedBy { it.timestampMs }.takeLast(turnLimit)
+        val primaryJid = matchedJids.firstOrNull().orEmpty()
+        val resolvedName = listOfNotNull(
+            savedMatch?.name?.takeIf { it.isNotBlank() && !it.startsWith("+") && it != "Friend" },
+            profile?.contactName?.takeIf { it.isNotBlank() && !it.startsWith("+") && it != "Friend" },
+            savedMatch?.name,
+            profile?.contactName
+        ).firstOrNull().orEmpty().ifBlank { if (finalPhoneKey.isNotBlank()) "+$finalPhoneKey" else primaryJid.substringBefore('@') }
+
+        val policy = findContactPolicy(primaryJid, finalPhoneKey)
+        val vaultItems = db.getVaultItemsForContact(matchedJids, resolvedName, finalPhoneKey, 10)
+        val inboxNotes = db.getInboxNotesForContact(matchedJids, resolvedName, finalPhoneKey, 8)
+
+        return ContactHistoryInspection(
+            queryLabel = raw,
+            resolvedName = resolvedName,
+            phoneKey = finalPhoneKey,
+            primaryJid = primaryJid,
+            matchedJids = matchedJids,
+            profile = profile,
+            policy = policy,
+            turns = sortedTurns,
+            totalArchiveCount = totalArchiveCount,
+            vaultItems = vaultItems,
+            inboxNotes = inboxNotes
+        )
+    }
+
+    fun describeRelationshipCategoryBn(category: String): String = when (category.lowercase().trim()) {
+        "official" -> "অফিসিয়াল / স্যার-বস পর্যায়ের সম্পর্ক"
+        "client_business" -> "ক্লায়েন্ট / কাজ বা ব্যবসার পরিচিত"
+        "flirt" -> "ঘনিষ্ঠ / রোমান্টিক বা ফ্লার্টিং সম্পর্ক"
+        "sister_apu" -> "সম্মানিত বড় বোন / আপু সম্পর্ক"
+        "sister_bon" -> "স্নেহের ছোট বোন সম্পর্ক"
+        "peer_tui" -> "খুব কাছের বা সমবয়সী বন্ধু (তুই সম্পর্ক)"
+        "debate_logic" -> "যুক্তিতর্ক / বিতর্কধর্মী আলোচনা"
+        "public_friendly" -> "পরিচিত বন্ধু / স্বাভাবিক আন্তরিক সম্পর্ক"
+        else -> category.ifBlank { "অনির্ধারিত (যথেষ্ট মেসেজ জমা হয়নি)" }
+    }
 
     companion object {
         private val BD_ZONE: ZoneId = ZoneId.of("Asia/Dhaka")
