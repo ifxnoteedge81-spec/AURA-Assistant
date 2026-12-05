@@ -248,7 +248,7 @@ object SelfChatCopilot {
     private fun isSystemReadOrListClause(lower: String): Boolean {
         val hasActionWrite = Regex("""(?:সেভ\s*কর|ডিলিট\s*কর|ডিলেট\s*কর|রিমুভ\s*কর|মুছে\s*ফেল|পাঠাও|পাঠিয়ে\s*দাও|পাঠিয়ে\s*দাও|নক\s*দাও|নক\s*দে|যোগ\s*কর|যুক্ত\s*কর|অ্যাড\s*কর|চালু\s*কর|বন্ধ\s*কর|অন\s*কর|অফ\s*কর|\bsave\b|\bdelete\b|\bremove\b|\bsend\b|\badd\b)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
         if (hasActionWrite) return false
-        val hasSystemTopic = Regex("""(?:স্কিল|skills?|কন্টাক্ট|contacts?|লগ|logs?|পারমিশন|permissions?|ইনস্ট্রাকশন|ইন্সট্রাকশন|instructions?|রুল|rules?|নিয়ম|নিয়ম|শিডিউল|schedules?|ভল্ট|vault|এপিআই|apikeys?|প্রোফাইল|profiles?|পলিসি|policies|নোট|notes?|গ্রুপ|groups?|স্ট্যাটাস|status|সিস্টেম)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+        val hasSystemTopic = Regex("""(?:স্কিল|skills?|কন্টাক্ট|contacts?|লগ|logs?|পারমিশন|permissions?|ইনস্ট্রাকশন|ইন্সট্রাকশন|instructions?|রুল|rules?|নিয়ম|নিয়ম|শিডিউল|schedules?|ভল্ট|vault|এপিআই|apikeys?|প্রোফাইল|profiles?|পলিসি|policies|নোট|notes?|গ্রুপ|groups?|স্ট্যাটাস|status|চ্যানেল|channels?|রিয়েল\s*টাইম|রিয়েল\s*টাইম|realtime|লাইভ\s*ফিড|সিস্টেম)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
         val hasReadCue = Regex("""(?:লিস্ট|তালিকা|সব|যত|কয়টি|কতগুলো|দেখাও|দাও|আছে|কি\s*কি|কী\s*কী|পড়|পড়ো|রিড|চেক|list|show|all|read|check|get|give|what)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
         return hasSystemTopic && hasReadCue
     }
@@ -646,6 +646,8 @@ object SelfChatCopilot {
                 appendLine("• Auto-Reply (DM): *${if (settings.autoReplyEnabled) "ON" else "OFF"}* | Cooldown: *${settings.dmCooldownSec}s*")
                 appendLine("• Group AI: *${if (settings.groupAiEnabled) "ON" else "OFF"}* (${settings.groupAiMode})")
                 appendLine("• Reactions: *${if (settings.reactionsEnabled) "ON" else "OFF"}* | Story Auto: *${if (settings.storyAutoEnabled) "ON" else "OFF"}* (Saved: *$storyCount*)")
+                appendLine("• Real-Time Read (4 Streams): *${if (settings.realtimeReadEnabled) "ON ✅ (DM · Group · Story · Channel)" else "OFF"}* | Live Alert: *${if (settings.realtimeDigestSelfChat) "ON" else "OFF"}*")
+                appendLine("• Live Feed Indexed: *${dbStats.realtimeEventCount}* events | Subscribed Channels: *${dbStats.channelCount}*")
                 appendLine("• Anti-Link (Global): *${if (settings.antiLinkEnabled) "ON (${settings.antiLinkAction})" else "OFF"}*")
                 appendLine("• Anti-Sticker (Global): *${if (settings.antiStickerEnabled) "ON (${settings.antiStickerAction})" else "OFF"}*")
                 appendLine("• Strict Admin Mod: *${if (settings.strictAdminModeration) "ON" else "OFF"}*")
@@ -715,6 +717,7 @@ object SelfChatCopilot {
                 appendLine("• Absorbed Skills: *${st.enabledSkillCount}/${st.skillCount}* active (0-token matching)")
                 appendLine("• Dialect Dictionary: *${st.dialectCount}* regional entries")
                 appendLine("• Voice Reader: *$voiceStatus* | Voice Sample: *$sampleTag*")
+                appendLine("• Real-Time Read Engine: *${if (settings.realtimeReadEnabled) "ON" else "OFF"}* | Feed Events: *${st.realtimeEventCount}* | Channels: *${st.channelCount}*")
                 appendLine("• Recent Stories Tracked: *${st.storyCount}* (write *stories* to review & reply)")
                 appendLine("• Saved Contacts: *${st.savedContactCount}* | Policies: *${st.policyCount}*")
                 append("• Unread Urgent Notes: *${st.unresolvedNoteCount}* (write *notes* to view)")
@@ -906,6 +909,18 @@ object SelfChatCopilot {
             return formatStoriesDigest(store.getRecentStories(20, 36), settings)
         }
 
+        // 3d. Real-Time 4-Stream Read Feed & WhatsApp Channels (exact shortcuts ONLY in Layer 0)
+        Regex("""^(?:realtime|real[\s-]?time|live[\s-]?feed|feed|রিয়েল\s*টাইম|রিয়েল\s*টাইম|লাইভ\s*ফিড)(?:\s+(all|dm|group|story|channel))?$""", RegexOption.IGNORE_CASE).find(lower)?.let { m ->
+            val filter = m.groupValues[1].trim()
+            return buildRealtimeFeedReport(store, filter, "")
+        }
+        if (Regex("""^(?:channels?|channel\s*list|চ্যানেল|চ্যানেল\s*লিস্ট)$""", RegexOption.IGNORE_CASE).matches(lower)) {
+            return buildChannelsReport(store)
+        }
+        if (Regex("""^(?:sync\s*channels?|syncchannels?|চ্যানেল\s*সিঙ্ক)$""", RegexOption.IGNORE_CASE).matches(lower)) {
+            return syncChannelsFromBridgeAndReport(store)
+        }
+
         // 4. Direct AI Question (.ai <question> / ai <question>)
         Regex("""^(?:ai|gemini)\s+(.+)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(cleanText)?.let { m ->
             val q = m.groupValues[1].trim()
@@ -1081,6 +1096,22 @@ object SelfChatCopilot {
                 val updated = settings.copy(skillsEnabled = false); store.saveSettings(updated); onSettingsChanged(updated)
                 return "🛑 *Absorbed Skills Routing* turned OFF."
             }
+            Regex("""^(?:realtimeread|realtime|real[\s-]?time|রিয়েল\s*টাইম|রিয়েল\s*টাইম)\s*(?:on|enable|অন|চালু)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                val updated = settings.copy(realtimeReadEnabled = true); store.saveSettings(updated); onSettingsChanged(updated)
+                return "✅ *Real-Time Read Engine* চালু হয়েছে (এখন DM, Story, Group ও Channel সরাসরি রিয়েল-টাইমে পড়ে AI-কে ফিড করবে)!"
+            }
+            Regex("""^(?:realtimeread|realtime|real[\s-]?time|রিয়েল\s*টাইম|রিয়েল\s*টাইম)\s*(?:off|disable|অফ|বন্ধ)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                val updated = settings.copy(realtimeReadEnabled = false); store.saveSettings(updated); onSettingsChanged(updated)
+                return "🛑 *Real-Time Read Engine* বন্ধ করা হয়েছে।"
+            }
+            Regex("""^(?:realtimealert|realtime[\s-]?alert|লাইভ\s*অ্যালার্ট)\s*(?:on|enable|অন|চালু)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                val updated = settings.copy(realtimeReadEnabled = true, realtimeDigestSelfChat = true); store.saveSettings(updated); onSettingsChanged(updated)
+                return "🔔 *Real-Time Live Self-Chat Alert* চালু হয়েছে (নতুন DM, Group, Story বা Channel পোস্ট এলেই সেলফ-চ্যাটে তাৎক্ষণিক অ্যালার্ট পাবেন)!"
+            }
+            Regex("""^(?:realtimealert|realtime[\s-]?alert|লাইভ\s*অ্যালার্ট)\s*(?:off|disable|অফ|বন্ধ)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                val updated = settings.copy(realtimeDigestSelfChat = false); store.saveSettings(updated); onSettingsChanged(updated)
+                return "🔕 *Live Self-Chat Alert* বন্ধ হয়েছে (নীরব রিয়েল-টাইম রিডিং ও AI অ্যাক্সেস যথারীতি চালু আছে)।"
+            }
             Regex("""^(?:zerotoken|zero[\s-]?token|জিরো\s*টোকেন)\s*(?:on|enable|অন|চালু)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
                 val updated = settings.copy(zeroTokenMode = true); store.saveSettings(updated); onSettingsChanged(updated)
                 return "⏸️ *AI API Paused (Bot Group/Settings/Read Only · Zero Fallback)!*\n• বট এখন শুধু গ্রুপ মডারেশন, সেটিংস ও নীরব রিডিং চালু রাখবে—AI চালু না করা পর্যন্ত কোনো উত্তর/ফলব্যাক বানাবে না।"
@@ -1201,6 +1232,8 @@ object SelfChatCopilot {
             }
             val logsSummary = WhatsAppBotService.getLogsSnapshot().lines().take(15).joinToString(" || ")
             val contactsPermSummary = context?.let { ContactManager.getPermissionStatusSummary(it) } ?: "unknown"
+            val realtimeFeedSummary = store.buildRealtimeFeedSummaryForAi(cleanText, 24)
+            val channelsSummary = store.buildChannelsSummaryForAi(25)
 
             WhatsAppBotService.appendLog("Gateway L1 -> AI Engine: ${cleanText.take(55)}")
             val plan = AiBrainEngine.converseAndPlanInSelfChat(
@@ -1223,6 +1256,8 @@ object SelfChatCopilot {
                 targetedContactContext = targetedContactContext,
                 targetedChannelAudit = targetedChannelAudit,
                 activeAgentTasksSummary = activeAgentTasksSummary,
+                realtimeFeedSummary = realtimeFeedSummary,
+                channelsSummary = channelsSummary,
                 store = store
             )
             if (plan != null) {
@@ -1252,6 +1287,8 @@ object SelfChatCopilot {
             val activeDirectives = store.buildDynamicAgentDirectivesForChat("SELF_COPILOT", "", "")
             val directPrompt = buildString {
                 appendLine("Owner message in Self-Chat: $cleanText")
+                if (realtimeFeedSummary != "none") appendLine("Live Real-Time Feed (DM/Group/Story/Channel):\n$realtimeFeedSummary")
+                if (channelsSummary != "none") appendLine("Subscribed Channels: $channelsSummary")
                 if (targetedContactContext != "none") appendLine("Contact Context: $targetedContactContext")
                 if (targetedChannelAudit != "none") appendLine("Channel Audit: $targetedChannelAudit")
                 append("Answer honestly and helpfully in Bengali following any standing custom instructions.")
@@ -1782,6 +1819,8 @@ object SelfChatCopilot {
             "skillsenabled", "skills" -> saveAndNotify(cur.copy(skillsEnabled = boolVal), "skillsEnabled")
             "voicereadenabled", "voiceread" -> saveAndNotify(cur.copy(voiceReadEnabled = boolVal), "voiceReadEnabled")
             "voicereplyenabled", "voicereply" -> saveAndNotify(cur.copy(voiceReplyEnabled = boolVal), "voiceReplyEnabled")
+            "realtimereadenabled", "realtimeread", "realtime" -> saveAndNotify(cur.copy(realtimeReadEnabled = boolVal), "realtimeReadEnabled")
+            "realtimedigestselfchat", "realtimealert", "realtimeselfalert" -> saveAndNotify(cur.copy(realtimeDigestSelfChat = boolVal), "realtimeDigestSelfChat")
             "zerotokenmode", "zerotoken" -> saveAndNotify(cur.copy(zeroTokenMode = boolVal), "zeroTokenMode")
             "smarthybridagent", "smarthybrid", "hybridagent" -> saveAndNotify(cur.copy(smartHybridAgent = boolVal), "smartHybridAgent")
             "selfchatenabled", "selfchat" -> saveAndNotify(cur.copy(selfChatEnabled = boolVal), "selfChatEnabled")
@@ -2000,6 +2039,17 @@ object SelfChatCopilot {
                     } else if (replyText.isBlank()) {
                         results.add("⚠️ এই নাম্বার বা নামের কোনো চ্যাট হিস্ট্রি বা প্রোফাইল এখনো SQLite ডাটাবেসে পাওয়া যায়নি।")
                     }
+                }
+                "list_realtime" -> {
+                    val srcType = a.optString("sourceType", "").trim()
+                    val q = a.optString("query", "").trim()
+                    results.add(buildRealtimeFeedReport(store, srcType, q))
+                }
+                "list_channels" -> {
+                    results.add(buildChannelsReport(store))
+                }
+                "sync_channels" -> {
+                    results.add(syncChannelsFromBridgeAndReport(store))
                 }
                 "list_skills" -> {
                     results.add(buildSkillsReport(store))
@@ -2535,6 +2585,8 @@ object SelfChatCopilot {
                         "skills" -> cur.copy(skillsEnabled = on)
                         "voiceread" -> cur.copy(voiceReadEnabled = on)
                         "voicereply" -> cur.copy(voiceReplyEnabled = on)
+                        "realtimeread", "realtime" -> cur.copy(realtimeReadEnabled = on)
+                        "realtimealert" -> cur.copy(realtimeDigestSelfChat = on)
                         "zerotoken" -> cur.copy(zeroTokenMode = on)
                         "smarthybrid" -> cur.copy(smartHybridAgent = on)
                         else -> cur
@@ -2686,6 +2738,93 @@ object SelfChatCopilot {
         }
     }
 
+    private fun buildRealtimeFeedReport(store: BotConfigStore, sourceType: String, query: String): String {
+        val cleanType = sourceType.trim().lowercase().let { if (it == "all") "" else it }
+        val events = if (query.isNotBlank()) {
+            store.searchRealtimeFeed(query, 20)
+        } else {
+            store.getRecentRealtimeEvents(cleanType, 25, 72)
+        }
+        val settings = store.loadSettings()
+        val st = store.getDbStats()
+        WhatsAppBotService.appendLog("Agent Read: Real-Time Feed (${events.size} item(s), filter=${cleanType.ifBlank { "all" }}).")
+        if (events.isEmpty()) {
+            return buildString {
+                appendLine("⚡ *Real-Time Read Feed (DM · Story · Group · Channel)*")
+                appendLine("• ইঞ্জিন স্ট্যাটাস: *${if (settings.realtimeReadEnabled) "ON ✅" else "OFF ⏸️"}* | Live Alert: *${if (settings.realtimeDigestSelfChat) "ON" else "OFF"}*")
+                appendLine("• সাবস্ক্রাইবড চ্যানেল সেভড: *${st.channelCount}* টি")
+                append("📭 এখনো এই ফিল্টারে কোনো রিয়েল-টাইম ইভেন্ট জমা হয়নি। WhatsApp কানেক্টেড থাকলে নতুন DM, Story, Group বা Channel পোস্ট আসা মাত্রই স্বয়ংক্রিয়ভাবে জমা হয়ে AI-তে ফিড হবে।")
+            }
+        }
+        return buildString {
+            appendLine("⚡ *Real-Time 4-Stream Live Feed (${events.size}টি · ${cleanType.ifBlank { "ALL" }.uppercase()}):*")
+            appendLine("• Engine: *${if (settings.realtimeReadEnabled) "ACTIVE ✅" else "PAUSED ⏸️"}* | Channels: *${st.channelCount}* | Total Feed: *${st.realtimeEventCount}*")
+            appendLine()
+            events.take(18).forEachIndexed { idx, ev ->
+                val icon = when (ev.sourceType) {
+                    "dm" -> "💬 DM"
+                    "group" -> "👥 GROUP"
+                    "story" -> "📸 STORY"
+                    "channel" -> "📢 CHANNEL"
+                    else -> "⚡ ${ev.sourceType.uppercase()}"
+                }
+                val title = if (ev.sourceTitle.isNotBlank() && ev.sourceTitle != ev.senderName) {
+                    "${ev.sourceTitle} (${ev.senderName})"
+                } else {
+                    ev.sourceTitle.ifBlank { ev.senderName }
+                }
+                val preview = ev.aiSummary.ifBlank { ev.contentText }.take(150)
+                appendLine("${idx + 1}. *$icon* · *$title* [${ev.mediaKind}] _(${BotConfigStore.formatBdTime(ev.eventAtMs)})_")
+                appendLine("   ↳ $preview")
+            }
+        }.trim()
+    }
+
+    private fun buildChannelsReport(store: BotConfigStore): String {
+        var channels = store.getSavedChannels(40)
+        if (channels.isEmpty() && Wabridge.isConnected()) {
+            try {
+                val json = Wabridge.fetchRecentChannelPostsJSON(5)
+                store.syncChannelsAndPostsFromBridgeJson(json)
+                channels = store.getSavedChannels(40)
+            } catch (_: Exception) {
+            }
+        }
+        val recentPosts = store.getRecentRealtimeEvents("channel", 12, 168)
+        WhatsAppBotService.appendLog("Agent Read: Listed ${channels.size} WhatsApp channel(s), ${recentPosts.size} post(s).")
+        if (channels.isEmpty() && recentPosts.isEmpty()) {
+            return "📢 এখনো কোনো WhatsApp চ্যানেল ডাটাবেসে সিঙ্ক হয়নি।\n• WhatsApp কানেক্টেড অবস্থায় *syncchannels* লিখুন অথবা যেকোনো চ্যানেলে নতুন পোস্ট এলে অটো যুক্ত হবে।"
+        }
+        return buildString {
+            appendLine("📢 *Subscribed WhatsApp Channels (${channels.size}টি):*")
+            channels.take(20).forEachIndexed { idx, ch ->
+                val subs = if (ch.subscriberCount > 0) " · ${ch.subscriberCount} followers" else ""
+                appendLine("${idx + 1}. *${ch.name}*$subs")
+                if (ch.description.isNotBlank()) appendLine("   _${ch.description.take(90)}_")
+            }
+            if (recentPosts.isNotEmpty()) {
+                appendLine("\n📰 *সাম্প্রতিক চ্যানেল পোস্ট (${recentPosts.size}টি):*")
+                recentPosts.take(8).forEach { p ->
+                    appendLine("• *${p.sourceTitle}* [${BotConfigStore.formatBdTime(p.eventAtMs)}]: ${p.aiSummary.ifBlank { p.contentText }.take(120)}")
+                }
+            }
+        }.trim()
+    }
+
+    private fun syncChannelsFromBridgeAndReport(store: BotConfigStore): String {
+        if (!Wabridge.isConnected()) {
+            return "⚠️ WhatsApp কানেক্টেড নেই—চ্যানেল ও পোস্ট সিঙ্ক করা যায়নি।"
+        }
+        return try {
+            val json = Wabridge.fetchRecentChannelPostsJSON(8)
+            val (chCount, postCount) = store.syncChannelsAndPostsFromBridgeJson(json)
+            WhatsAppBotService.appendLog("Channel Sync Complete: $chCount channel(s), $postCount post(s).")
+            "✅ *WhatsApp Channels Sync Complete!*\n• পাওয়া চ্যানেল: *$chCount* টি\n• রিয়েল-টাইম ফিডে যুক্ত পোস্ট: *$postCount* টি\n• দেখতে লিখুন: *channels* অথবা *realtime channel*"
+        } catch (e: Exception) {
+            "⚠️ চ্যানেল সিঙ্ক এরর: ${e.message}"
+        }
+    }
+
     fun buildFullEnglishCommandList(settings: BotSettings, store: BotConfigStore, statusLabel: String): String {
         val st = store.getDbStats()
         return """
@@ -2695,11 +2834,14 @@ Gateway: *${if (settings.zeroTokenMode) "⏸️ AI Paused (Bot Group/Settings/Re
 ${store.buildCompactApiAlert(settings)}
 
 🌟 *0. STRICT ARCHITECTURE (ZERO OFFLINE FALLBACK)*
-• *বট ইঞ্জিন:* শুধু WhatsApp গ্রুপ মডারেশন, অ্যাপ সেটিংস/ভল্ট/শিডিউল এবং ভয়েস-মিডিয়া নীরব রিডিং করে সব সরাসরি AI-কে পাঠায়।
-• *AI ইঞ্জিন:* সেলফ-চ্যাট, DM, গ্রুপ রিপ্লাই, স্টোরি রিপ্লাই, হিস্ট্রি চেক ও কাস্টম ইনস্ট্রাকশন—বাকি সব AI একা সামলায়।
+• *বট ইঞ্জিন:* শুধু WhatsApp গ্রুপ মডারেশন, অ্যাপ সেটিংস/ভল্ট/শিডিউল এবং ৪টি স্ট্রিম (DM, Story, Group, Channel) রিয়েল-টাইম রিডিং করে সব সরাসরি AI-কে পাঠায়।
+• *AI ইঞ্জিন:* সেলফ-চ্যাট, DM, গ্রুপ রিপ্লাই, স্টোরি রিপ্লাই, রিয়েল-টাইম ফিড উত্তর, হিস্ট্রি চেক ও কাস্টম ইনস্ট্রাকশন—বাকি সব AI একা সামলায়।
 • যেকোনো কাস্টম ইনস্ট্রাকশন সেভ করলে সব ভবিষ্যৎ রিপ্লাই ও সেলফ-চ্যাটে তা মেনে চলে।
 
 📌 *1. TECHNICAL SHORTCUTS (Layer 0)*
+• *realtime [dm|group|story|channel]* -> Live 4-stream real-time feed
+• *channels* / *syncchannels* -> Subscribed WhatsApp Channels & recent posts
+• *realtime on|off* | *realtimealert on|off* -> Toggle Real-Time Read & Live Self-Chat alerts
 • *status* / *apikeys* / *stats* / *logs* / *permissions* -> Live bot, API health, system logs & Contacts permissions
 • *skills* / *skill on|off <name>* -> View & manage absorbed SQLite skills
 • *instructions* / *delrule <#id>* / *rule on|off <#id>* -> Custom agent rules & settings
@@ -2716,7 +2858,7 @@ ${store.buildCompactApiAlert(settings)}
 • *.groupinfo* | *.grouprule <rule>* | *.grouppeople <n|all>* | *.groupcooldown <s>*
 • *.antilink delete|warn|kick|off* | *.antisticker delete|warn|kick|off* | *.antibad ...*
 • *.kick* / *.add <phone>* / *.promote* / *.demote* / *.warn* / *.del* / *.tagall* / *.hidetag*
-• *.mute* / *.unmute* / *.lock* / *.unlock* | *(Rules saved: ${st.instructionCount} · Vault: ${st.vaultItemCount})*
+• *.mute* / *.unmute* / *.lock* / *.unlock* | *(Live Reads: ${st.realtimeEventCount} · Channels: ${st.channelCount} · Rules: ${st.instructionCount} · Vault: ${st.vaultItemCount})*
         """.trimIndent()
     }
 }

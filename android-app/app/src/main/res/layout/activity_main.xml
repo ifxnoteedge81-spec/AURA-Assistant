@@ -1148,6 +1148,25 @@
                 android:text="Own-Number Self-Chat Copilot"
                 android:textColor="#E2E8F0" />
 
+            <Switch
+                android:id="@+id/switchRealtimeRead"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:checked="true"
+                android:text="Real-Time Read Engine (DM, Group, Story &amp; Channel)"
+                android:textColor="#38BDF8"
+                android:textStyle="bold" />
+
+            <Switch
+                android:id="@+id/switchRealtimeAlert"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:checked="false"
+                android:text="Live Self-Chat Alerts for New Reads"
+                android:textColor="#E2E8F0" />
+
             <Button
                 android:id="@+id/btnSaveConfig"
                 android:layout_width="match_parent"
@@ -1802,7 +1821,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:fontFamily="monospace"
-                android:text="Rules: 0 | Custom Settings: 0 | Pending Schedules: 0 | Vault Files: 0 | Archive Turns: 0"
+                android:text="Rules: 0 | Schedules: 0 | Vault: 0 | Live Reads: 0 | Channels: 0 | Archive: 0"
                 android:textColor="#CBD5E1"
                 android:textSize="11sp" />
 
@@ -1845,6 +1864,38 @@
                     android:layout_weight="1"
                     android:background="@drawable/bg_3d_btn_secondary"
                     android:text="Vault"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnQuickRealtime"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_primary"
+                    android:text="Live Read Feed"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnQuickChannels"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="WA Channels"
                     android:textAllCaps="false"
                     android:textColor="#FFFFFF"
                     android:textSize="11sp"

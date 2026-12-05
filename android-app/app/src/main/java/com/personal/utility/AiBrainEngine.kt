@@ -674,6 +674,8 @@ object AiBrainEngine {
         targetedContactContext: String = "none",
         targetedChannelAudit: String = "none",
         activeAgentTasksSummary: String = "none",
+        realtimeFeedSummary: String = "none",
+        channelsSummary: String = "none",
         store: BotConfigStore? = null
     ): JSONObject? {
         if (settings.zeroTokenMode) return null
@@ -696,6 +698,8 @@ object AiBrainEngine {
             append("Reactions=${if (settings.reactionsEnabled) "ON" else "OFF"}, ")
             append("VoiceRead=${if (settings.voiceReadEnabled) "ON" else "OFF"}, ")
             append("VoiceReply=${if (settings.voiceReplyEnabled) "ON" else "OFF"}, ")
+            append("RealtimeRead=${if (settings.realtimeReadEnabled) "ON(4_Streams:DM/Group/Story/Channel)" else "OFF"}, ")
+            append("RealtimeSelfAlert=${if (settings.realtimeDigestSelfChat) "ON" else "OFF"}, ")
             append("HumanTyping=${if (settings.humanTypingEnabled) "ON" else "OFF"}, ")
             append("OwnerTakeover=${if (settings.ownerTakeoverEnabled) "${settings.takeoverPauseMin}m" else "OFF"}, ")
             append("StrictAdmin=${if (settings.strictAdminModeration) "ON" else "OFF"}, ")
@@ -767,18 +771,23 @@ YOUR AUTONOMOUS CAPABILITIES:
    - NEVER reply with empty stalling promises like "বস আমি জানাচ্ছি", "স্যার একটু সময় দিন আমি চেক করে জানাচ্ছি", "চেক করছি পরে বলব", or "প্রক্রিয়াধীন আছে" when "actions" is empty or only "reply_only"!
    - If the owner asks you to check something RIGHT NOW (inbox, communication processes, contacts, settings, skills, logs, stories): all data is ALREADY loaded below or available via synchronous actions (`audit_contact_channels`, `inspect_contact_history`, `list_*`). Execute it NOW and report honestly in "replyText" what was found vs NOT found and why!
    - ONLY when the task genuinely requires waiting for a future external event or monitoring over time (e.g. "সে রিপ্লাই দিলে আমাকে জানাও", "মেসেজ দিয়ে দেখো রিপ্লাই আসে কিনা জানাও", "১০ মিনিট ইনবক্স মনিটর করে না পেলে নক দিও", "পরে আবার চেক করে আমাকে নক করো"):
-     -> MUST emit `{"type":"create_agent_task","taskType":"watch_reply|watch_inbox|delayed_check","phone":"...","name":"...","waitMinutes":10,"instruction":"..."}`!
-     -> And in "replyText", tell the owner: (1) এখন পর্যন্ত কী পাওয়া গেছে/পাওয়া যায়নি, (2) ব্যাকগ্রাউন্ড টাস্ক চালু হয়েছে ও আনুমানিক কত মিনিট/সময় চেক করবে (ETA), (3) ফলাফল পাওয়া মাত্রই বা সময় শেষ হলেই সেলফ-চ্যাটে আবার নক করে জানাবে!
+      -> MUST emit `{"type":"create_agent_task","taskType":"watch_reply|watch_inbox|delayed_check","phone":"...","name":"...","waitMinutes":10,"instruction":"..."}`!
+      -> And in "replyText", tell the owner: (1) এখন পর্যন্ত কী পাওয়া গেছে/পাওয়া যায়নি, (2) ব্যাকগ্রাউন্ড টাস্ক চালু হয়েছে ও আনুমানিক কত মিনিট/সময় চেক করবে (ETA), (3) ফলাফল পাওয়া মাত্রই বা সময় শেষ হলেই সেলফ-চ্যাটে আবার নক করে জানাবে!
+   g) REAL-TIME READ ENGINE (DM, GROUP, STORY & WHATSAPP CHANNEL — ZERO DELAY):
+      - `LIVE REAL-TIME FEED (4 STREAMS)` below contains live incoming DMs, Group chats, WhatsApp Stories (with photo/video/voice AI vision/transcript), AND subscribed WhatsApp Channel (`@newsletter`) posts captured in real time — combined with prior SQLite chat history!
+      - When the owner asks "এখন কী কী মেসেজ/স্টোরি/গ্রুপ/চ্যানেল আপডেট আসলো?", "চ্যানেলে কী পোস্ট হলো?", or asks about any recent event across DMs/Groups/Stories/Channels, answer IMMEDIATELY and accurately from `LIVE REAL-TIME FEED` + `TARGETED CONTACT HISTORY`, or emit `list_realtime` / `list_channels` / `sync_channels`!
+      - WhatsApp Channels (`@newsletter`) are strictly READ-ONLY (we read & summarize them for the owner, never send replies to channels).
 
 OUTPUT STRICT JSON ONLY (no markdown fences):
 {
   "actions": [
     {
-      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|delete_contact|inspect_contact_history|audit_contact_channels|create_agent_task|list_agent_tasks|cancel_agent_task|list_skills|list_contacts|list_logs|check_permissions|list_profiles|list_groups|group_member_action|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_limit|set_cooldown|clear_pause|reply_only",
+      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|delete_contact|inspect_contact_history|audit_contact_channels|create_agent_task|list_agent_tasks|cancel_agent_task|list_realtime|list_channels|sync_channels|list_skills|list_contacts|list_logs|check_permissions|list_profiles|list_groups|group_member_action|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_limit|set_cooldown|clear_pause|reply_only",
       "subAction": "add|kick|close|open|lock|unlock (only for group_member_action)",
+      "sourceType": "all|dm|group|story|channel (optional filter for list_realtime)",
       "taskType": "watch_reply|watch_inbox|delayed_check|retry_command (only for create_agent_task)",
       "waitMinutes": 10,
-      "key": "setting key for update_setting (e.g. ownerName, ownerBio, ownerBoundaries, strictLogicRules, assistantTone, groupAiMode, dailyLimit, dmCooldownSec, groupCooldownSec, groupMaxPeople, zeroTokenMode, smartHybridAgent, geminiKey1Enabled, geminiKey2Enabled, geminiKey3Enabled, geminiKey4Enabled, openRouterEnabled, autoReplyEnabled, groupAiEnabled, storyAutoEnabled, reactionsEnabled, voiceReadEnabled, voiceReplyEnabled, humanTypingEnabled, ownerTakeoverEnabled, takeoverPauseMin, antiLinkEnabled, antiLinkAction, antiStickerEnabled, antiStickerAction, strictAdminModeration, skillsEnabled, or a new custom key)",
+      "key": "setting key for update_setting (e.g. ownerName, ownerBio, ownerBoundaries, strictLogicRules, assistantTone, groupAiMode, dailyLimit, dmCooldownSec, groupCooldownSec, groupMaxPeople, zeroTokenMode, smartHybridAgent, realtimeReadEnabled, realtimeDigestSelfChat, geminiKey1Enabled, geminiKey2Enabled, geminiKey3Enabled, geminiKey4Enabled, openRouterEnabled, autoReplyEnabled, groupAiEnabled, storyAutoEnabled, reactionsEnabled, voiceReadEnabled, voiceReplyEnabled, humanTypingEnabled, ownerTakeoverEnabled, takeoverPauseMin, antiLinkEnabled, antiLinkAction, antiStickerEnabled, antiStickerAction, strictAdminModeration, skillsEnabled, or a new custom key)",
       "value": "value string for update_setting / toggle_group_feature / set_tone / set_limit / set_cooldown",
       "description": "short explanation when creating a new custom setting",
       "scope": "global OR contact name/phone OR group name/JID for save_instruction",
@@ -803,7 +812,7 @@ OUTPUT STRICT JSON ONLY (no markdown fences):
       "rule": "ongoing rule or instruction",
       "groupTarget": "group JID or #number or name or 'ALL'",
       "excludeOthers": true,
-      "feature": "master|autoreply|groupai|reactions|story|antilink|antisticker|antibad|typing|takeover|strictadmin|skills|voiceread|voicereply|zerotoken|smarthybrid",
+      "feature": "master|autoreply|groupai|reactions|story|antilink|antisticker|antibad|typing|takeover|strictadmin|skills|voiceread|voicereply|realtimeread|realtimealert|zerotoken|smarthybrid",
       "enabled": true,
       "starter": "opening word e.g. হাই"
     }
@@ -812,6 +821,9 @@ OUTPUT STRICT JSON ONLY (no markdown fences):
 }
 
 CONTACTS_PERMISSION: $contactsPermSummary
+LIVE REAL-TIME FEED (DM / GROUP / STORY / CHANNEL):
+$realtimeFeedSummary
+SUBSCRIBED WHATSAPP CHANNELS: $channelsSummary
 ACTIVE AGENT BACKGROUND TASKS (WAIT/WATCH QUEUE): $activeAgentTasksSummary
 ABSORBED SKILLS: $skillsSummary
 PENDING & RECENT SCHEDULED TASKS: $schedulesSummary

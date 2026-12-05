@@ -465,6 +465,45 @@ class WhatsAppBotService : Service() {
         notifySettingsChanged()
     }
 
+    private fun syncSubscribedChannelsOnce() {
+        try {
+            val json = Wabridge.fetchRecentChannelPostsJSON(6)
+            val (chCount, postCount) = store.syncChannelsAndPostsFromBridgeJson(json)
+            if (chCount > 0 || postCount > 0) {
+                appendLog("Channels Sync: $chCount channel(s), $postCount recent post(s) indexed.")
+                notifySettingsChanged()
+            }
+        } catch (e: Exception) {
+            appendLog("Channels Sync error: ${e.message}")
+        }
+    }
+
+    private fun sendRealtimeSelfAlertIfEnabled(
+        settings: BotSettings,
+        sourceType: String,
+        title: String,
+        mediaKind: String,
+        summary: String
+    ) {
+        if (!settings.realtimeReadEnabled || !settings.realtimeDigestSelfChat || !settings.selfChatEnabled) return
+        val cleanSummary = summary.trim()
+        if (cleanSummary.isBlank()) return
+        val icon = when (sourceType) {
+            "channel" -> "📢"
+            "story" -> "📸"
+            "group" -> "👥"
+            else -> "💬"
+        }
+        val label = when (sourceType) {
+            "channel" -> "Channel"
+            "story" -> "Story"
+            "group" -> "Group"
+            else -> "DM"
+        }
+        val msg = "$icon *[Live Read · $label]* *$title* ($mediaKind):\n_${cleanSummary.take(320)}_"
+        knockOwnerInSelfChat(msg)
+    }
+
     private fun notifyAgentWatchesForIncomingMessage(
         memoryJid: String,
         rawSenderJid: String,
@@ -702,6 +741,9 @@ class WhatsAppBotService : Service() {
             val code = if (status == "connected" || status == "awaiting_pairing" || status == "logged_out") "" else lastPairingCode
             updateStatus(label, code)
             ensureForeground("WaNexus: $label")
+            if (status == "connected") {
+                workerExecutor.execute { syncSubscribedChannelsOnce() }
+            }
         }
 
         override fun onPairingCode(code: String) {
@@ -774,18 +816,23 @@ class WhatsAppBotService : Service() {
             val isSelfChat = data.optBoolean("isSelfChat", false)
             val isStory = data.optBoolean("isStory", false)
             val isGroup = data.optBoolean("isGroup", false)
+            val isChannel = data.optBoolean("isChannel", false)
+            val channelName = data.optString("channelName", "").trim()
             val rawText = data.optString("text", "")
             val mediaKind = data.optString("mediaKind", "text")
             val senderJid = data.optString("senderJid", chatJid)
             val senderPhone = data.optString("senderPhone", "")
             val savedContactName = data.optString("savedContactName", "").trim()
-            val senderName = savedContactName
-                .ifBlank { data.optString("senderName", "").trim() }
-                .ifBlank { senderPhone.ifBlank { "Friend" } }
-            val memoryJid = if (isGroup) chatJid else canonicalChatJid
+            val senderName = when {
+                isChannel -> channelName.ifBlank { chatJid.substringBefore('@') }
+                savedContactName.isNotBlank() -> savedContactName
+                else -> data.optString("senderName", "").trim().ifBlank { senderPhone.ifBlank { "Friend" } }
+            }
+            val memoryJid = if (isGroup || isChannel) chatJid else canonicalChatJid
             var preArchivedText = false
+            val quickSettings = store.loadSettings()
 
-            if (!isFromMe && !isSelfChat && !isStory && mediaKind != "reaction") {
+            if (!isFromMe && !isSelfChat && !isStory && !isChannel && mediaKind != "reaction") {
                 if (!isGroup) {
                     store.recordKnownContact(memoryJid, senderPhone, senderName)
                 } else if (senderPhone.isNotBlank()) {
@@ -795,6 +842,34 @@ class WhatsAppBotService : Service() {
                     val immediateText = if (isGroup) "$senderName: ${rawText.trim()}" else rawText.trim()
                     store.appendTurn(memoryJid, "user", immediateText)
                     preArchivedText = true
+                }
+            }
+
+            if (quickSettings.masterEnabled && quickSettings.realtimeReadEnabled && !isSelfChat && mediaKind != "reaction" && (!isFromMe || isChannel)) {
+                val rtType = when {
+                    isChannel -> "channel"
+                    isStory -> "story"
+                    isGroup -> "group"
+                    else -> "dm"
+                }
+                val rtTitle = when {
+                    isChannel -> channelName.ifBlank { chatJid.substringBefore('@') }
+                    isGroup -> data.optString("groupName", "WhatsApp Group").ifBlank { "WhatsApp Group" }
+                    else -> senderName
+                }
+                if (rawText.isNotBlank() && !rawText.trim().startsWith(".")) {
+                    val rtKey = if (msgId.isNotBlank()) "$rtType|$memoryJid|$msgId" else "$rtType|$memoryJid|${receivedAtMs / 2_000L}"
+                    store.recordRealtimeEvent(
+                        dedupeKey = rtKey,
+                        sourceType = rtType,
+                        chatJid = memoryJid,
+                        sourceTitle = rtTitle,
+                        senderName = senderName,
+                        mediaKind = mediaKind,
+                        contentText = rawText.trim(),
+                        aiSummary = "",
+                        eventAtMs = receivedAtMs
+                    )
                 }
             }
 
@@ -847,6 +922,8 @@ class WhatsAppBotService : Service() {
         val fileName = data.optString("fileName", "")
         val isGroup = data.optBoolean("isGroup", false)
         val isStory = data.optBoolean("isStory", false)
+        val isChannel = data.optBoolean("isChannel", false)
+        val channelName = data.optString("channelName", "").trim().ifBlank { chatJid.substringBefore('@') }
         val isSelfChat = data.optBoolean("isSelfChat", false)
         val isFromMe = data.optBoolean("isFromMe", false)
         val isDirectlyAddressed = data.optBoolean("isDirectlyAddressed", false)
@@ -857,7 +934,19 @@ class WhatsAppBotService : Service() {
         val quotedSenderJid = data.optString("quotedSenderJid", "")
         val quotedText = data.optString("quotedText", "")
         val mentionedJids = parseStringArray(data.optJSONArray("mentionedJids"))
-        val memoryJid = if (isGroup) chatJid else canonicalChatJid
+        val memoryJid = if (isGroup || isChannel) chatJid else canonicalChatJid
+        val rtSourceType = when {
+            isChannel -> "channel"
+            isStory -> "story"
+            isGroup -> "group"
+            else -> "dm"
+        }
+        val rtSourceTitle = when {
+            isChannel -> channelName
+            isGroup -> groupName
+            else -> senderName
+        }
+        val rtDedupeKey = if (msgId.isNotBlank()) "$rtSourceType|$memoryJid|$msgId" else "$rtSourceType|$memoryJid|${receivedAtMs / 2_000L}"
 
         fun archiveIncomingIfNeeded(turnText: String) {
             if (!preArchivedText || mediaKind != "text" || quotedText.isNotBlank()) {
@@ -975,7 +1064,7 @@ class WhatsAppBotService : Service() {
         }
 
         // 1b. Owner '.' commands typed inside any Group or DM (never treat owner's normal chats as bot targets)
-        if (isFromMe) {
+        if (isFromMe && !isChannel) {
             if (rawText.trim().startsWith(".")) {
                 handleDotCommand(
                     rawText = rawText,
@@ -999,6 +1088,83 @@ class WhatsAppBotService : Service() {
 
         // Master Switch Check (Single Engine Guard)
         if (!settings.masterEnabled) return
+
+        // 1c. WhatsApp Channel Real-Time Reader (strictly read-only; never replies/reacts)
+        if (isChannel) {
+            if (!settings.realtimeReadEnabled || mediaKind == "reaction") return
+            store.upsertWhatsappChannel(chatJid, channelName)
+            var channelAnalysisSummary = ""
+            var channelEffectiveBody = listOf(rawText, matchedUrl).filter { it.isNotBlank() }.joinToString(" ").trim()
+            if (mediaKind == "audio" && settings.voiceReadEnabled) {
+                val vr = VoiceEngine.readIncomingVoiceNote(this, store, settings, store.getGeminiKeys(), audioPath, audioMime, audioSeconds, channelName)
+                channelAnalysisSummary = vr.effectivePromptText
+                if (channelEffectiveBody.isBlank()) channelEffectiveBody = vr.transcript.ifBlank { vr.acousticNote }
+            } else if (mediaKind in setOf("image", "video", "gif", "document", "sticker")) {
+                val mr = MediaAnalyzerEngine.analyzeIncomingMedia(
+                    context = this,
+                    store = store,
+                    settings = settings,
+                    geminiKeys = store.getGeminiKeys(),
+                    mediaKind = mediaKind,
+                    mediaPath = mediaPath,
+                    mediaMime = mediaMime,
+                    mediaWidth = mediaWidth,
+                    mediaHeight = mediaHeight,
+                    mediaDurationSec = mediaDurationSec,
+                    fileName = fileName,
+                    caption = rawText,
+                    senderName = channelName,
+                    isStory = false
+                )
+                channelAnalysisSummary = mr.effectivePromptText
+                if (channelEffectiveBody.isBlank()) channelEffectiveBody = mr.summaryTag
+                val vaultedPath = store.saveMediaFileToVault(
+                    mediaPath,
+                    fileName.ifBlank { "channel_${channelName.take(18)}_${mediaKind}_${System.currentTimeMillis()}" }
+                )
+                if (vaultedPath.isNotBlank() || mr.effectivePromptText.isNotBlank()) {
+                    store.insertVaultItem(
+                        VaultItemRecord(
+                            id = 0L,
+                            chatJid = chatJid,
+                            senderName = channelName,
+                            itemType = if (mediaKind == "gif") "video" else mediaKind,
+                            originalName = fileName.ifBlank { "$channelName ($mediaKind)" },
+                            vaultPath = vaultedPath,
+                            mimeType = mediaMime,
+                            summaryText = rawText.ifBlank { mr.summaryTag },
+                            extractedText = mr.effectivePromptText,
+                            isSelfChat = false,
+                            createdAtMs = receivedAtMs
+                        )
+                    )
+                }
+            }
+            if (channelEffectiveBody.isBlank() && channelAnalysisSummary.isBlank()) {
+                channelEffectiveBody = "[Channel $mediaKind post]"
+            }
+            store.recordRealtimeEvent(
+                dedupeKey = rtDedupeKey,
+                sourceType = "channel",
+                chatJid = chatJid,
+                sourceTitle = channelName,
+                senderName = channelName,
+                mediaKind = mediaKind,
+                contentText = channelEffectiveBody,
+                aiSummary = channelAnalysisSummary,
+                eventAtMs = receivedAtMs
+            )
+            appendLog("Channel Real-Time Read ($channelName · $mediaKind): ${(channelAnalysisSummary.ifBlank { channelEffectiveBody }).take(70)}")
+            notifySettingsChanged()
+            sendRealtimeSelfAlertIfEnabled(
+                settings = settings,
+                sourceType = "channel",
+                title = channelName,
+                mediaKind = mediaKind,
+                summary = channelAnalysisSummary.ifBlank { channelEffectiveBody }
+            )
+            return
+        }
 
         // 2. Story Reader & Automation (status@broadcast)
         if (isStory) {
@@ -1134,6 +1300,21 @@ class WhatsAppBotService : Service() {
                 )
             )
             appendLog("Story Read & Saved ($senderName · $mediaKind · $beautyScore/100): ${summaryForFeed.take(65)}")
+            if (settings.realtimeReadEnabled) {
+                store.recordRealtimeEvent(
+                    dedupeKey = rtDedupeKey,
+                    sourceType = "story",
+                    chatJid = storyPeerJid,
+                    sourceTitle = senderName,
+                    senderName = senderName,
+                    mediaKind = mediaKind,
+                    contentText = rawText.ifBlank { summaryForFeed },
+                    aiSummary = summaryForFeed,
+                    eventAtMs = receivedAtMs
+                )
+                notifySettingsChanged()
+                sendRealtimeSelfAlertIfEnabled(settings, "story", senderName, mediaKind, summaryForFeed)
+            }
 
             if (!settings.storyAutoEnabled) return
 
@@ -1385,6 +1566,27 @@ class WhatsAppBotService : Service() {
                 "sticker" -> "[Sticker]"
                 else -> "[Message]"
             }
+        }
+
+        if (settings.realtimeReadEnabled) {
+            store.recordRealtimeEvent(
+                dedupeKey = rtDedupeKey,
+                sourceType = rtSourceType,
+                chatJid = memoryJid,
+                sourceTitle = rtSourceTitle,
+                senderName = senderName,
+                mediaKind = mediaKind,
+                contentText = rawText.ifBlank { effectiveText },
+                aiSummary = if (effectiveText != rawText.trim()) effectiveText else "",
+                eventAtMs = receivedAtMs
+            )
+            sendRealtimeSelfAlertIfEnabled(
+                settings = settings,
+                sourceType = rtSourceType,
+                title = if (isGroup) "$groupName ($senderName)" else senderName,
+                mediaKind = mediaKind,
+                summary = effectiveText
+            )
         }
 
         // Notify any active Agent watch tasks immediately when a DM arrives (before cooldown/mute checks)

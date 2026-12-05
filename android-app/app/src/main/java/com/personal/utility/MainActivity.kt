@@ -150,6 +150,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var switchAntiSticker: Switch
     private lateinit var switchHumanTyping: Switch
     private lateinit var switchSelfChat: Switch
+    private lateinit var switchRealtimeRead: Switch
+    private lateinit var switchRealtimeAlert: Switch
     private lateinit var currentVersionText: TextView
     private lateinit var githubRepoInput: EditText
     private lateinit var speechStatusBadge: TextView
@@ -192,6 +194,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var btnQuickRules: Button
     private lateinit var btnQuickSchedules: Button
     private lateinit var btnQuickVault: Button
+    private lateinit var btnQuickRealtime: Button
+    private lateinit var btnQuickChannels: Button
     private lateinit var btnRefreshDbStats: Button
     private lateinit var logText: TextView
 
@@ -317,6 +321,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         switchAntiSticker = findViewById(R.id.switchAntiSticker)
         switchHumanTyping = findViewById(R.id.switchHumanTyping)
         switchSelfChat = findViewById(R.id.switchSelfChat)
+        switchRealtimeRead = findViewById(R.id.switchRealtimeRead)
+        switchRealtimeAlert = findViewById(R.id.switchRealtimeAlert)
         currentVersionText = findViewById(R.id.currentVersionText)
         githubRepoInput = findViewById(R.id.githubRepoInput)
         speechStatusBadge = findViewById(R.id.speechStatusBadge)
@@ -359,6 +365,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         btnQuickRules = findViewById(R.id.btnQuickRules)
         btnQuickSchedules = findViewById(R.id.btnQuickSchedules)
         btnQuickVault = findViewById(R.id.btnQuickVault)
+        btnQuickRealtime = findViewById(R.id.btnQuickRealtime)
+        btnQuickChannels = findViewById(R.id.btnQuickChannels)
         btnRefreshDbStats = findViewById(R.id.btnRefreshDbStats)
         logText = findViewById(R.id.logText)
     }
@@ -850,6 +858,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         switchAntiSticker.isChecked = s.antiStickerEnabled
         switchHumanTyping.isChecked = s.humanTypingEnabled
         switchSelfChat.isChecked = s.selfChatEnabled
+        switchRealtimeRead.isChecked = s.realtimeReadEnabled
+        switchRealtimeAlert.isChecked = s.realtimeDigestSelfChat
         githubRepoInput.setText(s.githubRepo)
 
         skillRepoUrlInput.setText(s.skillRepoUrl)
@@ -869,7 +879,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
         val dbStats = store.getDbStats()
         skillImportStatusText.text = "Skills: ${dbStats.enabledSkillCount}/${dbStats.skillCount} active | Dialect: ${dbStats.dialectCount} | Chat DB: ${dbStats.totalArchiveTurns}"
-        agentMemoryStatsText.text = "Rules: ${dbStats.instructionCount} | Custom Settings: ${dbStats.customSettingCount} | Pending Schedules: ${dbStats.pendingScheduleCount} | Vault Files: ${dbStats.vaultItemCount} | Archive Turns: ${dbStats.totalArchiveTurns}"
+        agentMemoryStatsText.text = "Rules: ${dbStats.instructionCount} | Schedules: ${dbStats.pendingScheduleCount} | Vault: ${dbStats.vaultItemCount} | Live Reads: ${dbStats.realtimeEventCount} | Channels: ${dbStats.channelCount} | Archive: ${dbStats.totalArchiveTurns}"
         speechStatusBadge.text = store.getSpeechConnectionSummary()
         updateSelfChatBridgeHeader(s)
 
@@ -982,6 +992,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             antiStickerEnabled = switchAntiSticker.isChecked,
             humanTypingEnabled = switchHumanTyping.isChecked,
             selfChatEnabled = switchSelfChat.isChecked,
+            realtimeReadEnabled = switchRealtimeRead.isChecked,
+            realtimeDigestSelfChat = switchRealtimeAlert.isChecked,
             githubRepo = githubRepoInput.text.toString().trim().ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" },
             zeroTokenMode = !switchZeroToken.isChecked,
             smartHybridAgent = switchSmartHybridAgent.isChecked,
@@ -1030,6 +1042,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         btnQuickRules.setOnClickListener { executeSelfChatCommandFromApp("instructions") }
         btnQuickSchedules.setOnClickListener { executeSelfChatCommandFromApp("schedules") }
         btnQuickVault.setOnClickListener { executeSelfChatCommandFromApp("vault") }
+        btnQuickRealtime.setOnClickListener { executeSelfChatCommandFromApp("realtime") }
+        btnQuickChannels.setOnClickListener { executeSelfChatCommandFromApp("channels") }
 
         btnRefreshDbStats.setOnClickListener {
             loadUiFromStore()
@@ -1110,9 +1124,9 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         val immediateSwitches = listOf(
             masterSwitch, switchAutoReply, switchGroupAi, switchReactions,
             switchStoryAuto, switchAntiLink, switchAntiSticker, switchHumanTyping,
-            switchSelfChat, switchOwnerPause, switchZeroToken, switchSmartHybridAgent,
-            switchSkillsEnabled, switchVoiceRead, switchVoiceReply,
-            switchGemini1Enabled, switchGemini2Enabled, switchGemini3Enabled,
+            switchSelfChat, switchRealtimeRead, switchRealtimeAlert, switchOwnerPause,
+            switchZeroToken, switchSmartHybridAgent, switchSkillsEnabled, switchVoiceRead,
+            switchVoiceReply, switchGemini1Enabled, switchGemini2Enabled, switchGemini3Enabled,
             switchGemini4Enabled, switchOpenRouterEnabled
         )
         for (sw in immediateSwitches) {

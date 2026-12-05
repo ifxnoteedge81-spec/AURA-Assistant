@@ -140,7 +140,9 @@ data class BotSettings(
     val voiceSamplePath: String = "",
     val voiceSampleName: String = "",
     val zeroTokenMode: Boolean = false,
-    val smartHybridAgent: Boolean = true
+    val smartHybridAgent: Boolean = true,
+    val realtimeReadEnabled: Boolean = true,
+    val realtimeDigestSelfChat: Boolean = false
 )
 
 class BotConfigStore(context: Context) {
@@ -302,6 +304,12 @@ class BotConfigStore(context: Context) {
                     changed = true
                 }
 
+                if (!prefs.getBoolean("realtime_read_default_v1", false)) {
+                    ed.putBoolean("realtimeReadEnabled", true)
+                    ed.putBoolean("realtime_read_default_v1", true)
+                    changed = true
+                }
+
                 if (changed) ed.apply()
             } catch (_: Exception) {
             }
@@ -384,7 +392,9 @@ class BotConfigStore(context: Context) {
             voiceSamplePath = prefs.getString("voiceSamplePath", "") ?: "",
             voiceSampleName = prefs.getString("voiceSampleName", "") ?: "",
             zeroTokenMode = prefs.getBoolean("zeroTokenMode", false),
-            smartHybridAgent = prefs.getBoolean("smartHybridAgent", true)
+            smartHybridAgent = prefs.getBoolean("smartHybridAgent", true),
+            realtimeReadEnabled = prefs.getBoolean("realtimeReadEnabled", true),
+            realtimeDigestSelfChat = prefs.getBoolean("realtimeDigestSelfChat", false)
         )
     }
 
@@ -463,8 +473,11 @@ class BotConfigStore(context: Context) {
             .putString("voiceSampleName", s.voiceSampleName.trim())
             .putBoolean("zeroTokenMode", s.zeroTokenMode)
             .putBoolean("smartHybridAgent", s.smartHybridAgent)
+            .putBoolean("realtimeReadEnabled", s.realtimeReadEnabled)
+            .putBoolean("realtimeDigestSelfChat", s.realtimeDigestSelfChat)
             .putBoolean("ai_only_mode_migrated_v1", true)
             .putBoolean("ai_connected_gateway_v2", true)
+            .putBoolean("realtime_read_default_v1", true)
             .apply()
     }
 
@@ -713,6 +726,145 @@ class BotConfigStore(context: Context) {
     }
 
     fun getDbStats(): DbStats = db.getDbStats()
+
+    fun recordRealtimeEvent(
+        dedupeKey: String,
+        sourceType: String,
+        chatJid: String,
+        sourceTitle: String,
+        senderName: String,
+        mediaKind: String,
+        contentText: String,
+        aiSummary: String = "",
+        eventAtMs: Long = System.currentTimeMillis()
+    ) {
+        db.insertRealtimeFeed(
+            dedupeKey = dedupeKey,
+            sourceType = sourceType,
+            chatJid = chatJid,
+            sourceTitle = sourceTitle,
+            senderName = senderName,
+            mediaKind = mediaKind,
+            contentText = contentText,
+            aiSummary = aiSummary,
+            eventAtMs = eventAtMs
+        )
+    }
+
+    fun getRecentRealtimeEvents(
+        sourceType: String = "",
+        limit: Int = 35,
+        sinceHours: Int = 72
+    ): List<RealtimeFeedRecord> = db.getRecentRealtimeFeed(sourceType, limit, sinceHours)
+
+    fun searchRealtimeFeed(query: String, limit: Int = 20): List<RealtimeFeedRecord> = db.searchRealtimeFeed(query, limit)
+
+    fun upsertWhatsappChannel(jid: String, name: String, subscriberCount: Int = 0, description: String = "") {
+        db.upsertWhatsappChannel(
+            WhatsappChannelRecord(
+                jid = jid,
+                name = name,
+                subscriberCount = subscriberCount,
+                description = description,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    fun getSavedChannels(limit: Int = 50): List<WhatsappChannelRecord> = db.getWhatsappChannels(limit)
+
+    fun syncChannelsAndPostsFromBridgeJson(rawJson: String): Pair<Int, Int> {
+        if (rawJson.isBlank()) return 0 to 0
+        return try {
+            val root = JSONObject(rawJson)
+            val chArr = root.optJSONArray("channels")
+            val channels = ArrayList<WhatsappChannelRecord>()
+            val now = System.currentTimeMillis()
+            if (chArr != null) {
+                for (i in 0 until chArr.length()) {
+                    val o = chArr.optJSONObject(i) ?: continue
+                    val jid = o.optString("jid", "").trim()
+                    if (jid.isBlank()) continue
+                    channels.add(
+                        WhatsappChannelRecord(
+                            jid = jid,
+                            name = o.optString("name", "").ifBlank { jid.substringBefore('@') },
+                            subscriberCount = o.optInt("subscriberCount", 0),
+                            description = o.optString("description", ""),
+                            updatedAtMs = now
+                        )
+                    )
+                }
+            }
+            if (channels.isNotEmpty()) {
+                db.upsertWhatsappChannels(channels)
+            }
+            val postsArr = root.optJSONArray("posts")
+            var postCount = 0
+            if (postsArr != null) {
+                for (i in 0 until postsArr.length()) {
+                    val p = postsArr.optJSONObject(i) ?: continue
+                    val chJid = p.optString("channelJid", "").trim()
+                    val chName = p.optString("channelName", "").ifBlank { chJid.substringBefore('@') }
+                    val msgId = p.optString("msgId", "").trim()
+                    val text = p.optString("text", "").trim()
+                    val mediaKind = p.optString("mediaKind", "text").trim()
+                    val ts = p.optLong("timestampMs", now)
+                    val views = p.optInt("viewsCount", 0)
+                    if (chJid.isBlank() || text.isBlank()) continue
+                    val key = if (msgId.isNotBlank()) "ch|$chJid|$msgId" else "ch|$chJid|$ts|${text.take(40)}"
+                    val summaryNote = if (views > 0) "Views: $views" else ""
+                    db.insertRealtimeFeed(
+                        dedupeKey = key,
+                        sourceType = "channel",
+                        chatJid = chJid,
+                        sourceTitle = chName,
+                        senderName = chName,
+                        mediaKind = mediaKind,
+                        contentText = text,
+                        aiSummary = summaryNote,
+                        eventAtMs = ts
+                    )
+                    postCount++
+                }
+            }
+            channels.size to postCount
+        } catch (_: Exception) {
+            0 to 0
+        }
+    }
+
+    fun buildRealtimeFeedSummaryForAi(query: String = "", limit: Int = 24): String {
+        val recent = db.getRecentRealtimeFeed("", limit, 72)
+        val hits = if (query.isNotBlank()) db.searchRealtimeFeed(query, 10) else emptyList()
+        val combined = (hits + recent).distinctBy { it.id }.take(28)
+        if (combined.isEmpty()) return "none"
+        return combined.joinToString("\n") { ev ->
+            val tag = when (ev.sourceType) {
+                "dm" -> "DM"
+                "group" -> "GROUP"
+                "story" -> "STORY"
+                "channel" -> "CHANNEL"
+                else -> ev.sourceType.uppercase()
+            }
+            val titlePart = if (ev.sourceTitle.isNotBlank() && ev.sourceTitle != ev.senderName) {
+                "${ev.sourceTitle} / ${ev.senderName}"
+            } else {
+                ev.sourceTitle.ifBlank { ev.senderName }
+            }
+            val body = ev.aiSummary.ifBlank { ev.contentText }.take(170)
+            "[$tag · ${formatBdTime(ev.eventAtMs)}] $titlePart (${ev.mediaKind}): $body"
+        }
+    }
+
+    fun buildChannelsSummaryForAi(limit: Int = 25): String {
+        val channels = db.getWhatsappChannels(limit)
+        if (channels.isEmpty()) return "none"
+        return channels.joinToString("; ") { ch ->
+            val subTag = if (ch.subscriberCount > 0) " (${ch.subscriberCount} followers)" else ""
+            "${ch.name}$subTag [${ch.jid}]"
+        }
+    }
 
     fun upsertSkill(skill: SkillRecord): Boolean = db.upsertSkill(skill)
 

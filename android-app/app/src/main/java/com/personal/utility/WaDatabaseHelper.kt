@@ -155,6 +155,27 @@ data class AgentTaskRecord(
     val notifiedOwner: Boolean
 )
 
+data class RealtimeFeedRecord(
+    val id: Long,
+    val dedupeKey: String,
+    val sourceType: String, // dm, group, story, channel
+    val chatJid: String,
+    val sourceTitle: String,
+    val senderName: String,
+    val mediaKind: String,
+    val contentText: String,
+    val aiSummary: String,
+    val eventAtMs: Long
+)
+
+data class WhatsappChannelRecord(
+    val jid: String,
+    val name: String,
+    val subscriberCount: Int,
+    val description: String,
+    val updatedAtMs: Long
+)
+
 data class HistoryTurnInput(
     val chatJid: String,
     val role: String,
@@ -181,7 +202,9 @@ data class DbStats(
     val customSettingCount: Int = 0,
     val pendingScheduleCount: Int = 0,
     val vaultItemCount: Int = 0,
-    val activeAgentTaskCount: Int = 0
+    val activeAgentTaskCount: Int = 0,
+    val realtimeEventCount: Int = 0,
+    val channelCount: Int = 0
 )
 
 class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
@@ -449,6 +472,36 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status, next_check_at_ms)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS realtime_feed (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dedupe_key TEXT UNIQUE,
+                source_type TEXT NOT NULL,
+                chat_jid TEXT NOT NULL,
+                source_title TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                media_kind TEXT NOT NULL DEFAULT 'text',
+                content_text TEXT NOT NULL,
+                ai_summary TEXT NOT NULL DEFAULT '',
+                event_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_rt_event ON realtime_feed(source_type, event_at_ms)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS whatsapp_channels (
+                jid TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                subscriber_count INTEGER NOT NULL DEFAULT 0,
+                description TEXT NOT NULL DEFAULT '',
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
 
         seedStarterDictionary(db)
         seedStarterSkills(db)
@@ -1732,7 +1785,9 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             customSettingCount = countSql("SELECT COUNT(*) FROM custom_settings"),
             pendingScheduleCount = countSql("SELECT COUNT(*) FROM scheduled_tasks WHERE status = 'pending'"),
             vaultItemCount = countSql("SELECT COUNT(*) FROM vault_items"),
-            activeAgentTaskCount = countSql("SELECT COUNT(*) FROM agent_tasks WHERE status = 'running'")
+            activeAgentTaskCount = countSql("SELECT COUNT(*) FROM agent_tasks WHERE status = 'running'"),
+            realtimeEventCount = countSql("SELECT COUNT(*) FROM realtime_feed"),
+            channelCount = countSql("SELECT COUNT(*) FROM whatsapp_channels")
         )
     }
 
@@ -2020,8 +2075,176 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
         chatList to globalList
     }
 
+    fun insertRealtimeFeed(
+        dedupeKey: String,
+        sourceType: String,
+        chatJid: String,
+        sourceTitle: String,
+        senderName: String,
+        mediaKind: String,
+        contentText: String,
+        aiSummary: String = "",
+        eventAtMs: Long = System.currentTimeMillis()
+    ) = synchronized(dbLock) {
+        val cleanType = sourceType.trim().lowercase().ifBlank { "dm" }
+        val cleanContent = contentText.trim().take(1800)
+        val cleanSummary = aiSummary.trim().take(1000)
+        if (chatJid.isBlank() || (cleanContent.isBlank() && cleanSummary.isBlank())) return@synchronized
+        val ts = if (eventAtMs > 0L) eventAtMs else System.currentTimeMillis()
+        val key = dedupeKey.trim().ifBlank {
+            "$cleanType|$chatJid|${ts / 2_000L}|${cleanContent.take(80)}"
+        }.take(200)
+        val cv = ContentValues().apply {
+            put("dedupe_key", key)
+            put("source_type", cleanType)
+            put("chat_jid", chatJid.trim().take(140))
+            put("source_title", sourceTitle.trim().ifBlank { senderName.trim() }.take(140))
+            put("sender_name", senderName.trim().take(120))
+            put("media_kind", mediaKind.trim().ifBlank { "text" }.take(32))
+            put("content_text", cleanContent)
+            put("ai_summary", cleanSummary)
+            put("event_at_ms", ts)
+        }
+        val db = writableDatabase
+        db.insertWithOnConflict("realtime_feed", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        db.execSQL(
+            "DELETE FROM realtime_feed WHERE id NOT IN (SELECT id FROM realtime_feed ORDER BY event_at_ms DESC, id DESC LIMIT 600)"
+        )
+    }
+
+    private fun readRealtimeCursor(c: android.database.Cursor): RealtimeFeedRecord = RealtimeFeedRecord(
+        id = c.getLong(0),
+        dedupeKey = c.getString(1) ?: "",
+        sourceType = c.getString(2),
+        chatJid = c.getString(3),
+        sourceTitle = c.getString(4),
+        senderName = c.getString(5),
+        mediaKind = c.getString(6),
+        contentText = c.getString(7),
+        aiSummary = c.getString(8),
+        eventAtMs = c.getLong(9)
+    )
+
+    fun getRecentRealtimeFeed(
+        sourceType: String = "",
+        limit: Int = 40,
+        sinceHours: Int = 72
+    ): List<RealtimeFeedRecord> = synchronized(dbLock) {
+        val list = ArrayList<RealtimeFeedRecord>()
+        val cleanType = sourceType.trim().lowercase()
+        val cutoffMs = if (sinceHours > 0) System.currentTimeMillis() - sinceHours.toLong() * 3_600_000L else 0L
+        val sql: String
+        val args: Array<String>
+        if (cleanType.isNotBlank() && cleanType != "all") {
+            sql = """
+                SELECT id, dedupe_key, source_type, chat_jid, source_title, sender_name, media_kind, content_text, ai_summary, event_at_ms
+                FROM realtime_feed
+                WHERE source_type = ? AND event_at_ms >= ?
+                ORDER BY event_at_ms DESC, id DESC LIMIT ?
+            """.trimIndent()
+            args = arrayOf(cleanType, cutoffMs.toString(), limit.toString())
+        } else {
+            sql = """
+                SELECT id, dedupe_key, source_type, chat_jid, source_title, sender_name, media_kind, content_text, ai_summary, event_at_ms
+                FROM realtime_feed
+                WHERE event_at_ms >= ?
+                ORDER BY event_at_ms DESC, id DESC LIMIT ?
+            """.trimIndent()
+            args = arrayOf(cutoffMs.toString(), limit.toString())
+        }
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) list.add(readRealtimeCursor(c))
+        }
+        list
+    }
+
+    fun searchRealtimeFeed(query: String, limit: Int = 20): List<RealtimeFeedRecord> = synchronized(dbLock) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return@synchronized getRecentRealtimeFeed("", limit, 72)
+        val tokens = q.split(Regex("""[\s,.?!;:'"()]+""")).map { it.trim() }.filter { it.length >= 2 }.take(4)
+        if (tokens.isEmpty()) return@synchronized getRecentRealtimeFeed("", limit, 72)
+        val whereClauses = tokens.joinToString(" OR ") {
+            "(LOWER(source_title) LIKE ? OR LOWER(sender_name) LIKE ? OR LOWER(content_text) LIKE ? OR LOWER(ai_summary) LIKE ?)"
+        }
+        val args = ArrayList<String>(tokens.size * 4 + 1)
+        for (t in tokens) {
+            val like = "%$t%"
+            args.add(like); args.add(like); args.add(like); args.add(like)
+        }
+        args.add(limit.toString())
+        val list = ArrayList<RealtimeFeedRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, dedupe_key, source_type, chat_jid, source_title, sender_name, media_kind, content_text, ai_summary, event_at_ms
+            FROM realtime_feed
+            WHERE $whereClauses
+            ORDER BY event_at_ms DESC, id DESC LIMIT ?
+            """.trimIndent(),
+            args.toTypedArray()
+        ).use { c ->
+            while (c.moveToNext()) list.add(readRealtimeCursor(c))
+        }
+        list
+    }
+
+    fun upsertWhatsappChannel(ch: WhatsappChannelRecord) = synchronized(dbLock) {
+        if (ch.jid.isBlank()) return@synchronized
+        val cv = ContentValues().apply {
+            put("jid", ch.jid.trim().take(140))
+            put("name", ch.name.trim().ifBlank { ch.jid.substringBefore('@') }.take(140))
+            put("subscriber_count", ch.subscriberCount)
+            put("description", ch.description.trim().take(600))
+            put("updated_at_ms", if (ch.updatedAtMs > 0L) ch.updatedAtMs else System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("whatsapp_channels", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun upsertWhatsappChannels(list: List<WhatsappChannelRecord>) = synchronized(dbLock) {
+        if (list.isEmpty()) return@synchronized
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            for (ch in list) {
+                if (ch.jid.isBlank()) continue
+                val cv = ContentValues().apply {
+                    put("jid", ch.jid.trim().take(140))
+                    put("name", ch.name.trim().ifBlank { ch.jid.substringBefore('@') }.take(140))
+                    put("subscriber_count", ch.subscriberCount)
+                    put("description", ch.description.trim().take(600))
+                    put("updated_at_ms", if (ch.updatedAtMs > 0L) ch.updatedAtMs else now)
+                }
+                db.insertWithOnConflict("whatsapp_channels", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getWhatsappChannels(limit: Int = 50): List<WhatsappChannelRecord> = synchronized(dbLock) {
+        val list = ArrayList<WhatsappChannelRecord>()
+        readableDatabase.rawQuery(
+            "SELECT jid, name, subscriber_count, description, updated_at_ms FROM whatsapp_channels ORDER BY updated_at_ms DESC, name ASC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    WhatsappChannelRecord(
+                        jid = c.getString(0),
+                        name = c.getString(1),
+                        subscriberCount = c.getInt(2),
+                        description = c.getString(3),
+                        updatedAtMs = c.getLong(4)
+                    )
+                )
+            }
+        }
+        list
+    }
+
     companion object {
         private const val DB_NAME = "wanexus_brain.db"
-        private const val DB_VERSION = 6
+        private const val DB_VERSION = 7
     }
 }

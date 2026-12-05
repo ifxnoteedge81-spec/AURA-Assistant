@@ -85,6 +85,8 @@ type incomingPayload struct {
 	FileName            string   `json:"fileName"`
 	IsGroup             bool     `json:"isGroup"`
 	IsStory             bool     `json:"isStory"`
+	IsChannel           bool     `json:"isChannel"`
+	ChannelName         string   `json:"channelName"`
 	IsSelfChat          bool     `json:"isSelfChat"`
 	IsFromMe            bool     `json:"isFromMe"`
 	IsDirectlyAddressed bool     `json:"isDirectlyAddressed"`
@@ -111,6 +113,23 @@ type groupSummary struct {
 	ParticipantCount int    `json:"participantCount"`
 }
 
+type channelSummary struct {
+	JID             string `json:"jid"`
+	Name            string `json:"name"`
+	SubscriberCount int    `json:"subscriberCount"`
+	Description     string `json:"description"`
+}
+
+type channelPostSummary struct {
+	ChannelJid  string `json:"channelJid"`
+	ChannelName string `json:"channelName"`
+	MsgID       string `json:"msgId"`
+	Text        string `json:"text"`
+	MediaKind   string `json:"mediaKind"`
+	TimestampMs int64  `json:"timestampMs"`
+	ViewsCount  int    `json:"viewsCount"`
+}
+
 type historyTurnPayload struct {
 	ChatJid     string `json:"chatJid"`
 	Role        string `json:"role"`
@@ -133,6 +152,7 @@ var (
 	sentMsgList     []string
 	recentRawMsgs   = make(map[string]*waE2E.Message)
 	recentRawMsgIDs []string
+	channelNames    = make(map[string]string)
 	lastForceReconn atomic.Int64
 	mediaCacheDir   string
 )
@@ -883,6 +903,11 @@ func handleWhatsAppEvent(rawEvt any) {
 		emitStatus("connected")
 		emitLog("INFO", "WhatsApp linked and connected online.")
 		go syncAllContactsToCallback(cli, cb)
+		go func(c *whatsmeow.Client) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			refreshSubscribedChannelsCache(ctx, c)
+		}(cli)
 	case *events.HistorySync:
 		go processHistorySyncEvent(cli, cb, evt)
 	case *events.Disconnected:
@@ -914,9 +939,7 @@ func handleWhatsAppEvent(rawEvt any) {
 			return
 		}
 		chat := evt.Info.Chat
-		if chat.Server == "newsletter" {
-			return
-		}
+		isChannel := chat.Server == "newsletter"
 		isStory := chat == types.StatusBroadcastJID
 		if chat.Server == "broadcast" && !isStory {
 			return
@@ -950,10 +973,10 @@ func handleWhatsAppEvent(rawEvt any) {
 			}
 		}
 
-		isSelfChat := !evt.Info.IsGroup && !isStory && (
+		isSelfChat := !evt.Info.IsGroup && !isStory && !isChannel && (
 			(!selfID.IsEmpty() && (chat.User == selfID.User || (!selfLID.IsEmpty() && chat.User == selfLID.User))) ||
 				(evt.Info.IsFromMe && !chat.IsEmpty() && chat.ToNonAD().User == evt.Info.Sender.ToNonAD().User))
-		if !isSelfChat && !evt.Info.IsGroup && !isStory && chat.Server == types.HiddenUserServer && !selfID.IsEmpty() && cli.Store != nil && cli.Store.LIDs != nil {
+		if !isSelfChat && !evt.Info.IsGroup && !isStory && !isChannel && chat.Server == types.HiddenUserServer && !selfID.IsEmpty() && cli.Store != nil && cli.Store.LIDs != nil {
 			if chatPN, err := cli.Store.LIDs.GetPNForLID(ctx, chat.ToNonAD()); err == nil && !chatPN.IsEmpty() && chatPN.User == selfID.User {
 				isSelfChat = true
 			}
@@ -961,12 +984,12 @@ func handleWhatsAppEvent(rawEvt any) {
 
 		resolvedSender := resolveSenderPhoneJID(ctx, cli, evt.Info)
 		canonicalChat := chat.ToNonAD()
-		if !evt.Info.IsGroup && !isStory {
+		if !evt.Info.IsGroup && !isStory && !isChannel {
 			canonicalChat = resolveCanonicalUserJID(ctx, cli, chat, resolvedSender, evt.Info.SenderAlt)
 		}
 
 		trimmedText := strings.TrimSpace(text)
-		if evt.Info.IsFromMe && !isSelfChat {
+		if evt.Info.IsFromMe && !isSelfChat && !isChannel {
 			if !isStory && !strings.HasPrefix(trimmedText, ".") {
 				ownerCapture := text
 				if trimmedText == "" {
@@ -994,12 +1017,36 @@ func handleWhatsAppEvent(rawEvt any) {
 		}
 
 		senderPhone := ""
-		if resolvedSender.Server == types.DefaultUserServer {
-			senderPhone = resolvedSender.User
-		} else if !evt.Info.IsGroup && canonicalChat.Server == types.DefaultUserServer {
-			senderPhone = canonicalChat.User
+		if !isChannel {
+			if resolvedSender.Server == types.DefaultUserServer {
+				senderPhone = resolvedSender.User
+			} else if !evt.Info.IsGroup && canonicalChat.Server == types.DefaultUserServer {
+				senderPhone = canonicalChat.User
+			}
 		}
-		savedContactName := lookupContactDisplayName(ctx, cli, resolvedSender, evt.Info.Sender)
+		savedContactName := ""
+		if !isChannel {
+			savedContactName = lookupContactDisplayName(ctx, cli, resolvedSender, evt.Info.Sender)
+		}
+		channelName := ""
+		if isChannel {
+			channelKey := chat.ToNonAD().String()
+			mu.Lock()
+			channelName = channelNames[channelKey]
+			mu.Unlock()
+			if channelName == "" {
+				refreshSubscribedChannelsCache(ctx, cli)
+				mu.Lock()
+				channelName = channelNames[channelKey]
+				mu.Unlock()
+			}
+			if channelName == "" {
+				channelName = strings.TrimSpace(evt.Info.PushName)
+			}
+			if channelName == "" {
+				channelName = chat.User
+			}
+		}
 
 		groupName := ""
 		senderIsAdmin := false
@@ -1123,6 +1170,8 @@ func handleWhatsAppEvent(rawEvt any) {
 				FileName:            dm.FileName,
 				IsGroup:             evt.Info.IsGroup,
 				IsStory:             isStory,
+				IsChannel:           isChannel,
+				ChannelName:         channelName,
 				IsSelfChat:          isSelfChat,
 				IsFromMe:            evt.Info.IsFromMe,
 				IsDirectlyAddressed: isDirectlyAddressed,
@@ -1142,7 +1191,7 @@ func handleWhatsAppEvent(rawEvt any) {
 			cb.OnIncomingMessage(string(rawBytes))
 		}
 
-		shouldDownloadMedia := (!evt.Info.IsFromMe || isSelfChat) &&
+		shouldDownloadMedia := (!evt.Info.IsFromMe || isSelfChat || isChannel) &&
 			(mediaKind == "audio" || mediaKind == "image" || mediaKind == "video" || mediaKind == "gif" || mediaKind == "document" || mediaKind == "sticker")
 		if shouldDownloadMedia {
 			go func(c *whatsmeow.Client, m *waE2E.Message, id string, st bool) {
@@ -2016,3 +2065,150 @@ func GetAllContactsJSON() string {
 	}
 	return string(raw)
 }
+
+func refreshSubscribedChannelsCache(ctx context.Context, cli *whatsmeow.Client) []channelSummary {
+	if cli == nil {
+		return nil
+	}
+	list, err := cli.GetSubscribedNewsletters(ctx)
+	if err != nil || len(list) == 0 {
+		return nil
+	}
+	out := make([]channelSummary, 0, len(list))
+	mu.Lock()
+	for _, nl := range list {
+		if nl == nil {
+			continue
+		}
+		jidStr := nl.ID.ToNonAD().String()
+		name := strings.TrimSpace(nl.ThreadMeta.Name.Text)
+		if name == "" {
+			name = nl.ID.User
+		}
+		if jidStr != "" && name != "" {
+			channelNames[jidStr] = name
+		}
+		out = append(out, channelSummary{
+			JID:             jidStr,
+			Name:            name,
+			SubscriberCount: nl.ThreadMeta.SubscriberCount,
+			Description:     strings.TrimSpace(nl.ThreadMeta.Description.Text),
+		})
+	}
+	mu.Unlock()
+	return out
+}
+
+func GetSubscribedChannelsJSON() string {
+	mu.Lock()
+	cli := client
+	mu.Unlock()
+	if cli == nil {
+		return "[]"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	list := refreshSubscribedChannelsCache(ctx, cli)
+	if len(list) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+func FetchRecentChannelPostsJSON(perChannel int32) string {
+	mu.Lock()
+	cli := client
+	mu.Unlock()
+	if cli == nil {
+		return `{"channels":[],"posts":[]}`
+	}
+	limit := int(perChannel)
+	if limit <= 0 {
+		limit = 5
+	} else if limit > 15 {
+		limit = 15
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	defer cancel()
+	channels := refreshSubscribedChannelsCache(ctx, cli)
+	posts := make([]channelPostSummary, 0, 48)
+	maxCh := len(channels)
+	if maxCh > 15 {
+		maxCh = 15
+	}
+	for i := 0; i < maxCh; i++ {
+		ch := channels[i]
+		parsedJID, err := types.ParseJID(ch.JID)
+		if err != nil {
+			continue
+		}
+		msgs, err := cli.GetNewsletterMessages(ctx, parsedJID, &whatsmeow.GetNewsletterMessagesParams{Count: limit})
+		if err != nil || len(msgs) == 0 {
+			continue
+		}
+		for _, m := range msgs {
+			if m == nil {
+				continue
+			}
+			msgID := string(m.MessageID)
+			if msgID == "" {
+				msgID = fmt.Sprintf("srv_%d", m.MessageServerID)
+			}
+			text, matchedURL, mediaKind, _, _ := extractTextAndMedia(m.Message)
+			if mediaKind == "reaction" {
+				continue
+			}
+			cleanText := strings.TrimSpace(text)
+			if matchedURL != "" && !strings.Contains(cleanText, matchedURL) {
+				cleanText = strings.TrimSpace(cleanText + " " + matchedURL)
+			}
+			if cleanText == "" {
+				switch mediaKind {
+				case "image":
+					cleanText = "[Channel Photo]"
+				case "video", "gif":
+					cleanText = "[Channel Video]"
+				case "audio":
+					cleanText = "[Channel Audio]"
+				case "document":
+					cleanText = "[Channel Document]"
+				case "sticker":
+					cleanText = "[Channel Sticker]"
+				}
+			}
+			if cleanText == "" {
+				continue
+			}
+			tsMs := m.Timestamp.UnixMilli()
+			if tsMs <= 0 {
+				tsMs = time.Now().UnixMilli()
+			}
+			posts = append(posts, channelPostSummary{
+				ChannelJid:  ch.JID,
+				ChannelName: ch.Name,
+				MsgID:       msgID,
+				Text:        cleanText,
+				MediaKind:   mediaKind,
+				TimestampMs: tsMs,
+				ViewsCount:  m.ViewsCount,
+			})
+		}
+	}
+	resp := struct {
+		Channels []channelSummary     `json:"channels"`
+		Posts    []channelPostSummary `json:"posts"`
+	}{
+		Channels: channels,
+		Posts:    posts,
+	}
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		return `{"channels":[],"posts":[]}`
+	}
+	return string(raw)
+}
+
