@@ -67,6 +67,21 @@ data class ContactHistoryInspection(
     val inboxNotes: List<InboxNoteRecord>
 )
 
+data class ContactChannelAudit(
+    val inspection: ContactHistoryInspection,
+    val waConnected: Boolean,
+    val devicePermStatus: String,
+    val inPhoneContacts: Boolean,
+    val inWaSavedContacts: Boolean,
+    val inLiveWaBridgeContacts: Boolean,
+    val activeInstructionsCount: Int,
+    val pendingScheduleCount: Int,
+    val takeoverPausedUntilMs: Long,
+    val activeWatchTasks: List<AgentTaskRecord>,
+    val availableChannels: List<String>,
+    val blockers: List<String>
+)
+
 data class BotSettings(
     val masterEnabled: Boolean = true,
     val phoneNumber: String = "",
@@ -1443,6 +1458,254 @@ class BotConfigStore(context: Context) {
         "debate_logic" -> "যুক্তিতর্ক / বিতর্কধর্মী আলোচনা"
         "public_friendly" -> "পরিচিত বন্ধু / স্বাভাবিক আন্তরিক সম্পর্ক"
         else -> category.ifBlank { "অনির্ধারিত (যথেষ্ট মেসেজ জমা হয়নি)" }
+    }
+
+    fun countTurnsForJids(chatJids: List<String>): Int = db.countTurnsForJids(chatJids)
+
+    fun getTurnsAfterForJids(chatJids: List<String>, afterMs: Long, limit: Int = 20): List<ChatTurn> =
+        db.getTurnsAfterForJids(chatJids, afterMs, limit)
+
+    fun findChatJidsByPhoneKey(phoneKey: String): List<String> = db.findChatJidsByPhoneKey(phoneKey)
+
+    fun insertAgentTask(
+        taskType: String,
+        title: String,
+        targetJid: String,
+        targetPhone: String,
+        targetName: String,
+        instructionText: String,
+        etaText: String,
+        progressNote: String,
+        baselineMsgCount: Int,
+        deadlineMs: Long,
+        nextCheckAtMs: Long
+    ): Long = db.insertAgentTask(
+        taskType = taskType,
+        title = title,
+        targetJid = targetJid,
+        targetPhone = targetPhone,
+        targetName = targetName,
+        instructionText = instructionText,
+        etaText = etaText,
+        progressNote = progressNote,
+        baselineMsgCount = baselineMsgCount,
+        deadlineMs = deadlineMs,
+        nextCheckAtMs = nextCheckAtMs
+    )
+
+    fun getActiveAgentTasks(limit: Int = 30): List<AgentTaskRecord> = db.getActiveAgentTasks(limit)
+
+    fun getAllAgentTasks(limit: Int = 30): List<AgentTaskRecord> = db.getAllAgentTasks(limit)
+
+    fun getDueAgentTasks(nowMs: Long): List<AgentTaskRecord> = db.getDueAgentTasks(nowMs)
+
+    fun findMatchingActiveWatchesForChat(chatJids: List<String>, phoneKey: String): List<AgentTaskRecord> =
+        db.findMatchingActiveWatchesForChat(chatJids, phoneKey)
+
+    fun updateAgentTaskProgress(
+        id: Long,
+        status: String,
+        progressNote: String,
+        resultSummary: String,
+        nextCheckAtMs: Long,
+        lastCheckedAtMs: Long,
+        completedAtMs: Long = 0L,
+        notifiedOwner: Boolean = false
+    ) = db.updateAgentTaskProgress(
+        id = id,
+        status = status,
+        progressNote = progressNote,
+        resultSummary = resultSummary,
+        nextCheckAtMs = nextCheckAtMs,
+        lastCheckedAtMs = lastCheckedAtMs,
+        completedAtMs = completedAtMs,
+        notifiedOwner = notifiedOwner
+    )
+
+    fun cancelAgentTask(idOrQuery: String): Int = db.cancelAgentTask(idOrQuery)
+
+    fun auditAllContactCommunicationChannels(
+        queryOrSentence: String,
+        context: Context? = null
+    ): ContactChannelAudit? {
+        val insp = inspectContactHistoryAndRelationship(queryOrSentence, 40) ?: return null
+        val ctx = context ?: appCtx
+        val settings = loadSettings()
+        val waConnected = try { Wabridge.isConnected() } catch (_: Exception) { false }
+        val devicePermStatus = ContactManager.getPermissionStatusSummary(ctx)
+        val hasContactsRead = ContactManager.hasReadPermission(ctx)
+        val phoneKey = insp.phoneKey
+
+        val inPhoneContacts = if (hasContactsRead && phoneKey.isNotBlank()) {
+            ContactManager.readDeviceContacts(ctx, 400).any { it.phoneKey == phoneKey }
+        } else false
+
+        val inWaSavedContacts = if (phoneKey.isNotBlank()) {
+            db.getSavedContacts().any { it.phoneKey == phoneKey }
+        } else false
+
+        var inLiveWaBridgeContacts = false
+        if (waConnected) {
+            try {
+                val rawJson = Wabridge.getAllContactsJSON()
+                if (rawJson.isNotBlank() && rawJson != "[]") {
+                    val arr = JSONArray(rawJson)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val jid = obj.optString("jid", "").trim()
+                        val phone = obj.optString("phone", "").trim()
+                        val k = normalizePhoneKey(phone.ifBlank { jid })
+                        if ((phoneKey.isNotBlank() && k == phoneKey) || jid in insp.matchedJids) {
+                            inLiveWaBridgeContacts = true
+                            break
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val scopedInstructions = db.getAgentInstructions(enabledOnly = true, limit = 60).filter { ins ->
+            ins.scopeKey != "GLOBAL" && (
+                (phoneKey.isNotBlank() && ins.scopeKey.contains(phoneKey)) ||
+                    ins.scopeKey in insp.matchedJids ||
+                    (insp.resolvedName.length >= 3 && ins.scopeLabel.contains(insp.resolvedName, ignoreCase = true))
+                )
+        }
+        val pendingSchedules = db.getScheduledTasks("pending", 40).filter { t ->
+            (phoneKey.isNotBlank() && normalizePhoneKey(t.targetJid) == phoneKey) ||
+                t.targetJid in insp.matchedJids ||
+                (insp.resolvedName.length >= 3 && t.targetName.contains(insp.resolvedName, ignoreCase = true))
+        }
+        val nowMs = System.currentTimeMillis()
+        val takeoverUntil = insp.matchedJids.maxOfOrNull { getTakeoverUntil(it) } ?: 0L
+        val activeTakeover = if (settings.ownerTakeoverEnabled && takeoverUntil > nowMs) takeoverUntil else 0L
+        val activeWatches = findMatchingActiveWatchesForChat(insp.matchedJids, phoneKey)
+
+        val availableChannels = ArrayList<String>()
+        val blockers = ArrayList<String>()
+
+        if (waConnected && insp.primaryJid.isNotBlank()) {
+            availableChannels.add("WhatsApp Direct Inbox / DM (${insp.primaryJid})")
+        } else if (!waConnected) {
+            blockers.add("WhatsApp ব্রিজ এখন অফলাইন — কানেক্টেড না থাকায় লাইভ মেসেজ পাঠানো বা ইনবক্স থেকে নতুন মেসেজ সিঙ্ক করা যাচ্ছে না।")
+        } else {
+            blockers.add("সঠিক WhatsApp JID পাওয়া যায়নি (নাম্বার বা @lid ম্যাপ করা যায়নি)।")
+        }
+
+        if (inPhoneContacts) {
+            availableChannels.add("ফোনের Contacts বুক (সেভ করা আছে)")
+        } else if (!hasContactsRead) {
+            blockers.add("ফোনের READ_CONTACTS পারমিশন নেই — তাই ফোনের মূল কন্টাক্ট লিস্ট থেকে এই নাম্বার যাচাই করা যায়নি (অ্যাপের Allow Contacts চালু করুন)।")
+        }
+
+        if (inWaSavedContacts || inLiveWaBridgeContacts) {
+            availableChannels.add("WhatsApp / Bot Contact Registry (চেনা কন্টাক্ট)")
+        }
+        if (insp.totalArchiveCount > 0) {
+            availableChannels.add("SQLite Inbox Chat History (${insp.totalArchiveCount}টি মেসেজ)")
+        } else {
+            blockers.add("বটের SQLite ইনবক্স হিস্ট্রিতে এখনো কোনো মেসেজ জমা নেই (বট কানেক্ট থাকার পর এই নাম্বারের সাথে চ্যাট হলে তবেই জমা হয়)।")
+        }
+        if (insp.vaultItems.isNotEmpty()) {
+            availableChannels.add("মিডিয়া / ভয়েস ভল্ট (${insp.vaultItems.size}টি আইটেম)")
+        }
+        if (insp.inboxNotes.isNotEmpty()) {
+            availableChannels.add("জরুরি ইনবক্স নোট (${insp.inboxNotes.size}টি)")
+        }
+        if (scopedInstructions.isNotEmpty()) {
+            availableChannels.add("কন্টাক্ট-ভিত্তিক কাস্টম রুল (${scopedInstructions.size}টি অ্যাক্টিভ)")
+        }
+        if (pendingSchedules.isNotEmpty()) {
+            availableChannels.add("পেন্ডিং শিডিউল মেসেজ (${pendingSchedules.size}টি)")
+        }
+        if (insp.policy?.mode == "mute_ai") {
+            blockers.add("এই কন্টাক্টের জন্য AI অটো-রিপ্লাই `mute_ai` করা আছে।")
+        }
+        if (activeTakeover > 0L) {
+            blockers.add("Owner Takeover পজ চালু আছে (${formatBdTime(activeTakeover)} পর্যন্ত)।")
+        }
+        if (!settings.masterEnabled) {
+            blockers.add("মাস্টার বট সুইচ বন্ধ আছে।")
+        }
+
+        return ContactChannelAudit(
+            inspection = insp,
+            waConnected = waConnected,
+            devicePermStatus = devicePermStatus,
+            inPhoneContacts = inPhoneContacts,
+            inWaSavedContacts = inWaSavedContacts,
+            inLiveWaBridgeContacts = inLiveWaBridgeContacts,
+            activeInstructionsCount = scopedInstructions.size,
+            pendingScheduleCount = pendingSchedules.size,
+            takeoverPausedUntilMs = activeTakeover,
+            activeWatchTasks = activeWatches,
+            availableChannels = availableChannels,
+            blockers = blockers
+        )
+    }
+
+    fun formatContactChannelAuditForAi(audit: ContactChannelAudit): String {
+        val insp = audit.inspection
+        return buildString {
+            appendLine("Contact=${insp.resolvedName} (+${insp.phoneKey.ifBlank { "unknown" }}), PrimaryJID=${insp.primaryJid.ifBlank { "none" }}")
+            appendLine("WhatsAppBridgeConnected=${audit.waConnected}, DevicePerms=[${audit.devicePermStatus}]")
+            appendLine("InPhoneContacts=${audit.inPhoneContacts}, InBotContacts=${audit.inWaSavedContacts}, InLiveWaSession=${audit.inLiveWaBridgeContacts}")
+            appendLine("InboxMessages=${insp.totalArchiveCount}, VaultMedia=${insp.vaultItems.size}, UrgentNotes=${insp.inboxNotes.size}, ActiveInstructions=${audit.activeInstructionsCount}, PendingSchedules=${audit.pendingScheduleCount}")
+            appendLine("AvailableChannels: ${if (audit.availableChannels.isEmpty()) "none" else audit.availableChannels.joinToString(" | ")}")
+            appendLine("MissingOrBlockers: ${if (audit.blockers.isEmpty()) "none" else audit.blockers.joinToString(" | ")}")
+            if (audit.activeWatchTasks.isNotEmpty()) {
+                appendLine("ActiveWatches: " + audit.activeWatchTasks.joinToString(" | ") { "#T${it.id}[${it.taskType}] ETA=${it.etaText}" })
+            }
+        }.trim()
+    }
+
+    fun formatContactChannelAuditReportForUser(audit: ContactChannelAudit): String {
+        val insp = audit.inspection
+        val prof = insp.profile
+        val pol = insp.policy
+        return buildString {
+            appendLine("📡 *যোগাযোগ প্রসেস ও ইনবক্স অডিট: ${insp.resolvedName}*${if (insp.phoneKey.isNotBlank()) " (+${insp.phoneKey})" else ""}")
+            if (prof != null) {
+                appendLine("• সম্পর্ক: *${describeRelationshipCategoryBn(prof.category)}* | সম্বোধন: *«${prof.honorific}»*")
+            }
+            if (pol != null) {
+                appendLine("• পলিসি মোড: *${pol.mode}*${if (pol.note.isNotBlank()) " (${pol.note.take(70)})" else ""}")
+            }
+            appendLine()
+            appendLine("✅ *যা যা পাওয়া গেছে / চালু প্রসেস (${audit.availableChannels.size}টি):*")
+            if (audit.availableChannels.isEmpty()) {
+                appendLine("• এখনো সক্রিয় কোনো যোগাযোগ প্রসেস পাওয়া যায়নি।")
+            } else {
+                audit.availableChannels.forEach { ch -> appendLine("• $ch") }
+            }
+            appendLine()
+            appendLine("⚠️ *যা পাওয়া যায়নি বা বাধা (${audit.blockers.size}টি):*")
+            if (audit.blockers.isEmpty()) {
+                appendLine("• কোনো ব্লকার নেই — সব প্রসেস ঠিকঠাক আছে।")
+            } else {
+                audit.blockers.forEach { b -> appendLine("• $b") }
+            }
+            if (insp.turns.isNotEmpty()) {
+                appendLine()
+                appendLine("💬 *সর্বশেষ ইনবক্স মেসেজ (${insp.turns.takeLast(8).size}/${insp.totalArchiveCount}):*")
+                insp.turns.takeLast(8).forEach { t ->
+                    val who = when (t.role) {
+                        "owner" -> "আপনি"
+                        "assistant" -> "AI"
+                        else -> insp.resolvedName
+                    }
+                    appendLine("• [${formatBdTime(t.timestampMs)}] *$who*: ${t.text.take(120)}")
+                }
+            }
+            if (audit.activeWatchTasks.isNotEmpty()) {
+                appendLine()
+                appendLine("🛰️ *চলমান ব্যাকগ্রাউন্ড ওয়াচ:*")
+                audit.activeWatchTasks.forEach { t ->
+                    appendLine("• *#T${t.id}* (${t.title}) — ${t.etaText}")
+                }
+            }
+        }.trim()
     }
 
     companion object {

@@ -437,6 +437,143 @@ object SelfChatCopilot {
         return formatContactInspectionForAi(insp, store)
     }
 
+    private fun resolveChannelAuditWithPronouns(
+        cleanText: String,
+        selfHistory: List<ChatTurn>,
+        store: BotConfigStore,
+        context: android.content.Context?
+    ): ContactChannelAudit? {
+        var audit = store.auditAllContactCommunicationChannels(cleanText, context)
+        if (audit == null && Regex("""(?:সে|তার|ওর|ওকে|তাকে|এই\s*নাম্বার|ওই\s*নাম্বার|him|her|that\s*number)""", RegexOption.IGNORE_CASE).containsMatchIn(cleanText.lowercase())) {
+            for (turn in selfHistory.asReversed().take(4)) {
+                val candidate = store.auditAllContactCommunicationChannels(turn.text, context)
+                if (candidate != null) {
+                    audit = candidate
+                    break
+                }
+            }
+        }
+        return audit
+    }
+
+    private fun buildTargetedChannelAuditForAi(
+        cleanText: String,
+        selfHistory: List<ChatTurn>,
+        store: BotConfigStore,
+        context: android.content.Context?
+    ): String {
+        val audit = resolveChannelAuditWithPronouns(cleanText, selfHistory, store, context) ?: return "none"
+        return store.formatContactChannelAuditForAi(audit)
+    }
+
+    private fun buildActiveAgentTasksSummaryForAi(store: BotConfigStore): String {
+        val tasks = store.getAllAgentTasks(10)
+        if (tasks.isEmpty()) return "none"
+        return tasks.joinToString(" | ") { t ->
+            "#T${t.id}[${t.status}/${t.taskType}] target=${t.targetName.ifBlank { t.targetPhone }} ETA=${t.etaText}" +
+                if (t.resultSummary.isNotBlank()) " res=${t.resultSummary.take(80)}" else ""
+        }
+    }
+
+    private fun createTrackedAgentTaskAndReport(
+        taskType: String,
+        title: String,
+        rawQuery: String,
+        explicitPhone: String,
+        explicitName: String,
+        instructionText: String,
+        waitMinutes: Int,
+        store: BotConfigStore,
+        selfHistory: List<ChatTurn>
+    ): String {
+        val cleanPhone = normalizePhoneDigits(explicitPhone).ifBlank { extractPhones(rawQuery).firstOrNull().orEmpty() }
+        var insp = store.inspectContactHistoryAndRelationship(
+            listOf(cleanPhone, explicitName, rawQuery).firstOrNull { it.isNotBlank() }.orEmpty(),
+            20
+        )
+        if (insp == null) {
+            for (turn in selfHistory.asReversed().take(4)) {
+                val cand = store.inspectContactHistoryAndRelationship(turn.text, 20)
+                if (cand != null) {
+                    insp = cand
+                    break
+                }
+            }
+        }
+        val targetJid = insp?.primaryJid.orEmpty().ifBlank {
+            if (cleanPhone.isNotBlank()) "$cleanPhone@s.whatsapp.net" else ""
+        }
+        val finalPhone = insp?.phoneKey.orEmpty().ifBlank { cleanPhone }
+        val targetLabel = insp?.resolvedName.orEmpty()
+            .ifBlank { explicitName }
+            .ifBlank { if (finalPhone.isNotBlank()) "+$finalPhone" else "WhatsApp Inbox / System" }
+        val jids = insp?.matchedJids?.takeIf { it.isNotEmpty() }
+            ?: listOfNotNull(targetJid.takeIf { it.isNotBlank() })
+        val baseline = if (jids.isNotEmpty()) store.countTurnsForJids(jids) else 0
+        val effMinutes = waitMinutes.coerceIn(1, 1440)
+        val now = System.currentTimeMillis()
+        val deadlineMs = now + effMinutes * 60_000L
+        val nextCheckAtMs = now + 20_000L
+        val etaText = "প্রতি ২০ সেকেন্ডে চেক · সর্বোচ্চ ${effMinutes} মিনিট (${BotConfigStore.formatBdTime(deadlineMs)} পর্যন্ত)"
+        val finalTitle = title.ifBlank {
+            when (taskType) {
+                "watch_reply" -> "$targetLabel-এর রিপ্লাই পর্যবেক্ষণ"
+                "watch_inbox" -> "$targetLabel-এর ইনবক্স মনিটরিং"
+                "retry_command" -> "পুনরায় চেষ্টা ও আপডেট: ${instructionText.take(40)}"
+                else -> "$targetLabel চেক ও ফলো-আপ"
+            }
+        }
+        val id = store.insertAgentTask(
+            taskType = taskType.ifBlank { "watch_reply" },
+            title = finalTitle,
+            targetJid = targetJid,
+            targetPhone = finalPhone,
+            targetName = targetLabel,
+            instructionText = instructionText.ifBlank { rawQuery },
+            etaText = etaText,
+            progressNote = "টাস্ক শুরু হয়েছে (${BotConfigStore.formatBdTime(now)})",
+            baselineMsgCount = baseline,
+            deadlineMs = deadlineMs,
+            nextCheckAtMs = nextCheckAtMs
+        )
+        WhatsAppBotService.appendLog("Agent Task Created #T$id ($taskType) -> $targetLabel ($effMinutes min)")
+        return buildString {
+            appendLine("🛰️ *ব্যাকগ্রাউন্ড এজেন্ট টাস্ক #T$id চালু হয়েছে!*")
+            appendLine("• কাজ: *$finalTitle*")
+            appendLine("• সময়সীমা (ETA): *$etaText*")
+            appendLine("• অটো নক-ব্যাক: তথ্য/রিপ্লাই পাওয়ামাত্রই (অথবা সময় শেষ হলে কেন পাওয়া গেল না তা জানিয়ে) আমি নিজেই সেলফ-চ্যাটে আপনাকে নক করে আপডেট দেব।")
+            append("💡 অবস্থা দেখতে *tasks* বা বাতিল করতে *canceltask #$id* লিখুন।")
+        }
+    }
+
+    private fun formatAgentTasksListReport(store: BotConfigStore): String {
+        val tasks = store.getAllAgentTasks(20)
+        if (tasks.isEmpty()) {
+            return "🛰️ এখনো কোনো ব্যাকগ্রাউন্ড এজেন্ট টাস্ক চালু নেই।"
+        }
+        val activeCount = tasks.count { it.status == "running" }
+        return buildString {
+            appendLine("🛰️ *Agent Background Tasks ($activeCount running / ${tasks.size} recent):*")
+            tasks.take(15).forEach { t ->
+                val icon = when (t.status) {
+                    "running" -> "🔄"
+                    "completed" -> "✅"
+                    "not_found" -> "⚠️"
+                    "cancelled" -> "🚫"
+                    else -> "❌"
+                }
+                appendLine("*#T${t.id}* $icon *${t.title}* [${t.status}]")
+                appendLine("   • ETA: ${t.etaText}")
+                if (t.resultSummary.isNotBlank()) {
+                    appendLine("   • ফলাফল: _${t.resultSummary.take(110)}_")
+                } else if (t.progressNote.isNotBlank()) {
+                    appendLine("   • সর্বশেষ চেক: _${t.progressNote.take(90)}_")
+                }
+            }
+            append("\nবাতিল করতে লিখুন: *canceltask #id*")
+        }.trim()
+    }
+
     private fun formatContactInspectionForAi(insp: ContactHistoryInspection, store: BotConfigStore): String {
         val prof = insp.profile
         val pol = insp.policy
@@ -531,29 +668,65 @@ object SelfChatCopilot {
         cleanText: String,
         lower: String,
         selfHistory: List<ChatTurn>,
-        store: BotConfigStore
+        store: BotConfigStore,
+        context: android.content.Context?
     ): String? {
-        val asksHistoryOrRel = Regex(
-            """(?:হিস্ট্রি|হিস্ত্রি|আগের\s*(?:কথা|মেসেজ|এসএমএস|চ্যাট)|ভিতরের\s*(?:মেসেজ|এসএমএস|কথা|চ্যাট)|ইনবক্সে?\s*(?:কী|কি|কথা|মেসেজ)|কী\s*কথা\s*হয়েছে|কি\s*কথা\s*হয়েছে|কী\s*হয়|কি\s*হয়|কে\s*হয়|সম্পর্ক|history|relationship|who\s+is\s+(?:he|she|this))""",
+        val asksChannelAudit = Regex(
+            """(?:যোগাযোগ\s*করার|যতগুলো\s*প্রসেস|প্রসেস\s*(?:আছে|গুলো|সব)|চ্যানেল|মাধ্যম|কোন\s*কোন\s*ভাবে|audit|channels?|processes?)""",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(lower)
-        if (!asksHistoryOrRel) return null
-        var insp = store.inspectContactHistoryAndRelationship(cleanText, 30)
-        if (insp == null) {
-            for (turn in selfHistory.asReversed().take(3)) {
-                val cand = store.inspectContactHistoryAndRelationship(turn.text, 30)
-                if (cand != null) {
-                    insp = cand
-                    break
-                }
+        val wantsAsyncWatch = Regex(
+            """(?:রিপ্লাই\s*দিলে|উত্তর\s*দিলে|মেসেজ\s*দিলে|আসলে\s*(?:জানা|নক)|পাওয়ার\s*পর|পেলে\s*(?:জানা|নক)|নক\s*(?:দিও|করো|দেবে)|follow\s*up|watch|monitor)""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(lower)
+        val asksHistoryOrRel = Regex(
+            """(?:হিস্ট্রি|হিস্ত্রি|আগের\s*(?:কথা|মেসেজ|এসএমএস|চ্যাট)|ভিতরের\s*(?:মেসেজ|এসএমএস|কথা|চ্যাট)|ইনবক্সে?\s*(?:কী|কি|কথা|মেসেজ|চেক)|কী\s*কথা\s*হয়েছে|কি\s*কথা\s*হয়েছে|কী\s*হয়|কি\s*হয়|কে\s*হয়|সম্পর্ক|history|relationship|who\s+is\s+(?:he|she|this))""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(lower)
+        if (!asksChannelAudit && !asksHistoryOrRel && !wantsAsyncWatch) return null
+
+        val audit = resolveChannelAuditWithPronouns(cleanText, selfHistory, store, context)
+        if (audit != null) {
+            WhatsAppBotService.appendLog("Gateway Offline Audit/Inspect: ${audit.inspection.resolvedName} (+${audit.inspection.phoneKey}, turns=${audit.inspection.turns.size})")
+            val baseReport = if (asksChannelAudit) {
+                store.formatContactChannelAuditReportForUser(audit)
+            } else {
+                formatContactInspectionReportForUser(audit.inspection, store)
             }
+            if (!wantsAsyncWatch) return baseReport
+            val mins = Regex("""(\d{1,3})\s*(?:মিনিট|min)""", RegexOption.IGNORE_CASE)
+                .find(banglaDigitsToAscii(lower))?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 10
+            val watchBlock = createTrackedAgentTaskAndReport(
+                taskType = "watch_reply",
+                title = "",
+                rawQuery = cleanText,
+                explicitPhone = audit.inspection.phoneKey,
+                explicitName = audit.inspection.resolvedName,
+                instructionText = cleanText,
+                waitMinutes = mins,
+                store = store,
+                selfHistory = selfHistory
+            )
+            return "$baseReport\n\n$watchBlock"
         }
-        return if (insp != null) {
-            WhatsAppBotService.appendLog("Gateway Offline Inspect: ${insp.resolvedName} (+${insp.phoneKey}, turns=${insp.turns.size})")
-            formatContactInspectionReportForUser(insp, store)
-        } else {
-            "⚠️ কোন নাম্বার বা কন্টাক্টের হিস্ট্রি ও সম্পর্ক চেক করতে চান, তা স্পষ্টভাবে লিখুন (যেমন: *017XXXXXXXX এর হিস্ট্রি চেক করে বলো সে আমার কী হয়*)।"
+
+        if (wantsAsyncWatch) {
+            val mins = Regex("""(\d{1,3})\s*(?:মিনিট|min)""", RegexOption.IGNORE_CASE)
+                .find(banglaDigitsToAscii(lower))?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 10
+            return createTrackedAgentTaskAndReport(
+                taskType = "watch_inbox",
+                title = "",
+                rawQuery = cleanText,
+                explicitPhone = "",
+                explicitName = "",
+                instructionText = cleanText,
+                waitMinutes = mins,
+                store = store,
+                selfHistory = selfHistory
+            )
         }
+
+        return "⚠️ কোন নাম্বার বা কন্টাক্টের হিস্ট্রি, যোগাযোগ প্রসেস বা সম্পর্ক চেক করতে চান, তা স্পষ্টভাবে লিখুন (যেমন: *017XXXXXXXX এর সব প্রসেস ও হিস্ট্রি চেক করে বলো*)।"
     }
 
     private fun processCommandInternal(
@@ -775,6 +948,15 @@ object SelfChatCopilot {
             val cancelled = store.cancelScheduledTask(q)
             context?.let { WhatsAppBotService.scheduleNextTaskAlarm(it) }
             return if (cancelled > 0) "🚫 Cancelled *$cancelled* scheduled task(s) matching \"$q\"." else "⚠️ কোনো পেন্ডিং শিডিউল পাওয়া যায়নি।"
+        }
+
+        if (Regex("""^(?:tasks?|jobs?|agent\s*tasks?|টাস্ক|কাজ|চলমান\s*কাজ)$""", RegexOption.IGNORE_CASE).matches(lower)) {
+            return formatAgentTasksListReport(store)
+        }
+        Regex("""^(?:cancel\s*task|canceltask|deltask|টাস্ক\s*বাতিল)\s+(.+)$""", RegexOption.IGNORE_CASE).find(cleanText)?.let { m ->
+            val q = m.groupValues[1].trim()
+            val cancelled = store.cancelAgentTask(q)
+            return if (cancelled > 0) "🚫 Cancelled *$cancelled* running agent task(s) matching \"$q\"." else "⚠️ কোনো চলমান ব্যাকগ্রাউন্ড এজেন্ট টাস্ক পাওয়া যায়নি।"
         }
 
         Regex("""^(?:vault|savedfiles|ভল্ট|ফাইল\s*দেখাও|পুরানো\s*চ্যাট)(?:\s+(.*))?$""", RegexOption.IGNORE_CASE).find(cleanText)?.let { m ->
@@ -1095,6 +1277,8 @@ object SelfChatCopilot {
                     else "${c.name} (+${c.phoneKey})"
                 }.ifBlank { "none" }
                 val targetedContactContext = buildTargetedContactContextForAi(cleanText, selfHistory, store)
+                val targetedChannelAudit = buildTargetedChannelAuditForAi(cleanText, selfHistory, store, context)
+                val activeAgentTasksSummary = buildActiveAgentTasksSummaryForAi(store)
                 val storiesSummary = buildStoriesSummaryForAi(store)
                 val notesList = store.getUnresolvedInboxNotes(10)
                 val notesSummary = if (notesList.isEmpty()) "none" else notesList.joinToString("; ") { "${it.contactName}: ${it.summary}" }
@@ -1150,11 +1334,31 @@ object SelfChatCopilot {
                     logsSummary = logsSummary,
                     contactsPermSummary = contactsPermSummary,
                     targetedContactContext = targetedContactContext,
+                    targetedChannelAudit = targetedChannelAudit,
+                    activeAgentTasksSummary = activeAgentTasksSummary,
                     store = store
                 )
                 if (plan != null) {
-                    val executedSummary = executeAiActionPlan(plan, cleanText, store, groups, contextChatJid, context, onSettingsChanged)
-                    if (executedSummary.isNotBlank()) return executedSummary
+                    val (executedSummary, executedTypes) = executeAiActionPlanWithMeta(
+                        plan = plan,
+                        rawMessage = cleanText,
+                        store = store,
+                        groups = groups,
+                        contextChatJid = contextChatJid,
+                        context = context,
+                        selfHistory = selfHistory,
+                        onSettingsChanged = onSettingsChanged
+                    )
+                    val verifiedReply = enforceNoFakeStallGuard(
+                        cleanText = cleanText,
+                        rawReply = executedSummary,
+                        executedTypes = executedTypes,
+                        store = store,
+                        context = context,
+                        selfHistory = selfHistory,
+                        statusLabel = statusLabel
+                    )
+                    if (verifiedReply.isNotBlank()) return verifiedReply
                 }
             }
         }
@@ -1163,7 +1367,7 @@ object SelfChatCopilot {
         // GATEWAY LAYER 2: BOT OFFLINE / FALLBACK GATEWAY
         // ONLY runs when AI is paused (zeroTokenMode), smartHybridAgent=OFF, no API keys, or AI failed.
         // ============================================================================================
-        tryHandleContactHistoryInspectOffline(cleanText, lower, selfHistory, store)?.let { return it }
+        tryHandleContactHistoryInspectOffline(cleanText, lower, selfHistory, store, context)?.let { return it }
 
         val isNaturalSkillList = Regex("""(?:স্কিল|skills?)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) &&
             Regex("""(?:লিস্ট|তালিকা|সব|যত|কয়টা|কতগুলো|দেখাও|দাও|আছে|কি\s*কি|কী\s*কী|list|show|all|available|what)""", RegexOption.IGNORE_CASE).containsMatchIn(lower) &&
@@ -2278,19 +2482,80 @@ object SelfChatCopilot {
         }
     }
 
-    private fun executeAiActionPlan(
+    private fun enforceNoFakeStallGuard(
+        cleanText: String,
+        rawReply: String,
+        executedTypes: Set<String>,
+        store: BotConfigStore,
+        context: android.content.Context?,
+        selfHistory: List<ChatTurn>,
+        statusLabel: String
+    ): String {
+        val realActions = executedTypes.filter { it.isNotBlank() && it != "reply_only" }
+        val isStallingReply = Regex(
+            """(?:জানাচ্ছি|জানাবো|জানাব|চেক\s*(?:করছি|করে\s*(?:দেখছি|বলছি|জানা))|একটু\s*অপেক্ষা|সময়\s*(?:নিচ্ছে|লাগবে|দিন)|প্রক্রিয়াধীন|একটু\s*পরে\s*(?:জানা|বল)|getting\s*back\s*to\s*you|will\s*let\s*you\s*know|checking\s*now|please\s*wait)""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(rawReply)
+        if (realActions.isNotEmpty() || !isStallingReply) {
+            return rawReply
+        }
+
+        WhatsAppBotService.appendLog("Anti-Stall Guard intercepted empty promise -> running immediate audit/watch.")
+        val lower = cleanText.lowercase()
+        val wantsAsyncWatch = Regex(
+            """(?:রিপ্লাই\s*দিলে|উত্তর\s*দিলে|মেসেজ\s*দিলে|আসলে\s*(?:জানা|নক)|পাওয়ার\s*পর|পেলে\s*(?:জানা|নক)|পরে\s*আবার\s*চেক|অপেক্ষা\s*করে|নক\s*(?:দিও|করো|দেবে)|follow\s*up|watch|monitor)""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(lower)
+
+        val audit = resolveChannelAuditWithPronouns(cleanText, selfHistory, store, context)
+        val out = StringBuilder()
+        if (audit != null) {
+            out.append(store.formatContactChannelAuditReportForUser(audit))
+        } else {
+            val st = store.getDbStats()
+            val waOk = try { Wabridge.isConnected() } catch (_: Exception) { false }
+            out.appendLine("🔎 *তাৎক্ষণিক সিস্টেম ও ইনবক্স যাচাই (অপেক্ষা না করে লাইভ রিপোর্ট):*")
+            out.appendLine("• WhatsApp ব্রিজ: *${if (waOk) "Connected ($statusLabel)" else "Offline ($statusLabel)"}*")
+            out.appendLine("• সংরক্ষিত চ্যাট আর্কাইভ: *${st.totalArchiveTurns}* মেসেজ | কন্টাক্ট: *${st.savedContactCount}* | প্রোফাইল: *${st.profileCount}* | ভল্ট: *${st.vaultItemCount}*")
+            out.appendLine("• API অবস্থা: ${store.buildCompactApiAlert(store.loadSettings()).lineSequence().firstOrNull().orEmpty()}")
+            if (rawReply.isNotBlank()) {
+                out.appendLine("\nℹ️ নোট: _${rawReply.take(260)}_")
+            }
+        }
+
+        if (wantsAsyncWatch) {
+            val mins = Regex("""(\d{1,3})\s*(?:মিনিট|min)""", RegexOption.IGNORE_CASE)
+                .find(banglaDigitsToAscii(lower))?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 10
+            val watchBlock = createTrackedAgentTaskAndReport(
+                taskType = "watch_reply",
+                title = "",
+                rawQuery = cleanText,
+                explicitPhone = audit?.inspection?.phoneKey.orEmpty(),
+                explicitName = audit?.inspection?.resolvedName.orEmpty(),
+                instructionText = cleanText,
+                waitMinutes = mins,
+                store = store,
+                selfHistory = selfHistory
+            )
+            out.append("\n\n").append(watchBlock)
+        }
+        return out.toString().trim()
+    }
+
+    private fun executeAiActionPlanWithMeta(
         plan: JSONObject,
         rawMessage: String,
         store: BotConfigStore,
         groups: List<Pair<String, String>>,
         contextChatJid: String,
         context: android.content.Context?,
+        selfHistory: List<ChatTurn>,
         onSettingsChanged: (BotSettings) -> Unit
-    ): String {
+    ): Pair<String, Set<String>> {
         val replyText = plan.optString("replyText", "").ifBlank { plan.optString("confirmText", "") }.trim()
         val actions = plan.optJSONArray("actions")
         if (actions == null || actions.length() == 0) {
-            return replyText
+            return replyText to emptySet()
         }
         val rawLower = rawMessage.lowercase()
         val rawHasDontSave = Regex("""(?:সেভ\s*(?:না\s*করে|করবা\s*না|করবে\s*না|করো\s*না|ছাড়া|ছাড়া)|without\s*sav(?:e|ing)|don'?t\s*save)""", RegexOption.IGNORE_CASE).containsMatchIn(rawLower)
@@ -2300,6 +2565,7 @@ object SelfChatCopilot {
         val rawIsReadOnlyList = isSystemReadOrListClause(rawLower) || (isHistoryOrQuestionRequest(rawMessage, rawLower) && !rawHasExplicitSend)
 
         val results = mutableListOf<String>()
+        val executedTypes = LinkedHashSet<String>()
         val settings = store.loadSettings()
         val geminiKeys = store.getGeminiKeys()
         var lastTargetJid = ""
@@ -2308,6 +2574,7 @@ object SelfChatCopilot {
         for (i in 0 until actions.length()) {
             val a = actions.optJSONObject(i) ?: continue
             val type = a.optString("type", "").lowercase().trim()
+            if (type.isNotBlank()) executedTypes.add(type)
             val phone = normalizePhoneDigits(a.optString("phone", ""))
             val name = a.optString("name", "").trim()
             val style = a.optString("style", "").trim()
@@ -2318,6 +2585,42 @@ object SelfChatCopilot {
             val msg = a.optString("message", "").trim()
 
             when (type) {
+                "audit_contact_channels" -> {
+                    val queryStr = phone.ifBlank { name }.ifBlank { a.optString("query", "").trim() }.ifBlank { rawMessage }
+                    val audit = store.auditAllContactCommunicationChannels(queryStr, context)
+                        ?: resolveChannelAuditWithPronouns(rawMessage, selfHistory, store, context)
+                    if (audit != null) {
+                        WhatsAppBotService.appendLog("Gateway Channel Audit: ${audit.inspection.resolvedName} (ok=${audit.availableChannels.size}, blockers=${audit.blockers.size})")
+                        results.add(store.formatContactChannelAuditReportForUser(audit))
+                    } else {
+                        results.add("⚠️ কোন কন্টাক্ট বা নাম্বারের যোগাযোগ প্রসেস ও ইনবক্স অডিট করতে চান, তা স্পষ্টভাবে লিখুন (যেমন: *017XXXXXXXX-এর সব প্রসেস ইনবক্সে চেক দিয়ে জানাও*)।")
+                    }
+                }
+                "create_agent_task" -> {
+                    val tType = a.optString("taskType", "watch_reply").trim()
+                    val waitMin = a.optInt("waitMinutes", 10).takeIf { it > 0 } ?: 10
+                    val goal = a.optString("instruction", "").trim().ifBlank { a.optString("title", "").trim() }.ifBlank { rawMessage }
+                    val report = createTrackedAgentTaskAndReport(
+                        taskType = tType,
+                        title = a.optString("title", "").trim(),
+                        rawQuery = rawMessage,
+                        explicitPhone = phone,
+                        explicitName = name,
+                        instructionText = goal,
+                        waitMinutes = waitMin,
+                        store = store,
+                        selfHistory = selfHistory
+                    )
+                    results.add(report)
+                }
+                "list_agent_tasks" -> {
+                    results.add(formatAgentTasksListReport(store))
+                }
+                "cancel_agent_task" -> {
+                    val q = a.optString("id", "").ifBlank { a.optString("query", "") }.ifBlank { name }.ifBlank { phone }
+                    val cancelled = store.cancelAgentTask(q)
+                    results.add(if (cancelled > 0) "🚫 *$cancelled* টি ব্যাকগ্রাউন্ড এজেন্ট টাস্ক বাতিল করা হয়েছে।" else "⚠️ কোনো চলমান এজেন্ট টাস্ক পাওয়া যায়নি।")
+                }
                 "inspect_contact_history" -> {
                     val queryStr = phone.ifBlank { name }.ifBlank { a.optString("query", "").trim() }.ifBlank { rawMessage }
                     val insp = store.inspectContactHistoryAndRelationship(queryStr, 35)
@@ -2877,11 +3180,12 @@ object SelfChatCopilot {
             }
         }
         val joined = results.distinct().joinToString("\n")
-        return when {
+        val finalOut = when {
             joined.isNotBlank() && replyText.isNotBlank() && !joined.contains(replyText.take(40)) -> "$joined\n\n$replyText"
             joined.isNotBlank() -> joined
             else -> replyText
         }
+        return finalOut to executedTypes
     }
 
     private fun buildGroupPickerPrompt(groupSummaries: List<Triple<String, String, Int>>): String {
@@ -3265,6 +3569,7 @@ ${store.buildCompactApiAlert(settings)}
 • *instructions* / *delrule <#id>* / *rule on|off <#id>* -> Custom agent rules & settings
 • *gemini1 on|off* .. *gemini4 on|off* / *openrouter on|off* -> Enable/disable API slots
 • *schedules* / *cancel schedule <#id>* -> Scheduled messages & exact BD alarms
+• *tasks* / *canceltask <#id>* -> Running background Agent watches & ETA (auto knock-back)
 • *vault [query]* -> Search archived stickers, files, notes & conversations
 • *zerotoken on|off* | *smarthybrid on|off* -> Pause AI vs AI #1 Primary Gateway
 • *stories* / *groups* / *contacts* / *policies* / *profiles* / *notes* / *speech*

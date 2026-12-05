@@ -134,6 +134,27 @@ data class VaultItemRecord(
     val createdAtMs: Long
 )
 
+data class AgentTaskRecord(
+    val id: Long,
+    val taskType: String, // watch_reply, watch_inbox, delayed_check, retry_command
+    val title: String,
+    val targetJid: String,
+    val targetPhone: String,
+    val targetName: String,
+    val instructionText: String,
+    val status: String, // running, completed, not_found, failed, cancelled
+    val etaText: String,
+    val progressNote: String,
+    val resultSummary: String,
+    val baselineMsgCount: Int,
+    val createdAtMs: Long,
+    val deadlineMs: Long,
+    val nextCheckAtMs: Long,
+    val lastCheckedAtMs: Long,
+    val completedAtMs: Long,
+    val notifiedOwner: Boolean
+)
+
 data class DbStats(
     val totalArchiveTurns: Int,
     val profileCount: Int,
@@ -152,7 +173,8 @@ data class DbStats(
     val instructionCount: Int = 0,
     val customSettingCount: Int = 0,
     val pendingScheduleCount: Int = 0,
-    val vaultItemCount: Int = 0
+    val vaultItemCount: Int = 0,
+    val activeAgentTaskCount: Int = 0
 )
 
 class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
@@ -394,6 +416,32 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_vault_created ON vault_items(created_at_ms)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS agent_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                target_jid TEXT NOT NULL DEFAULT '',
+                target_phone TEXT NOT NULL DEFAULT '',
+                target_name TEXT NOT NULL DEFAULT '',
+                instruction_text TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'running',
+                eta_text TEXT NOT NULL DEFAULT '',
+                progress_note TEXT NOT NULL DEFAULT '',
+                result_summary TEXT NOT NULL DEFAULT '',
+                baseline_msg_count INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL DEFAULT 0,
+                deadline_ms INTEGER NOT NULL DEFAULT 0,
+                next_check_at_ms INTEGER NOT NULL DEFAULT 0,
+                last_checked_at_ms INTEGER NOT NULL DEFAULT 0,
+                completed_at_ms INTEGER NOT NULL DEFAULT 0,
+                notified_owner INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status, next_check_at_ms)")
 
         seedStarterDictionary(db)
         seedStarterSkills(db)
@@ -1676,12 +1724,204 @@ class WaDatabaseHelper(context: Context) : SQLiteOpenHelper(
             instructionCount = countSql("SELECT COUNT(*) FROM agent_instructions WHERE enabled = 1"),
             customSettingCount = countSql("SELECT COUNT(*) FROM custom_settings"),
             pendingScheduleCount = countSql("SELECT COUNT(*) FROM scheduled_tasks WHERE status = 'pending'"),
-            vaultItemCount = countSql("SELECT COUNT(*) FROM vault_items")
+            vaultItemCount = countSql("SELECT COUNT(*) FROM vault_items"),
+            activeAgentTaskCount = countSql("SELECT COUNT(*) FROM agent_tasks WHERE status = 'running'")
+        )
+    }
+
+    fun countTurnsForJids(chatJids: List<String>): Int = synchronized(dbLock) {
+        val cleanJids = chatJids.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanJids.isEmpty()) return@synchronized 0
+        val placeholders = cleanJids.joinToString(",") { "?" }
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM chat_archive WHERE chat_jid IN ($placeholders)",
+            cleanJids.toTypedArray()
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+    }
+
+    fun getTurnsAfterForJids(chatJids: List<String>, afterMs: Long, limit: Int = 20): List<ChatTurn> = synchronized(dbLock) {
+        val cleanJids = chatJids.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanJids.isEmpty()) return@synchronized emptyList()
+        val placeholders = cleanJids.joinToString(",") { "?" }
+        val args = cleanJids.toTypedArray() + arrayOf(afterMs.toString(), limit.toString())
+        val out = ArrayList<ChatTurn>()
+        readableDatabase.rawQuery(
+            """
+            SELECT role, text, timestamp_ms FROM chat_archive
+            WHERE chat_jid IN ($placeholders) AND timestamp_ms > ?
+            ORDER BY timestamp_ms ASC, id ASC LIMIT ?
+            """.trimIndent(),
+            args
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(ChatTurn(c.getString(0), c.getString(1), c.getLong(2)))
+            }
+        }
+        out
+    }
+
+    fun insertAgentTask(
+        taskType: String,
+        title: String,
+        targetJid: String,
+        targetPhone: String,
+        targetName: String,
+        instructionText: String,
+        etaText: String,
+        progressNote: String,
+        baselineMsgCount: Int,
+        deadlineMs: Long,
+        nextCheckAtMs: Long
+    ): Long = synchronized(dbLock) {
+        val now = System.currentTimeMillis()
+        val cv = ContentValues().apply {
+            put("task_type", taskType.ifBlank { "watch_reply" }.take(40))
+            put("title", title.trim().ifBlank { "Agent Background Check" }.take(160))
+            put("target_jid", targetJid.trim().take(120))
+            put("target_phone", targetPhone.trim().take(32))
+            put("target_name", targetName.trim().take(100))
+            put("instruction_text", instructionText.trim().take(1200))
+            put("status", "running")
+            put("eta_text", etaText.trim().take(120))
+            put("progress_note", progressNote.trim().take(500))
+            put("result_summary", "")
+            put("baseline_msg_count", baselineMsgCount)
+            put("created_at_ms", now)
+            put("deadline_ms", deadlineMs)
+            put("next_check_at_ms", nextCheckAtMs)
+            put("last_checked_at_ms", now)
+            put("completed_at_ms", 0L)
+            put("notified_owner", 0)
+        }
+        writableDatabase.insert("agent_tasks", null, cv)
+    }
+
+    private fun readAgentTaskCursor(c: android.database.Cursor): AgentTaskRecord = AgentTaskRecord(
+        id = c.getLong(0),
+        taskType = c.getString(1),
+        title = c.getString(2),
+        targetJid = c.getString(3),
+        targetPhone = c.getString(4),
+        targetName = c.getString(5),
+        instructionText = c.getString(6),
+        status = c.getString(7),
+        etaText = c.getString(8),
+        progressNote = c.getString(9),
+        resultSummary = c.getString(10),
+        baselineMsgCount = c.getInt(11),
+        createdAtMs = c.getLong(12),
+        deadlineMs = c.getLong(13),
+        nextCheckAtMs = c.getLong(14),
+        lastCheckedAtMs = c.getLong(15),
+        completedAtMs = c.getLong(16),
+        notifiedOwner = c.getInt(17) != 0
+    )
+
+    fun getActiveAgentTasks(limit: Int = 30): List<AgentTaskRecord> = synchronized(dbLock) {
+        val list = ArrayList<AgentTaskRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, task_type, title, target_jid, target_phone, target_name, instruction_text,
+                   status, eta_text, progress_note, result_summary, baseline_msg_count,
+                   created_at_ms, deadline_ms, next_check_at_ms, last_checked_at_ms, completed_at_ms, notified_owner
+            FROM agent_tasks WHERE status = 'running'
+            ORDER BY next_check_at_ms ASC, id ASC LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString())
+        ).use { c -> while (c.moveToNext()) list.add(readAgentTaskCursor(c)) }
+        list
+    }
+
+    fun getAllAgentTasks(limit: Int = 30): List<AgentTaskRecord> = synchronized(dbLock) {
+        val list = ArrayList<AgentTaskRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, task_type, title, target_jid, target_phone, target_name, instruction_text,
+                   status, eta_text, progress_note, result_summary, baseline_msg_count,
+                   created_at_ms, deadline_ms, next_check_at_ms, last_checked_at_ms, completed_at_ms, notified_owner
+            FROM agent_tasks
+            ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END ASC, id DESC LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.toString())
+        ).use { c -> while (c.moveToNext()) list.add(readAgentTaskCursor(c)) }
+        list
+    }
+
+    fun getDueAgentTasks(nowMs: Long): List<AgentTaskRecord> = synchronized(dbLock) {
+        val list = ArrayList<AgentTaskRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, task_type, title, target_jid, target_phone, target_name, instruction_text,
+                   status, eta_text, progress_note, result_summary, baseline_msg_count,
+                   created_at_ms, deadline_ms, next_check_at_ms, last_checked_at_ms, completed_at_ms, notified_owner
+            FROM agent_tasks WHERE status = 'running' AND next_check_at_ms <= ?
+            ORDER BY next_check_at_ms ASC, id ASC LIMIT 20
+            """.trimIndent(),
+            arrayOf(nowMs.toString())
+        ).use { c -> while (c.moveToNext()) list.add(readAgentTaskCursor(c)) }
+        list
+    }
+
+    fun findMatchingActiveWatchesForChat(chatJids: List<String>, phoneKey: String): List<AgentTaskRecord> = synchronized(dbLock) {
+        val active = getActiveAgentTasks(40)
+        val cleanPhone = phoneKey.filter { it.isDigit() }.takeLast(10)
+        val jidSet = chatJids.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+        active.filter { t ->
+            val tPhone = t.targetPhone.filter { it.isDigit() }.takeLast(10)
+            val tJid = t.targetJid.trim().lowercase()
+            (tJid.isNotBlank() && tJid in jidSet) ||
+                (cleanPhone.length >= 7 && tPhone == cleanPhone) ||
+                (cleanPhone.length >= 7 && tJid.contains(cleanPhone))
+        }
+    }
+
+    fun updateAgentTaskProgress(
+        id: Long,
+        status: String,
+        progressNote: String,
+        resultSummary: String,
+        nextCheckAtMs: Long,
+        lastCheckedAtMs: Long,
+        completedAtMs: Long = 0L,
+        notifiedOwner: Boolean = false
+    ) = synchronized(dbLock) {
+        val cv = ContentValues().apply {
+            put("status", status)
+            put("progress_note", progressNote.take(500))
+            if (resultSummary.isNotBlank()) put("result_summary", resultSummary.take(1500))
+            put("next_check_at_ms", nextCheckAtMs)
+            put("last_checked_at_ms", lastCheckedAtMs)
+            if (completedAtMs > 0L) put("completed_at_ms", completedAtMs)
+            if (notifiedOwner) put("notified_owner", 1)
+        }
+        writableDatabase.update("agent_tasks", cv, "id = ?", arrayOf(id.toString()))
+    }
+
+    fun cancelAgentTask(idOrQuery: String): Int = synchronized(dbLock) {
+        val clean = idOrQuery.trim().removePrefix("#").removePrefix("T").removePrefix("t")
+        if (clean.isEmpty()) return@synchronized 0
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        val cv = ContentValues().apply {
+            put("status", "cancelled")
+            put("progress_note", "Cancelled by owner")
+            put("completed_at_ms", now)
+        }
+        val idNum = clean.toLongOrNull()
+        if (idNum != null && idNum > 0L) {
+            return@synchronized db.update("agent_tasks", cv, "id = ? AND status = 'running'", arrayOf(idNum.toString()))
+        }
+        val like = "%${clean.lowercase()}%"
+        db.update(
+            "agent_tasks",
+            cv,
+            "status = 'running' AND (LOWER(target_name) LIKE ? OR LOWER(target_phone) LIKE ? OR LOWER(title) LIKE ?)",
+            arrayOf(like, like, like)
         )
     }
 
     companion object {
         private const val DB_NAME = "wanexus_brain.db"
-        private const val DB_VERSION = 5
+        private const val DB_VERSION = 6
     }
 }

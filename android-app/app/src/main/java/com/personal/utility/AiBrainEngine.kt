@@ -670,6 +670,8 @@ object AiBrainEngine {
         logsSummary: String = "none",
         contactsPermSummary: String = "unknown",
         targetedContactContext: String = "none",
+        targetedChannelAudit: String = "none",
+        activeAgentTasksSummary: String = "none",
         store: BotConfigStore? = null
     ): JSONObject? {
         if (settings.zeroTokenMode) return null
@@ -747,21 +749,32 @@ YOUR AUTONOMOUS CAPABILITIES:
         (1) ওই ব্যক্তি কে এবং আপনার সাথে সম্পর্ক কী (Profile Category, সম্বোধন/Honorific, ডাকনাম, Policy),
         (2) SQLite চ্যাট আর্কাইভে সংরক্ষিত মেসেজগুলোর আসল সারসংক্ষেপ (কোনো মেসেজ সেভ না থাকলে স্পষ্ট বলুন এখনো বটের ডাটাবেসে এই নাম্বারের চ্যাট জমা হয়নি—কখনোই বানিয়ে কিছু বলবেন না!)।
       - You may also emit `{"type":"inspect_contact_history","phone":"...","name":"..."}` if extra formatted breakdown helps, and NEVER emit "send_dm", "save_contact", "delete_contact", or "set_honorific" when the owner is only asking to check history/relationship!
+   f) COMMUNICATION PROCESS / CHANNEL AUDIT ("যোগাযোগ করার যতগুলো প্রসেস আছে সেগুলো ইনবক্সে চেক দিয়ে জানাও", "কোন কোন মাধ্যমে যোগাযোগ করা যায়"):
+      - Inspect `TARGETED COMMUNICATION CHANNEL AUDIT` and `TARGETED CONTACT HISTORY & RELATIONSHIP CONTEXT` right now AND emit `{"type":"audit_contact_channels","phone":"...","name":"..."}`!
+      - Immediately state: (1) কী কী পাওয়া গেছে / চালু প্রসেস আছে, (2) কী কী পাওয়া যায়নি বা ব্লকড আছে ও কেন।
+10. ANTI-STALL / NO FAKE "বস আমি জানাচ্ছি" RULE (CRITICAL — MANDATORY!):
+   - NEVER reply with empty stalling promises like "বস আমি জানাচ্ছি", "স্যার একটু সময় দিন আমি চেক করে জানাচ্ছি", "চেক করছি পরে বলব", or "প্রক্রিয়াধীন আছে" when "actions" is empty or only "reply_only"!
+   - If the owner asks you to check something RIGHT NOW (inbox, communication processes, contacts, settings, skills, logs, stories): all data is ALREADY loaded below or available via synchronous actions (`audit_contact_channels`, `inspect_contact_history`, `list_*`). Execute it NOW and report honestly in "replyText" what was found vs NOT found and why!
+   - ONLY when the task genuinely requires waiting for a future external event or monitoring over time (e.g. "সে রিপ্লাই দিলে আমাকে জানাও", "মেসেজ দিয়ে দেখো রিপ্লাই আসে কিনা জানাও", "১০ মিনিট ইনবক্স মনিটর করে না পেলে নক দিও", "পরে আবার চেক করে আমাকে নক করো"):
+     -> MUST emit `{"type":"create_agent_task","taskType":"watch_reply|watch_inbox|delayed_check","phone":"...","name":"...","waitMinutes":10,"instruction":"..."}`!
+     -> And in "replyText", tell the owner: (1) এখন পর্যন্ত কী পাওয়া গেছে/পাওয়া যায়নি, (2) ব্যাকগ্রাউন্ড টাস্ক চালু হয়েছে ও আনুমানিক কত মিনিট/সময় চেক করবে (ETA), (3) ফলাফল পাওয়া মাত্রই বা সময় শেষ হলেই সেলফ-চ্যাটে আবার নক করে জানাবে!
 
 OUTPUT STRICT JSON ONLY (no markdown fences):
 {
   "actions": [
     {
-      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|delete_contact|inspect_contact_history|list_skills|list_contacts|list_logs|check_permissions|list_profiles|list_groups|group_member_action|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_limit|set_cooldown|clear_pause|reply_only",
+      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|delete_contact|inspect_contact_history|audit_contact_channels|create_agent_task|list_agent_tasks|cancel_agent_task|list_skills|list_contacts|list_logs|check_permissions|list_profiles|list_groups|group_member_action|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_limit|set_cooldown|clear_pause|reply_only",
       "subAction": "add|kick|close|open|lock|unlock (only for group_member_action)",
+      "taskType": "watch_reply|watch_inbox|delayed_check|retry_command (only for create_agent_task)",
+      "waitMinutes": 10,
       "key": "setting key for update_setting (e.g. ownerName, ownerBio, ownerBoundaries, strictLogicRules, assistantTone, groupAiMode, dailyLimit, dmCooldownSec, groupCooldownSec, groupMaxPeople, zeroTokenMode, smartHybridAgent, geminiKey1Enabled, geminiKey2Enabled, geminiKey3Enabled, geminiKey4Enabled, openRouterEnabled, autoReplyEnabled, groupAiEnabled, storyAutoEnabled, reactionsEnabled, voiceReadEnabled, voiceReplyEnabled, humanTypingEnabled, ownerTakeoverEnabled, takeoverPauseMin, antiLinkEnabled, antiLinkAction, antiStickerEnabled, antiStickerAction, strictAdminModeration, skillsEnabled, or a new custom key)",
       "value": "value string for update_setting / toggle_group_feature / set_tone / set_limit / set_cooldown",
       "description": "short explanation when creating a new custom setting",
       "scope": "global OR contact name/phone OR group name/JID for save_instruction",
       "title": "short title for save_instruction or save_vault_note",
-      "instruction": "full standing rule text for save_instruction",
+      "instruction": "full standing rule text for save_instruction or watch task goal for create_agent_task",
       "category": "behavior|tone|rule|memory",
-      "id": "numeric id string for delete_instruction, toggle_instruction, cancel_schedule",
+      "id": "numeric id string for delete_instruction, toggle_instruction, cancel_schedule, cancel_agent_task",
       "query": "search keyword if id unknown",
       "scheduleTime": "YYYY-MM-DD HH:mm in BD time (Asia/Dhaka) for schedule_message",
       "delayMinutes": 0,
@@ -784,11 +797,12 @@ OUTPUT STRICT JSON ONLY (no markdown fences):
       "starter": "opening word e.g. হাই"
     }
   ],
-  "replyText": "Helpful, conversational, 100% honest Bengali/Banglish response to the owner."
+  "replyText": "Helpful, conversational, 100% honest Bengali/Banglish response with real facts (NEVER fake 'জানাচ্ছি' without a real tracked task)."
 }
 
 LIVE BOT STATE & ALL SETTINGS: $liveState
 CONTACTS_PERMISSION: $contactsPermSummary
+ACTIVE AGENT BACKGROUND TASKS (WAIT/WATCH QUEUE): $activeAgentTasksSummary
 ABSORBED SKILLS: $skillsSummary
 ACTIVE CUSTOM INSTRUCTIONS: $instructionsSummary
 CUSTOM NAMED SETTINGS: $customSettingsSummary
@@ -797,6 +811,7 @@ PERSISTENT VAULT & ARCHIVE MATCHES: $vaultSummary
 AVAILABLE GROUPS & MODERATION: $groupsSummary
 RECENT WHATSAPP STORIES/STATUSES: $storiesSummary
 TARGETED CONTACT HISTORY & RELATIONSHIP CONTEXT: $targetedContactContext
+TARGETED COMMUNICATION CHANNEL AUDIT: $targetedChannelAudit
 KNOWN CONTACTS: $savedContactsSummary
 URGENT INBOX NOTES: $inboxNotesSummary
 RECENT SYSTEM LOGS: $logsSummary

@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
 class WhatsAppBotService : Service() {
@@ -175,6 +176,7 @@ class WhatsAppBotService : Service() {
     private var audioKeepAlive: KeepAliveAudioEngine? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val scheduleLock = Any()
+    private val agentTaskLock = Any()
     @Volatile
     private var stopRequested = false
 
@@ -287,6 +289,7 @@ class WhatsAppBotService : Service() {
                         ensureForeground("WaNexus 24/7 Standby · Waiting for Data")
                     }
                     processDueScheduledTasks()
+                    processDueAgentTasks()
                 }
                 return START_STICKY
             }
@@ -302,6 +305,7 @@ class WhatsAppBotService : Service() {
                         } catch (_: Exception) {}
                     }
                     processDueScheduledTasks()
+                    processDueAgentTasks()
                 }
                 return START_STICKY
             }
@@ -348,6 +352,7 @@ class WhatsAppBotService : Service() {
                 workerExecutor.execute {
                     startBridgeIfNeeded()
                     processDueScheduledTasks()
+                    processDueAgentTasks()
                 }
                 return START_STICKY
             }
@@ -444,6 +449,227 @@ class WhatsAppBotService : Service() {
         }
         scheduleNextTaskAlarm(this)
         notifySettingsChanged()
+    }
+
+    private fun knockOwnerInSelfChat(messageText: String) {
+        val cleanMsg = messageText.trim()
+        if (cleanMsg.isBlank()) return
+        store.appendTurn("SELF_COPILOT", "assistant", cleanMsg.take(1500))
+        try {
+            val selfJid = Wabridge.getSelfJID()
+            if (Wabridge.isConnected() && selfJid.isNotBlank()) {
+                Wabridge.sendText(selfJid, cleanMsg, "", "", "", "")
+            }
+        } catch (e: Exception) {
+            appendLog("Self-Chat knock error: ${e.message}")
+        }
+        notifySettingsChanged()
+    }
+
+    private fun notifyAgentWatchesForIncomingMessage(
+        memoryJid: String,
+        rawSenderJid: String,
+        senderPhone: String,
+        senderName: String,
+        incomingText: String
+    ) = synchronized(agentTaskLock) {
+        val candidateJids = listOf(memoryJid, rawSenderJid).filter { it.isNotBlank() }.distinct()
+        val watches = store.findMatchingActiveWatchesForChat(candidateJids, senderPhone)
+            .filter { it.taskType in setOf("watch_reply", "watch_inbox") }
+        if (watches.isEmpty()) return@synchronized
+        val nowMs = System.currentTimeMillis()
+        for (task in watches) {
+            val summary = "[$senderName @ ${BotConfigStore.formatBdTime(nowMs)}]: ${incomingText.take(260)}"
+            store.updateAgentTaskProgress(
+                id = task.id,
+                status = "completed",
+                progressNote = "ইনকামিং মেসেজ পাওয়া গেছে (${BotConfigStore.formatBdTime(nowMs)})",
+                resultSummary = summary,
+                nextCheckAtMs = 0L,
+                lastCheckedAtMs = nowMs,
+                completedAtMs = nowMs,
+                notifiedOwner = true
+            )
+            val knock = buildString {
+                appendLine("✅ *[Agent Update #T${task.id}]* — *${senderName.ifBlank { task.targetName }}* থেকে নতুন মেসেজ পাওয়া গেছে!")
+                appendLine("• সময়: *${BotConfigStore.formatBdTime(nowMs)}*")
+                append("• মেসেজ: _\"${incomingText.take(400)}\"_")
+            }
+            knockOwnerInSelfChat(knock)
+            appendLog("Agent Task #T${task.id} completed via live DM from $senderName")
+        }
+    }
+
+    private fun processDueAgentTasks() = synchronized(agentTaskLock) {
+        val nowMs = System.currentTimeMillis()
+        val due = store.getDueAgentTasks(nowMs)
+        if (due.isEmpty()) return@synchronized
+
+        val waOnline = try {
+            hasInternetConnection() && Wabridge.isConnected()
+        } catch (_: Exception) {
+            false
+        }
+
+        for (task in due) {
+            try {
+                when (task.taskType) {
+                    "watch_reply", "watch_inbox" -> {
+                        val candidateJids = LinkedHashSet<String>().apply {
+                            if (task.targetJid.isNotBlank()) add(task.targetJid)
+                            if (task.targetPhone.isNotBlank()) addAll(store.findChatJidsByPhoneKey(task.targetPhone))
+                        }.toList()
+                        val newUserTurns = if (candidateJids.isNotEmpty()) {
+                            store.getTurnsAfterForJids(candidateJids, task.createdAtMs, 10)
+                                .filter { it.role == "user" }
+                        } else emptyList()
+
+                        if (newUserTurns.isNotEmpty()) {
+                            val latest = newUserTurns.last()
+                            val summary = "${task.targetName}: ${latest.text.take(260)}"
+                            store.updateAgentTaskProgress(
+                                id = task.id,
+                                status = "completed",
+                                progressNote = "নতুন মেসেজ পাওয়া গেছে (${BotConfigStore.formatBdTime(nowMs)})",
+                                resultSummary = summary,
+                                nextCheckAtMs = 0L,
+                                lastCheckedAtMs = nowMs,
+                                completedAtMs = nowMs,
+                                notifiedOwner = true
+                            )
+                            val knock = buildString {
+                                appendLine("✅ *[Agent Update #T${task.id}]* — *${task.targetName}* থেকে উত্তর/মেসেজ পাওয়া গেছে!")
+                                appendLine("• সময়: *${BotConfigStore.formatBdTime(latest.timestampMs)}*")
+                                append("• মেসেজ: _\"${latest.text.take(400)}\"_")
+                            }
+                            knockOwnerInSelfChat(knock)
+                            appendLog("Agent Task #T${task.id} completed (found ${newUserTurns.size} turns)")
+                        } else if (nowMs >= task.deadlineMs) {
+                            val reason = if (!waOnline) {
+                                "WhatsApp ব্রিজ অফলাইন থাকায় নতুন মেসেজ সিঙ্ক হয়নি"
+                            } else {
+                                "নির্ধারিত সময়সীমা (${task.etaText}) পর্যন্ত এই নাম্বার থেকে কোনো নতুন ইনকামিং মেসেজ আসেনি"
+                            }
+                            store.updateAgentTaskProgress(
+                                id = task.id,
+                                status = "not_found",
+                                progressNote = "সময় শেষ ($reason)",
+                                resultSummary = reason,
+                                nextCheckAtMs = 0L,
+                                lastCheckedAtMs = nowMs,
+                                completedAtMs = nowMs,
+                                notifiedOwner = true
+                            )
+                            val knock = buildString {
+                                appendLine("⚠️ *[Agent Update #T${task.id}]* — ফলো-আপ রিপোর্ট (পাওয়া যায়নি)")
+                                appendLine("• লক্ষ্য: *${task.targetName}*")
+                                appendLine("• ফলাফল: $reason।")
+                                append("💡 আবার চেক করতে চাইলে লিখুন: _\"${task.targetName}-কে আবার ১০ মিনিট মনিটর করো\"_")
+                            }
+                            knockOwnerInSelfChat(knock)
+                            appendLog("Agent Task #T${task.id} ended (not_found): $reason")
+                        } else {
+                            store.updateAgentTaskProgress(
+                                id = task.id,
+                                status = "running",
+                                progressNote = "সর্বশেষ চেক ${BotConfigStore.formatBdTime(nowMs)} — নতুন মেসেজ আসেনি, ২০ সেকেন্ড পর আবার চেক হবে",
+                                resultSummary = "",
+                                nextCheckAtMs = nowMs + 20_000L,
+                                lastCheckedAtMs = nowMs
+                            )
+                        }
+                    }
+                    "delayed_check" -> {
+                        val query = task.targetPhone.ifBlank { task.targetName }.ifBlank { task.instructionText }
+                        val audit = store.auditAllContactCommunicationChannels(query, this)
+                        val msg = if (audit != null) {
+                            "✅ *[Agent Update #T${task.id}]* — সম্পূর্ণ যাচাই সম্পন্ন:\n\n${store.formatContactChannelAuditReportForUser(audit)}"
+                        } else {
+                            "⚠️ *[Agent Update #T${task.id}]* — যাচাই সম্পন্ন হয়েছে, তবে নির্দিষ্ট কোনো কন্টাক্ট বা প্রসেস ডেটা পাওয়া যায়নি (${task.instructionText.take(80)})।"
+                        }
+                        store.updateAgentTaskProgress(
+                            id = task.id,
+                            status = if (audit != null) "completed" else "not_found",
+                            progressNote = "অডিট সম্পন্ন",
+                            resultSummary = msg.take(400),
+                            nextCheckAtMs = 0L,
+                            lastCheckedAtMs = nowMs,
+                            completedAtMs = nowMs,
+                            notifiedOwner = true
+                        )
+                        knockOwnerInSelfChat(msg)
+                    }
+                    "retry_command" -> {
+                        if (!waOnline && nowMs < task.deadlineMs) {
+                            store.updateAgentTaskProgress(
+                                id = task.id,
+                                status = "running",
+                                progressNote = "WhatsApp অনলাইন হওয়ার অপেক্ষায়...",
+                                resultSummary = "",
+                                nextCheckAtMs = nowMs + 20_000L,
+                                lastCheckedAtMs = nowMs
+                            )
+                        } else {
+                            val reply = SelfChatCopilot.handleCommand(
+                                rawText = task.instructionText,
+                                store = store,
+                                statusLabel = currentStatus,
+                                contextChatJid = "",
+                                contextGroupName = "",
+                                context = this
+                            ) { _ -> notifySettingsChanged() }
+                            store.updateAgentTaskProgress(
+                                id = task.id,
+                                status = "completed",
+                                progressNote = "পুনঃচেষ্টা সম্পন্ন",
+                                resultSummary = reply.take(400),
+                                nextCheckAtMs = 0L,
+                                lastCheckedAtMs = nowMs,
+                                completedAtMs = nowMs,
+                                notifiedOwner = true
+                            )
+                            knockOwnerInSelfChat("✅ *[Agent Retry #T${task.id}]* — ফলাফল:\n\n$reply")
+                        }
+                    }
+                    else -> {
+                        store.updateAgentTaskProgress(
+                            id = task.id,
+                            status = "completed",
+                            progressNote = "সম্পন্ন",
+                            resultSummary = task.progressNote,
+                            nextCheckAtMs = 0L,
+                            lastCheckedAtMs = nowMs,
+                            completedAtMs = nowMs,
+                            notifiedOwner = true
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                appendLog("Agent Task #T${task.id} error: ${e.message}")
+                if (nowMs >= task.deadlineMs) {
+                    store.updateAgentTaskProgress(
+                        id = task.id,
+                        status = "failed",
+                        progressNote = "Error: ${e.message}",
+                        resultSummary = e.message ?: "Unknown error",
+                        nextCheckAtMs = 0L,
+                        lastCheckedAtMs = nowMs,
+                        completedAtMs = nowMs,
+                        notifiedOwner = true
+                    )
+                    knockOwnerInSelfChat("❌ *[Agent Task #T${task.id}]* সম্পন্ন করা যায়নি: ${e.message}")
+                } else {
+                    store.updateAgentTaskProgress(
+                        id = task.id,
+                        status = "running",
+                        progressNote = "Retry after error: ${e.message}",
+                        resultSummary = "",
+                        nextCheckAtMs = nowMs + 25_000L,
+                        lastCheckedAtMs = nowMs
+                    )
+                }
+            }
+        }
     }
 
     private fun startBridgeIfNeeded() {
@@ -684,17 +910,34 @@ class WhatsAppBotService : Service() {
                 }
             }
             if (selfInput.isBlank()) return
-            val reply = SelfChatCopilot.handleCommand(
-                rawText = selfInput,
-                store = store,
-                statusLabel = currentStatus,
-                contextChatJid = "",
-                contextGroupName = "",
-                context = this
-            ) { updated ->
-                appendLog("Settings updated via Self-Chat.")
-                ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
-                notifySettingsChanged()
+            val commandDone = AtomicBoolean(false)
+            val progressAckFuture = watchdogExecutor.schedule({
+                if (!commandDone.get()) {
+                    try {
+                        if (Wabridge.isConnected()) {
+                            val ack = "⏳ *আপনার কাজটি প্রসেস হচ্ছে...*\n• ডাটাবেস ও AI ইঞ্জিন যাচাই চলছে (আনুমানিক সময়: ~১০–২০ সেকেন্ড)।\n• ফলাফল পেলেই এখানে জানাচ্ছি।"
+                            Wabridge.sendText(chatJid, ack, msgId, rawSenderJid, selfInput.take(80), "")
+                        }
+                    } catch (_: Exception) {}
+                }
+            }, 4L, TimeUnit.SECONDS)
+
+            val reply = try {
+                SelfChatCopilot.handleCommand(
+                    rawText = selfInput,
+                    store = store,
+                    statusLabel = currentStatus,
+                    contextChatJid = "",
+                    contextGroupName = "",
+                    context = this
+                ) { updated ->
+                    appendLog("Settings updated via Self-Chat.")
+                    ensureForeground("WaNexus: ${if (updated.masterEnabled) "Active" else "Paused"}")
+                    notifySettingsChanged()
+                }
+            } finally {
+                commandDone.set(true)
+                progressAckFuture.cancel(false)
             }
             val selfQuoteFallback = selfInput.ifBlank { "[Self-Chat Command]" }
             sendHumanizedText(chatJid, rawSenderJid, msgId, reply, msgId, rawSenderJid, selfQuoteFallback, settings, markReadFirst = false, useHumanDelay = false)
@@ -1109,6 +1352,11 @@ class WhatsAppBotService : Service() {
                 "sticker" -> "[Sticker]"
                 else -> "[Message]"
             }
+        }
+
+        // Notify any active Agent watch tasks immediately when a DM arrives (before cooldown/mute checks)
+        if (!isGroup) {
+            notifyAgentWatchesForIncomingMessage(memoryJid, rawSenderJid, senderPhone, senderName, effectiveText)
         }
 
         // Contact policy check (mute_ai applies to both DM & Group)
@@ -2263,6 +2511,7 @@ class WhatsAppBotService : Service() {
                     Wabridge.reconnectIfNeeded(dbFile)
                     processDueScheduledTasks()
                 }
+                processDueAgentTasks()
             } catch (_: Exception) {
             }
         }, 20L, 20L, TimeUnit.SECONDS)
