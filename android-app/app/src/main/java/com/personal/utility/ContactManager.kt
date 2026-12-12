@@ -3,7 +3,9 @@ package com.personal.utility
 import android.Manifest
 import android.content.ContentProviderOperation
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.provider.ContactsContract
 
 data class ContactDeleteResult(
@@ -261,5 +263,93 @@ object ContactManager {
             WhatsAppBotService.appendLog("Device Contact Deleted ($deleted): $clean")
         }
         return deleted to if (deleted > 0) "Deleted $deleted from Phone Contacts" else "No Phone Contacts row deleted"
+    }
+
+    fun resolveInstalledWhatsAppPackage(context: Context): String {
+        val pm = context.packageManager
+        for (pkg in listOf("com.whatsapp", "com.whatsapp.w4b")) {
+            val installed = try {
+                pm.getPackageInfo(pkg, 0)
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (installed) return pkg
+        }
+        return ""
+    }
+
+    fun buildWhatsAppCallIntent(
+        context: Context,
+        phoneRaw: String,
+        videoCall: Boolean = false
+    ): Pair<Intent?, String> {
+        val digits = SelfChatCopilot.banglaDigitsToAscii(phoneRaw).filter { it.isDigit() }.let { d ->
+            when {
+                d.startsWith("01") && d.length == 11 -> "88$d"
+                d.startsWith("1") && d.length == 10 -> "880$d"
+                else -> d
+            }
+        }
+        val phoneKey = BotConfigStore.normalizePhoneKey(digits)
+        if (phoneKey.length < 7) {
+            return null to "কল করার জন্য সঠিক ফোন নাম্বার পাওয়া যায়নি।"
+        }
+        val waPkg = resolveInstalledWhatsAppPackage(context)
+        if (waPkg.isEmpty()) {
+            return null to "এই ফোনে WhatsApp বা WhatsApp Business অ্যাপ ইনস্টল করা পাওয়া যায়নি।"
+        }
+
+        val mimeType = if (videoCall) {
+            "vnd.android.cursor.item/vnd.com.whatsapp.video.call"
+        } else {
+            "vnd.android.cursor.item/vnd.com.whatsapp.voip.call"
+        }
+
+        if (hasReadPermission(context)) {
+            val rawIds = findRawContactIdsByPhone(context, phoneKey)
+            if (rawIds.isNotEmpty()) {
+                val projection = arrayOf(
+                    ContactsContract.Data._ID,
+                    ContactsContract.Data.RAW_CONTACT_ID,
+                    ContactsContract.Data.MIMETYPE
+                )
+                try {
+                    val placeholders = rawIds.joinToString(",") { "?" }
+                    val selection = "${ContactsContract.Data.RAW_CONTACT_ID} IN ($placeholders) AND ${ContactsContract.Data.MIMETYPE}=?"
+                    val args = (rawIds.map { it.toString() } + mimeType).toTypedArray()
+                    context.contentResolver.query(
+                        ContactsContract.Data.CONTENT_URI,
+                        projection,
+                        selection,
+                        args,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idIdx = cursor.getColumnIndex(ContactsContract.Data._ID)
+                            val dataId = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
+                            if (dataId > 0L) {
+                                val dataUri = Uri.withAppendedPath(ContactsContract.Data.CONTENT_URI, dataId.toString())
+                                val callIntent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(dataUri, mimeType)
+                                    setPackage(waPkg)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                return callIntent to "direct_voip"
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    WhatsAppBotService.appendLog("ContactManager WhatsApp call query error: ${e.message}")
+                }
+            }
+        }
+
+        // Fallback: open direct WhatsApp chat/call screen via wa.me if phonebook VoIP row is absent
+        val chatIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$digits")).apply {
+            setPackage(waPkg)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return chatIntent to "wa_me_chat"
     }
 }

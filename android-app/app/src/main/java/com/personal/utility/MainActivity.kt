@@ -35,16 +35,21 @@ import wabridge.Wabridge
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 
-class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
+class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener, PendingConfirmationListener {
 
     companion object {
         private const val REQ_CONTACTS_PERMISSION = 102
         private const val REQ_ALL_RUNTIME_PERMS = 103
+        private const val REQ_RECORD_AUDIO_PERMISSION = 104
         private const val REQ_PICK_ZIP_OR_BACKUP = 301
         private const val REQ_PICK_VOICE_SAMPLE = 302
+        private const val REQ_PICK_API_ENV_FILE = 303
 
         @Volatile
         private var activeRef: WeakReference<MainActivity>? = null
+
+        @Volatile
+        private var isActivityForeground: Boolean = false
 
         fun launchInstallerDialog(intent: Intent): Boolean {
             val act = activeRef?.get() ?: return false
@@ -54,6 +59,19 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                     act.startActivity(intent)
                 } catch (e: Exception) {
                     WhatsAppBotService.appendLog("Installer launch failed: ${e.message}")
+                }
+            }
+            return true
+        }
+
+        fun launchExternalIntent(intent: Intent): Boolean {
+            val act = activeRef?.get() ?: return false
+            if (!isActivityForeground || act.isFinishing || act.isDestroyed) return false
+            act.runOnUiThread {
+                try {
+                    act.startActivity(intent)
+                } catch (e: Exception) {
+                    WhatsAppBotService.appendLog("External Intent launch failed: ${e.message}")
                 }
             }
             return true
@@ -75,6 +93,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         val slotId: String,
         val label: String,
         val input: EditText,
+        val testBtn: Button,
         val enabledSwitch: Switch,
         val editBtn: Button,
         val delBtn: Button,
@@ -107,12 +126,19 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var pairingCodeText: TextView
     private lateinit var pairingTimerText: TextView
     private lateinit var apiStatusBadge: TextView
+    private lateinit var apiTotalTokensBadge: TextView
+    private lateinit var btnImportEnvFile: Button
     private lateinit var apiDiagnosticsText: TextView
     private lateinit var geminiKey1Input: EditText
     private lateinit var geminiKey2Input: EditText
     private lateinit var geminiKey3Input: EditText
     private lateinit var geminiKey4Input: EditText
     private lateinit var openRouterKeyInput: EditText
+    private lateinit var btnTestGemini1: Button
+    private lateinit var btnTestGemini2: Button
+    private lateinit var btnTestGemini3: Button
+    private lateinit var btnTestGemini4: Button
+    private lateinit var btnTestOpenRouter: Button
     private lateinit var switchGemini1Enabled: Switch
     private lateinit var switchGemini2Enabled: Switch
     private lateinit var switchGemini3Enabled: Switch
@@ -148,6 +174,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var switchStoryAuto: Switch
     private lateinit var switchAntiLink: Switch
     private lateinit var switchAntiSticker: Switch
+    private lateinit var switchStrictAdminMod: Switch
     private lateinit var switchHumanTyping: Switch
     private lateinit var switchSelfChat: Switch
     private lateinit var switchRealtimeRead: Switch
@@ -199,6 +226,20 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     private lateinit var btnRefreshDbStats: Button
     private lateinit var logText: TextView
 
+    private lateinit var hudVoiceStatusText: TextView
+    private lateinit var hudVoiceTranscriptText: TextView
+    private lateinit var btnHudVoiceMic: Button
+    private lateinit var btnHudVoiceStop: Button
+    private lateinit var switchHandsFreeVoice: Switch
+    private lateinit var btnSelfChatVoiceMic: Button
+
+    private var activeConfirmationDialog: AlertDialog? = null
+    private var activeConfirmationId: String = ""
+    private var activeDialogMicBtn: Button? = null
+    private var activeDialogVoiceHint: TextView? = null
+    private var isListeningVoice = false
+    private var pendingVoiceAfterPermissionForDialog = false
+
     private val toneOptions = listOf("witty_flirty", "warm_polite", "executive_formal", "sharp_shut_down")
     private val groupModeOptions = listOf("smart_blend", "mention_only", "active_chat")
 
@@ -227,18 +268,35 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         super.onStart()
         activeRef = WeakReference(this)
         WhatsAppBotService.addUiListener(this)
+        BotConfigStore.registerPendingConfirmationListener(this)
         refreshBatteryStatus()
         refreshPermissionStatus()
         loadUiFromStore()
         refreshSpeechEngineStatus(showToast = false)
+        store.getPendingConfirmation()?.let { showAgentConfirmationPopup(it) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isActivityForeground = true
+    }
+
+    override fun onPause() {
+        isActivityForeground = false
+        super.onPause()
     }
 
     override fun onStop() {
+        isActivityForeground = false
+        BotConfigStore.unregisterPendingConfirmationListener(this)
         WhatsAppBotService.removeUiListener(this)
         super.onStop()
     }
 
     override fun onDestroy() {
+        VoiceEngine.cancelLiveVoiceCommand()
+        VoiceEngine.stopSpeaking()
+        dismissConfirmationDialog()
         globalLayoutListener?.let { listener ->
             try {
                 window.decorView.viewTreeObserver.removeOnGlobalLayoutListener(listener)
@@ -278,12 +336,19 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         pairingCodeText = findViewById(R.id.pairingCodeText)
         pairingTimerText = findViewById(R.id.pairingTimerText)
         apiStatusBadge = findViewById(R.id.apiStatusBadge)
+        apiTotalTokensBadge = findViewById(R.id.apiTotalTokensBadge)
+        btnImportEnvFile = findViewById(R.id.btnImportEnvFile)
         apiDiagnosticsText = findViewById(R.id.apiDiagnosticsText)
         geminiKey1Input = findViewById(R.id.geminiKey1Input)
         geminiKey2Input = findViewById(R.id.geminiKey2Input)
         geminiKey3Input = findViewById(R.id.geminiKey3Input)
         geminiKey4Input = findViewById(R.id.geminiKey4Input)
         openRouterKeyInput = findViewById(R.id.openRouterKeyInput)
+        btnTestGemini1 = findViewById(R.id.btnTestGemini1)
+        btnTestGemini2 = findViewById(R.id.btnTestGemini2)
+        btnTestGemini3 = findViewById(R.id.btnTestGemini3)
+        btnTestGemini4 = findViewById(R.id.btnTestGemini4)
+        btnTestOpenRouter = findViewById(R.id.btnTestOpenRouter)
         switchGemini1Enabled = findViewById(R.id.switchGemini1Enabled)
         switchGemini2Enabled = findViewById(R.id.switchGemini2Enabled)
         switchGemini3Enabled = findViewById(R.id.switchGemini3Enabled)
@@ -319,6 +384,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         switchStoryAuto = findViewById(R.id.switchStoryAuto)
         switchAntiLink = findViewById(R.id.switchAntiLink)
         switchAntiSticker = findViewById(R.id.switchAntiSticker)
+        switchStrictAdminMod = findViewById(R.id.switchStrictAdminMod)
         switchHumanTyping = findViewById(R.id.switchHumanTyping)
         switchSelfChat = findViewById(R.id.switchSelfChat)
         switchRealtimeRead = findViewById(R.id.switchRealtimeRead)
@@ -369,6 +435,12 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         btnQuickChannels = findViewById(R.id.btnQuickChannels)
         btnRefreshDbStats = findViewById(R.id.btnRefreshDbStats)
         logText = findViewById(R.id.logText)
+        hudVoiceStatusText = findViewById(R.id.hudVoiceStatusText)
+        hudVoiceTranscriptText = findViewById(R.id.hudVoiceTranscriptText)
+        btnHudVoiceMic = findViewById(R.id.btnHudVoiceMic)
+        btnHudVoiceStop = findViewById(R.id.btnHudVoiceStop)
+        switchHandsFreeVoice = findViewById(R.id.switchHandsFreeVoice)
+        btnSelfChatVoiceMic = findViewById(R.id.btnSelfChatVoiceMic)
     }
 
     private fun selectTab(tabIndex: Int) {
@@ -456,7 +528,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         )
     }
 
-    private fun executeSelfChatCommandFromApp(rawCmd: String) {
+    private fun executeSelfChatCommandFromApp(rawCmd: String, source: String = "app_console") {
         val clean = rawCmd.trim()
         if (clean.isEmpty()) {
             Toast.makeText(this, "Enter a command first.", Toast.LENGTH_SHORT).show()
@@ -470,7 +542,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                 statusLabel = WhatsAppBotService.currentStatus,
                 contextChatJid = "",
                 contextGroupName = "",
-                context = this@MainActivity
+                context = this@MainActivity,
+                source = source
             ) { _ ->
                 WhatsAppBotService.notifySettingsChanged()
             }
@@ -489,13 +562,302 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                     mirroredNote = "\n\n⚠️ Executed in App, WA mirror note: ${e.message}"
                 }
             }
-            WhatsAppBotService.appendLog("App Console Command: ${clean.take(50)}")
+            WhatsAppBotService.appendLog("App Console Command ($source): ${clean.take(50)}")
+            val pendingAfter = store.getPendingConfirmation()
+            val handsFree = store.loadSettings().handsFreeVoiceEnabled
             runOnUiThread {
                 loadUiFromStore()
                 selfChatOutputText.text = "$reply$mirroredNote"
+                hudVoiceTranscriptText.text = reply.replace("*", "").replace("`", "").lines().firstOrNull { it.isNotBlank() }?.take(120)
+                    ?: "সম্পন্ন হয়েছে।"
                 onProgressUpdate("self_chat", 100, 0, "Self-Chat command synced")
+                if (pendingAfter != null) {
+                    showAgentConfirmationPopup(pendingAfter)
+                } else if (source == "app_voice" && handsFree && reply.isNotBlank()) {
+                    val spokenSummary = reply.lines().take(4).joinToString(". ").take(320)
+                    hudVoiceStatusText.text = "🔊 এজেন্ট উত্তর বলছে..."
+                    VoiceEngine.speakAsync(this@MainActivity, spokenSummary) {
+                        hudVoiceStatusText.text = "🎙️ Futuristic Voice Agent · Ready (bn-BD / en-US)"
+                    }
+                }
             }
         }
+    }
+
+    private fun executeConfirmationDecision(choiceIndex: Int?, approve: Boolean) {
+        VoiceEngine.stopSpeaking()
+        VoiceEngine.cancelLiveVoiceCommand()
+        resetVoiceMicVisuals()
+        onProgressUpdate("confirm_exec", 35, 1, if (approve) "Executing confirmed action..." else "Cancelling action...")
+        ioExecutor.execute {
+            val reply = SelfChatCopilot.resolvePendingConfirmation(
+                choiceIndex = choiceIndex,
+                approve = approve,
+                store = store,
+                statusLabel = WhatsAppBotService.currentStatus,
+                context = this@MainActivity
+            ) { _ ->
+                WhatsAppBotService.notifySettingsChanged()
+            }
+            if (switchMirrorWaSelfChat.isChecked) {
+                try {
+                    val selfJid = Wabridge.getSelfJID()
+                    if (Wabridge.isConnected() && selfJid.isNotBlank()) {
+                        Wabridge.sendText(selfJid, "📱 *[Agent Confirmation Result]*\n\n$reply", "", "", "", "")
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            val handsFree = store.loadSettings().handsFreeVoiceEnabled
+            val nextPending = store.getPendingConfirmation()
+            runOnUiThread {
+                loadUiFromStore()
+                selfChatOutputText.text = reply
+                hudVoiceTranscriptText.text = reply.replace("*", "").replace("`", "").lines().firstOrNull { it.isNotBlank() }?.take(120) ?: ""
+                onProgressUpdate("confirm_exec", 100, 0, if (approve) "Confirmed action completed" else "Action cancelled")
+                if (nextPending != null) {
+                    showAgentConfirmationPopup(nextPending)
+                } else if (handsFree && reply.isNotBlank()) {
+                    val spoken = reply.lines().take(3).joinToString(". ").take(260)
+                    hudVoiceStatusText.text = "🔊 এজেন্ট উত্তর বলছে..."
+                    VoiceEngine.speakAsync(this@MainActivity, spoken) {
+                        hudVoiceStatusText.text = "🎙️ Futuristic Voice Agent · Ready (bn-BD / en-US)"
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onPendingConfirmationChanged(pending: PendingAgentConfirmation?) {
+        runOnUiThread {
+            if (pending == null) {
+                dismissConfirmationDialog()
+            } else {
+                showAgentConfirmationPopup(pending)
+            }
+        }
+    }
+
+    private fun dismissConfirmationDialog() {
+        try {
+            activeConfirmationDialog?.dismiss()
+        } catch (_: Exception) {
+        }
+        activeConfirmationDialog = null
+        activeConfirmationId = ""
+        activeDialogMicBtn = null
+        activeDialogVoiceHint = null
+    }
+
+    private fun showAgentConfirmationPopup(pending: PendingAgentConfirmation) {
+        if (isFinishing || isDestroyed) return
+        if (activeConfirmationDialog?.isShowing == true && activeConfirmationId == pending.id) return
+        dismissConfirmationDialog()
+
+        val view = layoutInflater.inflate(R.layout.dialog_agent_confirmation, null)
+        val titleTv = view.findViewById<TextView>(R.id.confirmTitleText)
+        val summaryTv = view.findViewById<TextView>(R.id.confirmSummaryText)
+        val candidatesBox = view.findViewById<LinearLayout>(R.id.confirmCandidatesContainer)
+        val hintTv = view.findViewById<TextView>(R.id.confirmVoiceHintText)
+        val micBtn = view.findViewById<Button>(R.id.confirmVoiceMicBtn)
+        val cancelBtn = view.findViewById<Button>(R.id.confirmCancelBtn)
+        val approveBtn = view.findViewById<Button>(R.id.confirmApproveBtn)
+
+        titleTv.text = pending.title.replace("*", "")
+        summaryTv.text = pending.summary.replace("*", "")
+        candidatesBox.removeAllViews()
+
+        val density = resources.displayMetrics.density
+        for (cand in pending.candidates) {
+            val optBtn = Button(this).apply {
+                setBackgroundResource(R.drawable.bg_futuristic_option_item)
+                isAllCaps = false
+                setTextColor(Color.parseColor("#F8FAFC"))
+                textSize = 13f
+                gravity = android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL
+                val padH = (14 * density).toInt()
+                val padV = (10 * density).toInt()
+                setPadding(padH, padV, padH, padV)
+                val detailPart = if (cand.detail.isNotBlank() && cand.detail != cand.label) "\n   ${cand.detail}" else ""
+                text = "${cand.index}. ${cand.label}$detailPart"
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = (8 * density).toInt()
+                }
+                setOnClickListener {
+                    dismissConfirmationDialog()
+                    executeConfirmationDecision(choiceIndex = cand.index - 1, approve = true)
+                }
+            }
+            candidatesBox.addView(optBtn)
+        }
+
+        if (pending.requiresSelection && pending.candidates.size > 1) {
+            approveBtn.visibility = View.GONE
+            hintTv.text = "🎙️ তালিকা থেকে ট্যাপ করুন অথবা মুখে বলুন: '১ নম্বর', '২ নম্বর' বা 'না'"
+        } else {
+            approveBtn.visibility = View.VISIBLE
+            hintTv.text = "🎙️ মুখে বলুন: 'হ্যাঁ' / 'কনফার্ম' অথবা 'না' / 'বাতিল'"
+            approveBtn.setOnClickListener {
+                dismissConfirmationDialog()
+                val idx = if (pending.candidates.isNotEmpty()) 0 else null
+                executeConfirmationDecision(choiceIndex = idx, approve = true)
+            }
+        }
+
+        cancelBtn.setOnClickListener {
+            dismissConfirmationDialog()
+            executeConfirmationDecision(choiceIndex = null, approve = false)
+        }
+
+        micBtn.setOnClickListener {
+            startVoiceCommandCapture(forDialog = true)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(view)
+            .setCancelable(true)
+            .create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.setOnCancelListener {
+            val closedId = activeConfirmationId
+            activeConfirmationDialog = null
+            activeConfirmationId = ""
+            activeDialogMicBtn = null
+            activeDialogVoiceHint = null
+            if (closedId == pending.id && store.getPendingConfirmation()?.id == pending.id) {
+                executeConfirmationDecision(choiceIndex = null, approve = false)
+            }
+        }
+
+        activeConfirmationDialog = dialog
+        activeConfirmationId = pending.id
+        activeDialogMicBtn = micBtn
+        activeDialogVoiceHint = hintTv
+        dialog.show()
+
+        if (store.loadSettings().handsFreeVoiceEnabled) {
+            val spokenPrompt = buildString {
+                append(pending.title.replace("*", ""))
+                append(". ")
+                append(pending.summary.replace("*", ""))
+                if (pending.candidates.isNotEmpty() && pending.requiresSelection) {
+                    append(". অপশন: ")
+                    pending.candidates.take(4).forEach { c ->
+                        append("${c.index} নম্বর ${c.label}. ")
+                    }
+                    append("নম্বর বলুন অথবা না বলুন।")
+                } else {
+                    append(". নিশ্চিত করতে হ্যাঁ বলুন, বা না বলুন।")
+                }
+            }
+            VoiceEngine.speakAsync(this, spokenPrompt) {
+                if (activeConfirmationDialog?.isShowing == true &&
+                    activeConfirmationId == pending.id &&
+                    VoiceEngine.hasRecordAudioPermission(this@MainActivity)
+                ) {
+                    startVoiceCommandCapture(forDialog = true)
+                }
+            }
+        }
+    }
+
+    private fun resetVoiceMicVisuals() {
+        isListeningVoice = false
+        btnHudVoiceMic.setBackgroundResource(R.drawable.bg_futuristic_mic_btn)
+        btnHudVoiceMic.text = "🎙️ বলুন / Voice Command"
+        btnSelfChatVoiceMic.setBackgroundResource(R.drawable.bg_futuristic_mic_btn)
+        btnSelfChatVoiceMic.text = "🎙️ বলুন"
+        activeDialogMicBtn?.setBackgroundResource(R.drawable.bg_futuristic_mic_btn)
+        activeDialogMicBtn?.text = "🎙️ মুখে উত্তর দিন (Voice Confirm)"
+    }
+
+    private fun stopAllVoiceActivity() {
+        VoiceEngine.cancelLiveVoiceCommand()
+        VoiceEngine.stopSpeaking()
+        resetVoiceMicVisuals()
+        hudVoiceStatusText.text = "⏹️ ভয়েস থামানো হয়েছে · Ready"
+        activeDialogVoiceHint?.text = "🎙️ মাইক বাটনে চাপ দিয়ে উত্তর দিন"
+    }
+
+    private fun startVoiceCommandCapture(forDialog: Boolean) {
+        VoiceEngine.stopSpeaking()
+        if (!VoiceEngine.hasRecordAudioPermission(this)) {
+            pendingVoiceAfterPermissionForDialog = forDialog
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO_PERMISSION)
+            return
+        }
+        isListeningVoice = true
+        hudVoiceStatusText.text = "🔴 শুনছি... বাংলা বা ইংরেজিতে বলুন"
+        hudVoiceTranscriptText.text = "🎙️ কথা বলুন..."
+        btnHudVoiceMic.setBackgroundResource(R.drawable.bg_futuristic_mic_listening)
+        btnHudVoiceMic.text = "🔴 শুনছি..."
+        btnSelfChatVoiceMic.setBackgroundResource(R.drawable.bg_futuristic_mic_listening)
+        btnSelfChatVoiceMic.text = "🔴 শুনছি..."
+        if (forDialog) {
+            activeDialogMicBtn?.setBackgroundResource(R.drawable.bg_futuristic_mic_listening)
+            activeDialogMicBtn?.text = "🔴 শুনছি... বলুন"
+            activeDialogVoiceHint?.text = "🎙️ শুনছি... বলুন '১ নম্বর', 'হ্যাঁ' বা 'না'"
+        }
+
+        VoiceEngine.listenLiveVoiceCommand(
+            context = this,
+            localeTag = "bn-BD",
+            onPartial = { partial ->
+                hudVoiceTranscriptText.text = "🎙️ $partial"
+                if (forDialog) {
+                    activeDialogVoiceHint?.text = "🎙️ শুনছি: $partial"
+                }
+            },
+            onResult = { spoken ->
+                resetVoiceMicVisuals()
+                hudVoiceStatusText.text = "✅ শুনেছি (প্রসেস হচ্ছে...)"
+                hudVoiceTranscriptText.text = "🗣️ \"$spoken\""
+                if (forDialog) {
+                    val pending = store.getPendingConfirmation()
+                    if (pending != null) {
+                        val decision = VoiceEngine.parseSpokenConfirmationDecision(spoken, pending.candidates.size)
+                        when (decision.kind) {
+                            "cancel" -> {
+                                dismissConfirmationDialog()
+                                executeConfirmationDecision(choiceIndex = null, approve = false)
+                            }
+                            "select" -> {
+                                dismissConfirmationDialog()
+                                executeConfirmationDecision(choiceIndex = decision.optionIndex, approve = true)
+                            }
+                            "confirm" -> {
+                                if (!pending.requiresSelection || pending.candidates.size <= 1) {
+                                    dismissConfirmationDialog()
+                                    val idx = if (pending.candidates.isNotEmpty()) 0 else null
+                                    executeConfirmationDecision(choiceIndex = idx, approve = true)
+                                } else {
+                                    activeDialogVoiceHint?.text = "⚠️ বলুন কোন নম্বর চান (১ থেকে ${pending.candidates.size})"
+                                    if (store.loadSettings().handsFreeVoiceEnabled) {
+                                        VoiceEngine.speakAsync(this@MainActivity, "দয়া করে ১ থেকে ${pending.candidates.size}-এর মধ্যে নম্বর বলুন")
+                                    }
+                                }
+                            }
+                            else -> {
+                                activeDialogVoiceHint?.text = "⚠️ \"$spoken\" স্পষ্ট হয়নি — বলুন ১, ২, হ্যাঁ বা না"
+                            }
+                        }
+                    }
+                } else {
+                    selfChatCommandInput.setText(spoken)
+                    executeSelfChatCommandFromApp(spoken, source = "app_voice")
+                }
+            },
+            onError = { err ->
+                resetVoiceMicVisuals()
+                hudVoiceStatusText.text = "⚠️ $err"
+                if (forDialog) {
+                    activeDialogVoiceHint?.text = "⚠️ $err"
+                }
+            }
+        )
     }
 
     private fun refreshBatteryStatus() {
@@ -787,11 +1149,11 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     }
 
     private fun slotRows(): List<KeySlotUi> = listOf(
-        KeySlotUi("gemini_1", "Gemini Key #1", geminiKey1Input, switchGemini1Enabled, btnEditGemini1, btnRemoveGemini1, statusGemini1Text),
-        KeySlotUi("gemini_2", "Gemini Key #2", geminiKey2Input, switchGemini2Enabled, btnEditGemini2, btnRemoveGemini2, statusGemini2Text),
-        KeySlotUi("gemini_3", "Gemini Key #3", geminiKey3Input, switchGemini3Enabled, btnEditGemini3, btnRemoveGemini3, statusGemini3Text),
-        KeySlotUi("gemini_4", "Gemini Key #4", geminiKey4Input, switchGemini4Enabled, btnEditGemini4, btnRemoveGemini4, statusGemini4Text),
-        KeySlotUi("openrouter", "OpenRouter Key", openRouterKeyInput, switchOpenRouterEnabled, btnEditOpenRouter, btnRemoveOpenRouter, statusOpenRouterText)
+        KeySlotUi("gemini_1", "Gemini Key #1", geminiKey1Input, btnTestGemini1, switchGemini1Enabled, btnEditGemini1, btnRemoveGemini1, statusGemini1Text),
+        KeySlotUi("gemini_2", "Gemini Key #2", geminiKey2Input, btnTestGemini2, switchGemini2Enabled, btnEditGemini2, btnRemoveGemini2, statusGemini2Text),
+        KeySlotUi("gemini_3", "Gemini Key #3", geminiKey3Input, btnTestGemini3, switchGemini3Enabled, btnEditGemini3, btnRemoveGemini3, statusGemini3Text),
+        KeySlotUi("gemini_4", "Gemini Key #4", geminiKey4Input, btnTestGemini4, switchGemini4Enabled, btnEditGemini4, btnRemoveGemini4, statusGemini4Text),
+        KeySlotUi("openrouter", "OpenRouter Key", openRouterKeyInput, btnTestOpenRouter, switchOpenRouterEnabled, btnEditOpenRouter, btnRemoveOpenRouter, statusOpenRouterText)
     )
 
     private fun storedKeyForSlot(s: BotSettings, slotId: String): String = when (slotId) {
@@ -856,6 +1218,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         switchStoryAuto.isChecked = s.storyAutoEnabled
         switchAntiLink.isChecked = s.antiLinkEnabled
         switchAntiSticker.isChecked = s.antiStickerEnabled
+        switchStrictAdminMod.isChecked = s.strictAdminModeration
         switchHumanTyping.isChecked = s.humanTypingEnabled
         switchSelfChat.isChecked = s.selfChatEnabled
         switchRealtimeRead.isChecked = s.realtimeReadEnabled
@@ -865,6 +1228,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         skillRepoUrlInput.setText(s.skillRepoUrl)
         switchZeroToken.isChecked = !s.zeroTokenMode
         switchSmartHybridAgent.isChecked = s.smartHybridAgent
+        switchHandsFreeVoice.isChecked = s.handsFreeVoiceEnabled
         switchSkillsEnabled.isChecked = s.skillsEnabled
         switchVoiceRead.isChecked = s.voiceReadEnabled
         switchVoiceReply.isChecked = s.voiceReplyEnabled
@@ -905,6 +1269,25 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             }
         )
 
+        val (totalTokens, healthyCount) = store.computeTotalApiTokenPool(s)
+        apiTotalTokensBadge.text = when {
+            totalTokens > 0L ->
+                "🔋 মোট হেলদি টোকেন ($healthyCount/$totalActive Key): ${BotConfigStore.formatTokenShort(totalTokens)}"
+            healthyCount > 0 ->
+                "🔋 মোট হেলদি ($healthyCount Key): ক্যাপাসিটি অটো-ডিটেক্টেড"
+            totalActive > 0 ->
+                "🔋 মোট টোকেন পুল: এখনো টেস্ট হয়নি — প্রতিটি Key-এর পাশে Test চাপুন"
+            else ->
+                "🔋 মোট টোকেন পুল: 0 টোকেন (.env ইম্পোর্ট করুন অথবা Key যোগ করুন)"
+        }
+        apiTotalTokensBadge.setTextColor(
+            when {
+                healthyCount > 0 -> Color.parseColor("#34D399")
+                totalActive > 0 -> Color.parseColor("#38BDF8")
+                else -> Color.parseColor("#94A3B8")
+            }
+        )
+
         for (row in slotRows()) {
             val storedKey = storedKeyForSlot(s, row.slotId)
             val enabled = isSlotEnabledInSettings(s, row.slotId)
@@ -915,11 +1298,15 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                     row.statusView.setTextColor(Color.parseColor("#94A3B8"))
                 }
                 !enabled -> {
-                    row.statusView.text = health.message.ifBlank { "Disabled ⏸️ (Paused by switch)" }
+                    val tokPart = if (health.tokenCapacity > 0L) " · ${BotConfigStore.formatTokenShort(health.tokenCapacity)}" else ""
+                    row.statusView.text = "Disabled ⏸️ (সুইচ বন্ধ)$tokPart"
                     row.statusView.setTextColor(Color.parseColor("#FBBF24"))
                 }
                 health.state == "OK" -> {
-                    row.statusView.text = "OK ✅ (${health.latencyMs}ms · Working)"
+                    val tokPart = if (health.tokenCapacity > 0L) BotConfigStore.formatTokenShort(health.tokenCapacity) else "Auto Context"
+                    val modelPart = if (health.modelName.isNotBlank()) " · ${health.modelName}" else ""
+                    val extraPart = if (row.slotId == "openrouter" && health.extraInfo.isNotBlank()) " · ${health.extraInfo}" else ""
+                    row.statusView.text = "Healthy ✅ · $tokPart$modelPart$extraPart (${health.latencyMs}ms)"
                     row.statusView.setTextColor(Color.parseColor("#34D399"))
                 }
                 health.state == "FAIL" -> {
@@ -927,13 +1314,16 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                     row.statusView.setTextColor(Color.parseColor("#F87171"))
                 }
                 else -> {
-                    row.statusView.text = "Saved 🔒 · Encrypted (Tap 'Test All API Keys')"
+                    row.statusView.text = "Saved 🔒 · Encrypted (পাশে Test বাটনে চাপ দিন)"
                     row.statusView.setTextColor(Color.parseColor("#38BDF8"))
                 }
             }
         }
         val diagnostics = store.getAllApiDiagnostics(s)
         apiDiagnosticsText.text = buildString {
+            if (totalTokens > 0L) {
+                appendLine("🔋 মোট হেলদি টোকেন পুল ($healthyCount Key): ${BotConfigStore.formatTokenShort(totalTokens)}")
+            }
             for (d in diagnostics) {
                 val icon = when (d.state) {
                     "OK" -> "✅"
@@ -990,6 +1380,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             storyAutoEnabled = switchStoryAuto.isChecked,
             antiLinkEnabled = switchAntiLink.isChecked,
             antiStickerEnabled = switchAntiSticker.isChecked,
+            strictAdminModeration = switchStrictAdminMod.isChecked,
             humanTypingEnabled = switchHumanTyping.isChecked,
             selfChatEnabled = switchSelfChat.isChecked,
             realtimeReadEnabled = switchRealtimeRead.isChecked,
@@ -997,6 +1388,7 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             githubRepo = githubRepoInput.text.toString().trim().ifEmpty { "ifxnoteedge81-spec/AURA-Assistant" },
             zeroTokenMode = !switchZeroToken.isChecked,
             smartHybridAgent = switchSmartHybridAgent.isChecked,
+            handsFreeVoiceEnabled = switchHandsFreeVoice.isChecked,
             skillsEnabled = switchSkillsEnabled.isChecked,
             skillRepoUrl = skillRepoUrlInput.text.toString().trim(),
             voiceReadEnabled = switchVoiceRead.isChecked,
@@ -1031,7 +1423,16 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         }
 
         btnRunSelfChatCmd.setOnClickListener {
-            executeSelfChatCommandFromApp(selfChatCommandInput.text.toString())
+            executeSelfChatCommandFromApp(selfChatCommandInput.text.toString(), source = "app_console")
+        }
+        btnHudVoiceMic.setOnClickListener {
+            startVoiceCommandCapture(forDialog = false)
+        }
+        btnSelfChatVoiceMic.setOnClickListener {
+            startVoiceCommandCapture(forDialog = false)
+        }
+        btnHudVoiceStop.setOnClickListener {
+            stopAllVoiceActivity()
         }
         btnQuickStatus.setOnClickListener { executeSelfChatCommandFromApp("status") }
         btnQuickZeroToken.setOnClickListener { executeSelfChatCommandFromApp("zerotoken off") }
@@ -1081,7 +1482,35 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             Toast.makeText(this, "Settings saved & API keys encrypted.", Toast.LENGTH_SHORT).show()
         }
 
+        btnImportEnvFile.setOnClickListener {
+            saveUiToStore()
+            val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            try {
+                startActivityForResult(picker, REQ_PICK_API_ENV_FILE)
+            } catch (_: Exception) {
+                Toast.makeText(this, "ফাইল ম্যানেজার পাওয়া যায়নি (.env ফাইল সিলেক্ট করতে)।", Toast.LENGTH_LONG).show()
+            }
+        }
+
         for (row in slotRows()) {
+            row.testBtn.setOnClickListener {
+                saveUiToStore()
+                loadUiFromStore()
+                onProgressUpdate("api_test_${row.slotId}", 20, 2, "Testing ${row.label} & token capacity...")
+                ioExecutor.execute {
+                    val result = AiBrainEngine.testSingleSlot(store, row.slotId) { pct, eta, detail ->
+                        runOnUiThread { onProgressUpdate("api_test_${row.slotId}", pct, eta, detail) }
+                    }
+                    WhatsAppBotService.appendLog("Single Key Test (${row.label}) -> ${result.message}")
+                    runOnUiThread {
+                        renderApiDiagnosticsUI(store.loadSettings())
+                        Toast.makeText(this, "${row.label}: ${result.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
             row.editBtn.setOnClickListener {
                 if (editingSlots.contains(row.slotId)) {
                     editingSlots.remove(row.slotId)
@@ -1123,11 +1552,11 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
 
         val immediateSwitches = listOf(
             masterSwitch, switchAutoReply, switchGroupAi, switchReactions,
-            switchStoryAuto, switchAntiLink, switchAntiSticker, switchHumanTyping,
-            switchSelfChat, switchRealtimeRead, switchRealtimeAlert, switchOwnerPause,
-            switchZeroToken, switchSmartHybridAgent, switchSkillsEnabled, switchVoiceRead,
-            switchVoiceReply, switchGemini1Enabled, switchGemini2Enabled, switchGemini3Enabled,
-            switchGemini4Enabled, switchOpenRouterEnabled
+            switchStoryAuto, switchAntiLink, switchAntiSticker, switchStrictAdminMod,
+            switchHumanTyping, switchSelfChat, switchRealtimeRead, switchRealtimeAlert,
+            switchOwnerPause, switchZeroToken, switchSmartHybridAgent, switchHandsFreeVoice,
+            switchSkillsEnabled, switchVoiceRead, switchVoiceReply, switchGemini1Enabled,
+            switchGemini2Enabled, switchGemini3Enabled, switchGemini4Enabled, switchOpenRouterEnabled
         )
         for (sw in immediateSwitches) {
             sw.setOnCheckedChangeListener { _, isChecked ->
@@ -1137,6 +1566,14 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
                 if (sw.id == R.id.switchOwnerPause && !isChecked) {
                     val cleared = store.clearAllTakeovers()
                     WhatsAppBotService.appendLog("Owner Auto-Pause OFF ($cleared active pause(s) cleared).")
+                } else if (sw.id == R.id.switchAntiLink) {
+                    val cleared = store.clearGroupModerationOverrides("antilink")
+                    WhatsAppBotService.appendLog("Group Anti-Link Auto-Delete ${if (isChecked) "ON" else "OFF"} (cleared $cleared per-group override(s)).")
+                } else if (sw.id == R.id.switchAntiSticker) {
+                    val cleared = store.clearGroupModerationOverrides("antisticker")
+                    WhatsAppBotService.appendLog("Group Anti-Sticker Auto-Delete ${if (isChecked) "ON" else "OFF"} (cleared $cleared per-group override(s)).")
+                } else if (sw.id == R.id.switchStrictAdminMod) {
+                    WhatsAppBotService.appendLog("Group Strict Admin Moderation ${if (isChecked) "ON (Admins included)" else "OFF (Admins exempt)"}.")
                 } else if (sw.id == R.id.masterSwitch) {
                     WhatsAppBotService.appendLog(if (updated.masterEnabled) "Master Bot enabled." else "Master Bot paused (OFF).")
                 } else if (sw.id == R.id.switchZeroToken) {
@@ -1331,7 +1768,30 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
 
-        if (requestCode == REQ_PICK_ZIP_OR_BACKUP) {
+        if (requestCode == REQ_PICK_API_ENV_FILE) {
+            onProgressUpdate("env_import", 10, 4, "Importing .env / API keys from storage...")
+            ioExecutor.execute {
+                val res = SkillAndBackupImporter.importApiEnvFromUri(this, uri, store) { pct, eta, detail ->
+                    runOnUiThread { onProgressUpdate("env_import", pct / 2, eta, detail) }
+                }
+                val testReport = if (res.keysFound > 0) {
+                    AiBrainEngine.testAllSlots(store) { pct, eta, detail ->
+                        runOnUiThread { onProgressUpdate("env_import", 50 + (pct / 2), eta, detail) }
+                    }
+                } else ""
+                WhatsAppBotService.appendLog(".env Key Import -> ${res.message}${if (testReport.isNotBlank()) "\n$testReport" else ""}")
+                runOnUiThread {
+                    loadUiFromStore()
+                    val fullMsg = if (testReport.isNotBlank()) "${res.message}\n\n🔍 Auto Test & Token Pool:\n$testReport" else res.message
+                    Toast.makeText(this, res.message, Toast.LENGTH_LONG).show()
+                    AlertDialog.Builder(this)
+                        .setTitle(if (res.success) ".env API Keys Imported" else "Import Info")
+                        .setMessage(fullMsg)
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
+            }
+        } else if (requestCode == REQ_PICK_ZIP_OR_BACKUP) {
             onProgressUpdate("zip_import", 10, 6, "Streaming selected ZIP / .env / JSON backup...")
             ioExecutor.execute {
                 val res = SkillAndBackupImporter.importFromLocalUri(this, uri, store) { pct, eta, detail ->
@@ -1449,6 +1909,9 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
         if (checkSelfPermission(Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
             missing.add(Manifest.permission.WRITE_CONTACTS)
         }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.RECORD_AUDIO)
+        }
         if (missing.isNotEmpty()) {
             requestPermissions(missing.toTypedArray(), REQ_ALL_RUNTIME_PERMS)
         } else {
@@ -1457,8 +1920,8 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
             if (pm?.isIgnoringBatteryOptimizations(packageName) != true) {
                 promptBatteryOptimizationExemption()
             } else {
-                WhatsAppBotService.appendLog("All Permissions Check: Contacts, Notifications & Battery all granted.")
-                Toast.makeText(this, "All Contacts, Notification & 24/7 permissions are active!", Toast.LENGTH_SHORT).show()
+                WhatsAppBotService.appendLog("All Permissions Check: Contacts, Mic, Notifications & Battery all granted.")
+                Toast.makeText(this, "All Contacts, Mic, Notification & 24/7 permissions are active!", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -1470,6 +1933,15 @@ class MainActivity : Activity(), WhatsAppBotService.ServiceUiListener {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refreshPermissionStatus()
+        if (requestCode == REQ_RECORD_AUDIO_PERMISSION) {
+            val micOk = VoiceEngine.hasRecordAudioPermission(this)
+            if (micOk) {
+                startVoiceCommandCapture(forDialog = pendingVoiceAfterPermissionForDialog)
+            } else {
+                Toast.makeText(this, "ভয়েস কমান্ডের জন্য Microphone পারমিশন দিন।", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         if (requestCode == REQ_CONTACTS_PERMISSION || requestCode == REQ_ALL_RUNTIME_PERMS || requestCode == 101) {
             val contactsOk = ContactManager.hasFullContactsPermission(this)
             WhatsAppBotService.appendLog("Permission Result (code=$requestCode): ${ContactManager.getPermissionStatusSummary(this)}")

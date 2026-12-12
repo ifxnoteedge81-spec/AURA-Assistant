@@ -45,13 +45,14 @@ data class GroupAiResult(
 object AiBrainEngine {
     private val VALID_REACTIONS = setOf("😂", "🤣", "🔥", "💀", "❤️", "😏", "👀", "👏", "💯", "🙌", "😭", "😎", "🤭", "👍")
     private val LINK_REGEX = Regex(
-        """((?:https?://|ftp://|www\.)\S+|\b(?:t\.me|wa\.me|chat\.whatsapp\.com|whatsapp\.com|youtube\.com|youtu\.be|fb\.watch|fb\.me|fb\.com|facebook\.com|l\.facebook\.com|m\.facebook\.com|instagram\.com|instagr\.am|tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com|x\.com|twitter\.com|discord\.gg|discord\.com|t\.co|bit\.ly|tinyurl\.com|cutt\.ly|rb\.gy|shorturl\.at|goo\.gl|is\.gd|ow\.ly|lnkd\.in|t\.ly)\S*|\b(?:[a-z0-9-]+\.)+(?:com|net|org|edu|gov|info|biz|io|co|ai|me|tv|app|dev|xyz|site|online|link|top|club|shop|store|live|pro|vip|click|buzz|tech|cloud|page|space|fun|cc|ws|gg|ly|tk|ml|ga|cf|gq|bd|in|uk|us|ca|au|de|ru|pk|my|sg|ae|sa|id|ph|vn|th|to|so|icu)(?:\.[a-z]{2,4})?(?:/\S*|\?\S*|#\S*|\b)|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?(?:/\S*)?)""",
+        """((?:https?://|ftp://|www\.)\S+|\b(?:t\.me|wa\.me|wa\.link|chat\.whatsapp\.com|whatsapp\.com|youtube\.com|youtu\.be|fb\.watch|fb\.me|fb\.com|fb\.gg|facebook\.com|l\.facebook\.com|m\.facebook\.com|instagram\.com|instagr\.am|threads\.net|snapchat\.com|tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com|x\.com|twitter\.com|discord\.gg|discord\.com|t\.co|bit\.ly|tinyurl\.com|cutt\.ly|rb\.gy|shorturl\.at|goo\.gl|is\.gd|ow\.ly|lnkd\.in|t\.ly|linktr\.ee)\S*|\b(?:[a-z0-9-]+\.)+(?:com|net|org|edu|gov|info|biz|io|co|ai|me|tv|app|dev|xyz|site|online|link|top|club|shop|store|live|pro|vip|click|buzz|tech|cloud|page|space|fun|cc|ws|gg|ly|tk|ml|ga|cf|gq|bd|in|uk|us|ca|au|de|ru|pk|my|sg|ae|sa|id|ph|vn|th|to|so|icu|ee|gd|la|su|cx|sx|im|sh|gl|fm)(?:\.[a-z]{2,4})?(?:/\S*|\?\S*|#\S*|\b)|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?(?:/\S*)?)""",
         RegexOption.IGNORE_CASE
     )
     private val SPACED_DOMAIN_REGEX = Regex(
-        """\b[a-z0-9-]{2,}\s*\.\s*(?:com|net|org|bd|xyz|io|me|ly|gg|info|site|online|link|top|shop|store)\b""",
+        """\b[a-z0-9-]{2,}\s*\.\s*(?:com|net|org|bd|xyz|io|me|ly|gg|ee|gd|info|site|online|link|top|shop|store|tv|app)\b""",
         RegexOption.IGNORE_CASE
     )
+    private val ZERO_WIDTH_REGEX = Regex("""[\u200B-\u200D\uFEFF\u2060\u00AD]""")
     private val keyIndex = AtomicInteger(0)
 
     private data class CachedModelList(
@@ -61,8 +62,10 @@ object AiBrainEngine {
 
     private const val MODEL_CACHE_TTL_MS = 30 * 60_000L
     private val geminiModelCache = ConcurrentHashMap<String, CachedModelList>()
+    private val geminiModelTokens = ConcurrentHashMap<String, Long>()
     private val lastWorkingGeminiModel = ConcurrentHashMap<String, String>()
     private val openRouterModelCache = ConcurrentHashMap<String, CachedModelList>()
+    private val openRouterModelTokens = ConcurrentHashMap<String, Long>()
     private val lastWorkingOpenRouterModel = ConcurrentHashMap<String, String>()
 
     private val CURATED_GEMINI_TEXT_MODELS = listOf(
@@ -176,6 +179,12 @@ object AiBrainEngine {
                 val id = obj.optString("name", "").removePrefix("models/").trim()
                 if (id.isNotEmpty() && isEligibleGeminiModel(id, multimodalOnly = false)) {
                     found.add(id)
+                    val inTok = obj.optLong("inputTokenLimit", 0L).coerceAtLeast(0L)
+                    val outTok = obj.optLong("outputTokenLimit", 0L).coerceAtLeast(0L)
+                    val totalTok = inTok + outTok
+                    if (totalTok > 0L) {
+                        geminiModelTokens[id] = totalTok
+                    }
                 }
             }
             found.toList()
@@ -244,6 +253,10 @@ object AiBrainEngine {
                 val obj = arr.optJSONObject(i) ?: continue
                 val id = obj.optString("id", "").trim()
                 if (id.isEmpty()) continue
+                val ctxLen = obj.optLong("context_length", 0L).coerceAtLeast(0L)
+                if (ctxLen > 0L) {
+                    openRouterModelTokens[id] = ctxLen
+                }
                 if (id == "openrouter/free" || id.endsWith(":free", ignoreCase = true)) {
                     freeList.add(id)
                 }
@@ -252,6 +265,40 @@ object AiBrainEngine {
             freeList.toList()
         } catch (_: Exception) {
             emptyList()
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private data class OpenRouterKeyQuota(
+        val limit: Double,
+        val limitRemaining: Double,
+        val usage: Double,
+        val isFreeTier: Boolean
+    )
+
+    private fun fetchOpenRouterKeyQuotaInfo(apiKey: String): OpenRouterKeyQuota? {
+        if (apiKey.isBlank()) return null
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("https://openrouter.ai/api/v1/key")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 7000
+                setRequestProperty("Authorization", "Bearer $apiKey")
+            }
+            if (conn.responseCode !in 200..299) return null
+            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            val data = JSONObject(body).optJSONObject("data") ?: return null
+            OpenRouterKeyQuota(
+                limit = if (data.isNull("limit")) -1.0 else data.optDouble("limit", -1.0),
+                limitRemaining = if (data.isNull("limit_remaining")) -1.0 else data.optDouble("limit_remaining", -1.0),
+                usage = data.optDouble("usage", 0.0),
+                isFreeTier = data.optBoolean("is_free_tier", false)
+            )
+        } catch (_: Exception) {
+            null
         } finally {
             conn?.disconnect()
         }
@@ -377,18 +424,111 @@ object AiBrainEngine {
         }
     }
 
+    fun testSingleSlot(
+        store: BotConfigStore,
+        slotId: String,
+        onProgress: (percent: Int, etaSec: Int, detail: String) -> Unit = { _, _, _ -> }
+    ): ApiSlotHealth {
+        val s = store.loadSettings()
+        val (label, key, enabled, isOpenRouter) = when (slotId) {
+            "gemini_1" -> listOf("Gemini #1", s.geminiKey1.trim(), s.geminiKey1Enabled, false)
+            "gemini_2" -> listOf("Gemini #2", s.geminiKey2.trim(), s.geminiKey2Enabled, false)
+            "gemini_3" -> listOf("Gemini #3", s.geminiKey3.trim(), s.geminiKey3Enabled, false)
+            "gemini_4" -> listOf("Gemini #4", s.geminiKey4.trim(), s.geminiKey4Enabled, false)
+            else -> listOf("OpenRouter", s.openRouterKey.trim(), s.openRouterEnabled, true)
+        }.let { Tuple4(it[0] as String, it[1] as String, it[2] as Boolean, it[3] as Boolean) }
+
+        if (key.isBlank()) {
+            store.clearApiSlotHealth(slotId)
+            onProgress(100, 0, "$label: Empty")
+            return ApiSlotHealth(slotId, label, "EMPTY", "Empty ⚪ · কোনো Key সেভ করা নেই", 0L, 0L)
+        }
+
+        onProgress(25, 2, "Testing $label & checking token capacity...")
+        val t0 = System.currentTimeMillis()
+        var okOut = ""
+        var workingModel = ""
+        var errNote = "Unknown API failure"
+        var modelCount = 0
+        var tokenCap = 0L
+        var extraInfo = ""
+
+        if (isOpenRouter) {
+            val orModels = resolveOpenRouterModelsForKey(key, forceRefresh = true)
+            modelCount = orModels.size
+            val quota = fetchOpenRouterKeyQuotaInfo(key)
+            val (out, usedModel, err) = callOpenRouterWithModels(key, orModels, "Reply OK", "Say OK")
+            okOut = out
+            workingModel = usedModel
+            errNote = err
+            if (usedModel.isNotBlank()) {
+                tokenCap = openRouterModelTokens[usedModel]
+                    ?: openRouterModelTokens.values.maxOrNull()
+                    ?: 0L
+            }
+            if (quota != null) {
+                extraInfo = when {
+                    quota.limitRemaining >= 0.0 && quota.limit > 0.0 ->
+                        "Credit: \$${String.format(Locale.US, "%.2f", quota.limitRemaining)}/\$${String.format(Locale.US, "%.2f", quota.limit)}"
+                    quota.isFreeTier ->
+                        "Free Tier · Used: \$${String.format(Locale.US, "%.3f", quota.usage)}"
+                    else ->
+                        "Used: \$${String.format(Locale.US, "%.3f", quota.usage)}"
+                }
+            }
+        } else {
+            val gModels = resolveGeminiModelsForKey(key, multimodalOnly = false, forceRefresh = true)
+            modelCount = gModels.size
+            for (m in gModels) {
+                val (out, err) = callGeminiRestDetailed(key, m, "Reply OK", "Say OK", expectJson = false)
+                if (out.isNotBlank()) {
+                    markGeminiModelWorking(key, m)
+                    okOut = out
+                    workingModel = m
+                    break
+                }
+                errNote = err
+                if (err.contains("Invalid API Key") || err.contains("401") || err.contains("403")) break
+            }
+            if (workingModel.isNotBlank()) {
+                tokenCap = geminiModelTokens[workingModel]
+                    ?: geminiModelTokens.values.maxOrNull()
+                    ?: 0L
+            }
+            extraInfo = "$modelCount models"
+        }
+
+        val ms = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+        return if (okOut.isNotBlank()) {
+            val tokText = if (tokenCap > 0L) BotConfigStore.formatTokenShort(tokenCap) else "Auto Context"
+            val switchNote = if (!enabled) " [Switch OFF]" else ""
+            val creditNote = if (isOpenRouter && extraInfo.isNotBlank()) " · $extraInfo" else ""
+            val okMsg = "Healthy ✅ · $tokText · ${ms}ms · $workingModel$creditNote$switchNote"
+            store.recordApiSlotHealth(slotId, "OK", okMsg, ms, tokenCap, workingModel, extraInfo)
+            onProgress(100, 0, "$label Healthy ✅ ($tokText)")
+            ApiSlotHealth(slotId, label, "OK", okMsg, System.currentTimeMillis(), ms, tokenCap, workingModel, extraInfo)
+        } else {
+            val failMsg = errNote.ifBlank { "Unknown API failure" }
+            store.recordApiSlotHealth(slotId, "FAIL", failMsg, ms, 0L, workingModel, extraInfo)
+            onProgress(100, 0, "$label Failed ❌")
+            ApiSlotHealth(slotId, label, "FAIL", failMsg, System.currentTimeMillis(), ms, 0L, workingModel, extraInfo)
+        }
+    }
+
+    private data class Tuple4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
     fun testAllSlots(
         store: BotConfigStore,
         onProgress: (percent: Int, etaSec: Int, detail: String) -> Unit
     ): String {
         val s = store.loadSettings()
-        data class SlotSpec(val slotId: String, val label: String, val key: String, val enabled: Boolean, val isOpenRouter: Boolean)
+        data class SlotSpec(val slotId: String, val label: String, val key: String, val enabled: Boolean)
         val specs = listOf(
-            SlotSpec("gemini_1", "Gemini #1", s.geminiKey1.trim(), s.geminiKey1Enabled, false),
-            SlotSpec("gemini_2", "Gemini #2", s.geminiKey2.trim(), s.geminiKey2Enabled, false),
-            SlotSpec("gemini_3", "Gemini #3", s.geminiKey3.trim(), s.geminiKey3Enabled, false),
-            SlotSpec("gemini_4", "Gemini #4", s.geminiKey4.trim(), s.geminiKey4Enabled, false),
-            SlotSpec("openrouter", "OpenRouter", s.openRouterKey.trim(), s.openRouterEnabled, true)
+            SlotSpec("gemini_1", "Gemini #1", s.geminiKey1.trim(), s.geminiKey1Enabled),
+            SlotSpec("gemini_2", "Gemini #2", s.geminiKey2.trim(), s.geminiKey2Enabled),
+            SlotSpec("gemini_3", "Gemini #3", s.geminiKey3.trim(), s.geminiKey3Enabled),
+            SlotSpec("gemini_4", "Gemini #4", s.geminiKey4.trim(), s.geminiKey4Enabled),
+            SlotSpec("openrouter", "OpenRouter", s.openRouterKey.trim(), s.openRouterEnabled)
         )
         val activeToTest = specs.filter { it.key.isNotBlank() && it.enabled }
         val results = mutableListOf<String>()
@@ -416,50 +556,19 @@ object AiBrainEngine {
         val total = activeToTest.size
         for (sp in activeToTest) {
             val pct = (10 + (done * 85) / total).coerceIn(10, 95)
-            onProgress(pct, (total - done) * 2, "Auto-discovering & testing ${sp.label}...")
-            val t0 = System.currentTimeMillis()
-            var okOut = ""
-            var workingModel = ""
-            var errNote = "Unknown API failure"
-            var modelCount = 0
-
-            if (sp.isOpenRouter) {
-                val orModels = resolveOpenRouterModelsForKey(sp.key, forceRefresh = true)
-                modelCount = orModels.size
-                val (out, usedModel, err) = callOpenRouterWithModels(sp.key, orModels, "Reply OK", "Say OK")
-                okOut = out
-                workingModel = usedModel
-                errNote = err
-            } else {
-                val gModels = resolveGeminiModelsForKey(sp.key, multimodalOnly = false, forceRefresh = true)
-                modelCount = gModels.size
-                for (m in gModels) {
-                    val (out, err) = callGeminiRestDetailed(sp.key, m, "Reply OK", "Say OK", expectJson = false)
-                    if (out.isNotBlank()) {
-                        markGeminiModelWorking(sp.key, m)
-                        okOut = out
-                        workingModel = m
-                        break
-                    }
-                    errNote = err
-                    if (err.contains("Invalid API Key") || err.contains("401") || err.contains("403")) break
-                }
-            }
-
-            val ms = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-            if (okOut.isNotBlank()) {
-                val okMsg = "Active ✅ (${ms}ms · Auto: $workingModel · $modelCount models)"
-                store.recordApiSlotHealth(sp.slotId, "OK", okMsg, ms)
-                results.add("${sp.label}: OK (${ms}ms · Auto: $workingModel · $modelCount models)")
-            } else {
-                val failMsg = errNote.ifBlank { "Unknown API failure" }
-                store.recordApiSlotHealth(sp.slotId, "FAIL", failMsg, ms)
-                results.add("${sp.label}: FAIL ($failMsg)")
-            }
+            onProgress(pct, (total - done) * 2, "Testing ${sp.label} & token pool...")
+            val h = testSingleSlot(store, sp.slotId)
+            results.add("${sp.label}: ${h.message}")
             done += 1
         }
-        val summary = results.joinToString(" | ")
-        onProgress(100, 0, "Auto Multi-Model API health check finished")
+        val (totalTokens, healthyCount) = store.computeTotalApiTokenPool(store.loadSettings())
+        val poolSummary = if (totalTokens > 0L) {
+            "মোট হেলদি ($healthyCount): ${BotConfigStore.formatTokenShort(totalTokens)}"
+        } else {
+            "হেলদি স্লট: $healthyCount"
+        }
+        val summary = "$poolSummary | ${results.joinToString(" | ")}"
+        onProgress(100, 0, "API Health Check Done · $poolSummary")
         return summary
     }
 
@@ -515,7 +624,8 @@ object AiBrainEngine {
 
     fun containsLink(text: String): Boolean {
         if (text.isBlank()) return false
-        return LINK_REGEX.containsMatchIn(text) || SPACED_DOMAIN_REGEX.containsMatchIn(text)
+        val clean = ZERO_WIDTH_REGEX.replace(text, "")
+        return LINK_REGEX.containsMatchIn(clean) || SPACED_DOMAIN_REGEX.containsMatchIn(clean)
     }
 
     fun buildTimeLapse(turns: List<ChatTurn>, nowMs: Long = System.currentTimeMillis()): TimeLapseInfo {
@@ -743,11 +853,15 @@ YOUR AUTONOMOUS CAPABILITIES:
 3. Exact BD Time Scheduler: When the owner asks to send a message, wish, reminder, or personalized note at a future time (e.g. "রাত ১২টা", "সকাল ৮:৩০", "৩০ মিনিট পর", or ISO BD time), use "schedule_message" with exact BD time ("YYYY-MM-DD HH:mm") or "delayMinutes", plus "message" or "aiPrompt". For recurring daily tasks, set "recurrence":"daily".
 4. Persistent Vault & Per-Number Chat History Inspection: Inspect saved files/notes/photos/videos/documents AND any number/contact's SQLite chat history + relationship profile (`TARGETED CONTACT HISTORY & RELATIONSHIP CONTEXT` below, or via `inspect_contact_history`).
 5. Natural Spoken/Voice Bengali Understanding: Handle spoken phrasing and voice-typing quirks ("এন্ট্রি লিংক"="antilink", "এন্টি স্টিকার"="antisticker", "ব্যাড ওয়ার্ড"="antibad").
-6. Group Moderation & Member Control: Toggle per-group protections (`toggle_group_feature`), focus rules (`set_group_focus`), custom rules (`set_group_rule`), OR instruct the Bot to add/kick/close/open/lock/unlock a group (`group_member_action`).
-7. STRICT HONESTY BOUNDARY:
+6. Complete WhatsApp Group & Chat Control: Toggle per-group protections (`toggle_group_feature`), focus rules (`set_group_focus`), custom rules (`set_group_rule`), OR manage group members & info (`group_member_action` with `subAction`: `add|kick|promote|demote|close|open|lock|unlock|rename|set_desc|invite_link|leave`; pass new name/desc in `"value"`).
+7. WhatsApp Call Launcher & STRICT HONESTY BOUNDARY:
+   - When the owner asks to place a WhatsApp voice or video call (`"রহিমকে কল দাও"`, `"017... এ ভিডিও কল দাও"`, `"whatsapp call ..."`), emit `{"type":"call_whatsapp","name":"...","phone":"...","callType":"voice|video"}`. The app's Zero-Mistake Guard will confirm the exact target with the owner (or show a numbered disambiguation popup if multiple matches exist) and launch Android's real WhatsApp Call screen on the device!
    - Toggle per-slot API keys (`geminiKey1Enabled`..`4`, `openRouterEnabled`) via `update_setting` and inspect `API_Health` above.
-   - NEVER claim you performed, or emit fake actions for, anything the app cannot actually execute (e.g., placing WhatsApp voice/video calls, regular phone calls/SMS, editing third-party apps, modifying phone OS settings automatically, or fetching unarchived history before WhatsApp was connected to the bot). If asked for an unsupported capability, leave "actions" empty (or execute only the supported parts) and clearly tell the owner honestly in Bengali inside "replyText".
-8. Ambiguity Guard: If a group target is vague ("অমুক গ্রুপ"), do NOT guess blindly or edit Global settings — ask cleanly in "replyText" listing the matching groups from Available Groups.
+   - NEVER claim you performed, or emit fake actions for, anything the app cannot actually execute (e.g., making an internal VoIP call without launching WhatsApp's UI, modifying third-party apps, changing system OS settings automatically, or fetching unarchived history before WhatsApp was connected to the bot). If asked for an unsupported capability, leave "actions" empty and explain honestly in Bengali inside "replyText".
+8. Zero-Mistake Ambiguity & Confirmation Guard (MANDATORY):
+   - NEVER guess blindly when multiple contacts or groups could match a name (e.g. two contacts named "রহিম"), OR when a target is vague ("অমুক গ্রুপ")!
+   - For contacts/groups, emit the action cleanly with the spoken `"name"` or `"groupTarget"` (without inventing a phone number!) — our deterministic Ambiguity Guard checks all matches and shows a numbered Confirmation Popup + spoken/Self-Chat prompt!
+   - For sensitive or uncertain actions (`call_whatsapp`, `knock_all`, `delete_contact`, `kick`, `leave`, `demote`, or when you notice partial certainty), you may also set `"requiresConfirmation": true` so the user gets an explicit confirmation popup before execution.
 9. STRICT INTENT-SEPARATION & NO RANDOM CONTACT MATCHING RULES (MANDATORY):
    a) READ / LIST QUERIES ("লিস্ট দাও", "সব দেখাও", "কয়টি আছে", "স্কিল লিস্ট", "কন্টাক্ট লিস্ট", "লগ দেখাও", "পারমিশন দেখাও", "গ্রুপ লিস্ট", "সম্পর্ক লিস্ট"):
       - Answer directly in "replyText" using the real data provided below OR emit ONLY "list_skills" / "list_contacts" / "list_logs" / "check_permissions" / "list_profiles" / "list_groups".
@@ -782,13 +896,15 @@ OUTPUT STRICT JSON ONLY (no markdown fences):
 {
   "actions": [
     {
-      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|delete_contact|inspect_contact_history|audit_contact_channels|create_agent_task|list_agent_tasks|cancel_agent_task|list_realtime|list_channels|sync_channels|list_skills|list_contacts|list_logs|check_permissions|list_profiles|list_groups|group_member_action|send_dm|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_limit|set_cooldown|clear_pause|reply_only",
-      "subAction": "add|kick|close|open|lock|unlock (only for group_member_action)",
+      "type": "update_setting|save_instruction|delete_instruction|toggle_instruction|schedule_message|cancel_schedule|save_vault_note|save_contact|delete_contact|inspect_contact_history|audit_contact_channels|create_agent_task|list_agent_tasks|cancel_agent_task|list_realtime|list_channels|sync_channels|list_skills|list_contacts|list_logs|check_permissions|list_profiles|list_groups|group_member_action|send_dm|call_whatsapp|knock_all|reply_story|set_contact_rule|set_group_focus|clear_group_focus|set_group_rule|set_honorific|toggle_feature|toggle_group_feature|set_tone|set_limit|set_cooldown|clear_pause|reply_only",
+      "subAction": "add|kick|promote|demote|close|open|lock|unlock|rename|set_desc|invite_link|leave (only for group_member_action)",
+      "callType": "voice|video (only for call_whatsapp)",
+      "requiresConfirmation": false,
       "sourceType": "all|dm|group|story|channel (optional filter for list_realtime)",
       "taskType": "watch_reply|watch_inbox|delayed_check|retry_command (only for create_agent_task)",
       "waitMinutes": 10,
-      "key": "setting key for update_setting (e.g. ownerName, ownerBio, ownerBoundaries, strictLogicRules, assistantTone, groupAiMode, dailyLimit, dmCooldownSec, groupCooldownSec, groupMaxPeople, zeroTokenMode, smartHybridAgent, realtimeReadEnabled, realtimeDigestSelfChat, geminiKey1Enabled, geminiKey2Enabled, geminiKey3Enabled, geminiKey4Enabled, openRouterEnabled, autoReplyEnabled, groupAiEnabled, storyAutoEnabled, reactionsEnabled, voiceReadEnabled, voiceReplyEnabled, humanTypingEnabled, ownerTakeoverEnabled, takeoverPauseMin, antiLinkEnabled, antiLinkAction, antiStickerEnabled, antiStickerAction, strictAdminModeration, skillsEnabled, or a new custom key)",
-      "value": "value string for update_setting / toggle_group_feature / set_tone / set_limit / set_cooldown",
+      "key": "setting key for update_setting (e.g. ownerName, ownerBio, ownerBoundaries, strictLogicRules, assistantTone, groupAiMode, dailyLimit, dmCooldownSec, groupCooldownSec, groupMaxPeople, zeroTokenMode, smartHybridAgent, realtimeReadEnabled, realtimeDigestSelfChat, handsFreeVoiceEnabled, geminiKey1Enabled, geminiKey2Enabled, geminiKey3Enabled, geminiKey4Enabled, openRouterEnabled, autoReplyEnabled, groupAiEnabled, storyAutoEnabled, reactionsEnabled, voiceReadEnabled, voiceReplyEnabled, humanTypingEnabled, ownerTakeoverEnabled, takeoverPauseMin, antiLinkEnabled, antiLinkAction, antiStickerEnabled, antiStickerAction, strictAdminModeration, skillsEnabled, or a new custom key)",
+      "value": "value string for update_setting / toggle_group_feature / set_tone / set_limit / set_cooldown / group_member_action(rename,set_desc)",
       "description": "short explanation when creating a new custom setting",
       "scope": "global OR contact name/phone OR group name/JID for save_instruction",
       "title": "short title for save_instruction or save_vault_note",
@@ -812,7 +928,7 @@ OUTPUT STRICT JSON ONLY (no markdown fences):
       "rule": "ongoing rule or instruction",
       "groupTarget": "group JID or #number or name or 'ALL'",
       "excludeOthers": true,
-      "feature": "master|autoreply|groupai|reactions|story|antilink|antisticker|antibad|typing|takeover|strictadmin|skills|voiceread|voicereply|realtimeread|realtimealert|zerotoken|smarthybrid",
+      "feature": "master|autoreply|groupai|reactions|story|antilink|antisticker|antibad|typing|takeover|strictadmin|skills|voiceread|voicereply|realtimeread|realtimealert|zerotoken|smarthybrid|handsfree",
       "enabled": true,
       "starter": "opening word e.g. হাই"
     }
@@ -1343,7 +1459,9 @@ $recentChat
                     slotLastLatency = latency
                     if (res.isNotBlank()) {
                         markGeminiModelWorking(key, m)
-                        store?.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${latency}ms · Auto: $m · ${candidateModels.size} models)", latency)
+                        val tokCap = geminiModelTokens[m] ?: geminiModelTokens.values.maxOrNull() ?: 0L
+                        val tokPart = if (tokCap > 0L) " · ${BotConfigStore.formatTokenShort(tokCap)}" else ""
+                        store?.recordApiSlotHealth("gemini_$slotNum", "OK", "Healthy ✅$tokPart · ${latency}ms · $m", latency, tokCap, m, "${candidateModels.size} models")
                         reportAiProgress(95, 1, "AI response ready (Gemini Key #$slotNum · $m)")
                         return res to "gemini_k$slotNum($m)"
                     }
@@ -1356,7 +1474,9 @@ $recentChat
                         slotLastLatency = rLatency
                         if (retryRes.isNotBlank()) {
                             markGeminiModelWorking(key, m)
-                            store?.recordApiSlotHealth("gemini_$slotNum", "OK", "Active ✅ (${rLatency}ms · Auto: $m · ${candidateModels.size} models)", rLatency)
+                            val tokCap = geminiModelTokens[m] ?: geminiModelTokens.values.maxOrNull() ?: 0L
+                            val tokPart = if (tokCap > 0L) " · ${BotConfigStore.formatTokenShort(tokCap)}" else ""
+                            store?.recordApiSlotHealth("gemini_$slotNum", "OK", "Healthy ✅$tokPart · ${rLatency}ms · $m", rLatency, tokCap, m, "${candidateModels.size} models")
                             reportAiProgress(95, 1, "AI response ready (Gemini Key #$slotNum · $m)")
                             return retryRes to "gemini_k$slotNum($m)"
                         }
@@ -1379,7 +1499,9 @@ $recentChat
             val (res, usedModel, err) = callOpenRouterWithModels(openRouterKey, orModels, systemInstruction, userPrompt)
             val latency = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
             if (res.isNotBlank()) {
-                store?.recordApiSlotHealth("openrouter", "OK", "Active ✅ (${latency}ms · Auto: $usedModel · ${orModels.size} models)", latency)
+                val tokCap = openRouterModelTokens[usedModel] ?: openRouterModelTokens.values.maxOrNull() ?: 0L
+                val tokPart = if (tokCap > 0L) " · ${BotConfigStore.formatTokenShort(tokCap)}" else ""
+                store?.recordApiSlotHealth("openrouter", "OK", "Healthy ✅$tokPart · ${latency}ms · $usedModel", latency, tokCap, usedModel, "${orModels.size} models")
                 reportAiProgress(95, 1, "AI response ready (OpenRouter · $usedModel)")
                 return res to "openrouter($usedModel)"
             }

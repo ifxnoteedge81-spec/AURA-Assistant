@@ -1,5 +1,6 @@
 package com.personal.utility
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -23,6 +24,7 @@ import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import org.json.JSONObject
 import java.util.concurrent.Executor
@@ -80,11 +82,20 @@ data class SpeechEngineStatus(
     val banglaHybridReady: Boolean = false
 )
 
+data class SpokenDecision(
+    val kind: String, // "select", "confirm", "cancel", "none"
+    val optionIndex: Int = -1
+)
+
 object VoiceEngine {
     private const val MAX_VOICE_SAMPLE_BYTES = 15 * 1024 * 1024L
     private const val MAX_TTS_REF_INLINE_BYTES = 3 * 1024 * 1024L
     private const val TARGET_SAMPLE_RATE = 16000
     private var previewTts: TextToSpeech? = null
+    private var ttsReady: Boolean = false
+    private val ttsPendingCallbackRef = AtomicReference<(() -> Unit)?>(null)
+    private var liveRecognizer: SpeechRecognizer? = null
+    private val mainUiHandler = Handler(Looper.getMainLooper())
     private val speechExecutor: Executor = Executors.newSingleThreadExecutor()
 
     fun importVoiceSampleUri(context: Context, uri: Uri, store: BotConfigStore): Pair<Boolean, String> {
@@ -1068,31 +1079,249 @@ object VoiceEngine {
         }
     }
 
-    fun speakLocalPreview(context: Context, text: String) {
-        val clean = text.trim()
-        if (clean.isEmpty()) return
-        val appCtx = context.applicationContext
-        val googleTtsInstalled = isPackageInstalled(appCtx, "com.google.android.tts")
+    fun hasRecordAudioPermission(context: Context): Boolean {
+        return try {
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun stopSpeaking() {
+        ttsPendingCallbackRef.set(null)
         try {
-            if (previewTts == null) {
-                val listener = TextToSpeech.OnInitListener { status ->
-                    if (status == TextToSpeech.SUCCESS) {
-                        try {
-                            previewTts?.language = Locale("bn", "BD")
-                            previewTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "wanexus_preview")
-                        } catch (_: Exception) {}
-                    }
-                }
-                previewTts = if (googleTtsInstalled) {
-                    TextToSpeech(appCtx, listener, "com.google.android.tts")
-                } else {
-                    TextToSpeech(appCtx, listener)
-                }
-            } else {
-                previewTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "wanexus_preview")
-            }
+            previewTts?.stop()
         } catch (_: Exception) {
         }
+    }
+
+    fun speakLocalPreview(context: Context, text: String) {
+        speakAsync(context, text, null)
+    }
+
+    fun speakAsync(context: Context, rawText: String, onDone: (() -> Unit)? = null) {
+        val clean = sanitizeForSpeech(rawText)
+        if (clean.isEmpty()) {
+            onDone?.let { mainUiHandler.post(it) }
+            return
+        }
+        val appCtx = context.applicationContext
+        val googleTtsInstalled = isPackageInstalled(appCtx, "com.google.android.tts")
+        ttsPendingCallbackRef.set(onDone)
+        val uttId = "wanexus_tts_${System.currentTimeMillis()}"
+
+        fun dispatchSpeak(tts: TextToSpeech) {
+            try {
+                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) {
+                        val cb = ttsPendingCallbackRef.getAndSet(null) ?: return
+                        mainUiHandler.post(cb)
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        val cb = ttsPendingCallbackRef.getAndSet(null) ?: return
+                        mainUiHandler.post(cb)
+                    }
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        val cb = ttsPendingCallbackRef.getAndSet(null) ?: return
+                        mainUiHandler.post(cb)
+                    }
+                })
+                tts.language = Locale("bn", "BD")
+                tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, uttId)
+            } catch (_: Exception) {
+                val cb = ttsPendingCallbackRef.getAndSet(null)
+                if (cb != null) mainUiHandler.post(cb)
+            }
+        }
+
+        try {
+            val existing = previewTts
+            if (existing != null && ttsReady) {
+                dispatchSpeak(existing)
+                return
+            }
+            val listener = TextToSpeech.OnInitListener { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    ttsReady = true
+                    previewTts?.let { dispatchSpeak(it) }
+                } else {
+                    ttsReady = false
+                    val cb = ttsPendingCallbackRef.getAndSet(null)
+                    if (cb != null) mainUiHandler.post(cb)
+                }
+            }
+            previewTts = if (googleTtsInstalled) {
+                TextToSpeech(appCtx, listener, "com.google.android.tts")
+            } else {
+                TextToSpeech(appCtx, listener)
+            }
+        } catch (_: Exception) {
+            val cb = ttsPendingCallbackRef.getAndSet(null)
+            if (cb != null) mainUiHandler.post(cb)
+        }
+    }
+
+    private fun sanitizeForSpeech(raw: String): String {
+        return raw
+            .replace(Regex("""[*_`~#>•|]"""), " ")
+            .replace(Regex("""https?://\S+"""), "")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+            .take(420)
+    }
+
+    fun cancelLiveVoiceCommand() {
+        mainUiHandler.post {
+            try {
+                liveRecognizer?.stopListening()
+            } catch (_: Exception) {
+            }
+            try {
+                liveRecognizer?.destroy()
+            } catch (_: Exception) {
+            }
+            liveRecognizer = null
+        }
+    }
+
+    fun listenLiveVoiceCommand(
+        context: Context,
+        localeTag: String = "bn-BD",
+        onPartial: (String) -> Unit,
+        onResult: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (!hasRecordAudioPermission(context)) {
+            onError("মাইক্রোফোন (RECORD_AUDIO) পারমিশন দিন।")
+            return
+        }
+        mainUiHandler.post {
+            try {
+                liveRecognizer?.destroy()
+            } catch (_: Exception) {
+            }
+            liveRecognizer = null
+
+            val appCtx = context.applicationContext
+            if (!SpeechRecognizer.isRecognitionAvailable(appCtx)) {
+                onError("এই ফোনে Speech Recognition সার্ভিস পাওয়া যায়নি।")
+                return@post
+            }
+
+            try {
+                val recognizer = SpeechRecognizer.createSpeechRecognizer(appCtx)
+                liveRecognizer = recognizer
+                var delivered = false
+                var latestPartial = ""
+                recognizer.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {}
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val txt = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()?.trim().orEmpty()
+                        if (txt.isNotBlank()) {
+                            latestPartial = txt
+                            onPartial(txt)
+                        }
+                    }
+                    override fun onResults(results: Bundle?) {
+                        if (delivered) return
+                        delivered = true
+                        val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()?.trim().orEmpty().ifBlank { latestPartial }
+                        try { recognizer.destroy() } catch (_: Exception) {}
+                        if (liveRecognizer === recognizer) liveRecognizer = null
+                        if (spoken.isNotBlank()) {
+                            onResult(spoken)
+                        } else {
+                            onError("কোনো কথা শোনা যায়নি—আবার চেষ্টা করুন।")
+                        }
+                    }
+                    override fun onError(error: Int) {
+                        if (delivered) return
+                        delivered = true
+                        if (latestPartial.isNotBlank() && error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                            try { recognizer.destroy() } catch (_: Exception) {}
+                            if (liveRecognizer === recognizer) liveRecognizer = null
+                            onResult(latestPartial)
+                            return
+                        }
+                        val errMsg = when (error) {
+                            SpeechRecognizer.ERROR_AUDIO -> "মাইক্রোফোন অডিও এরর।"
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "মাইক্রোফোন পারমিশন নেই।"
+                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "স্পিচ নেটওয়ার্ক সমস্যা (অফলাইন বাংলা প্যাক ডাউনলোড করুন)।"
+                            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "স্পষ্ট কথা বোঝা যায়নি—আবার বলুন।"
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "স্পিচ ইঞ্জিন ব্যস্ত—এক সেকেন্ড পর চেষ্টা করুন।"
+                            else -> "ভয়েস এরর কোড: $error"
+                        }
+                        try { recognizer.destroy() } catch (_: Exception) {}
+                        if (liveRecognizer === recognizer) liveRecognizer = null
+                        onError(errMsg)
+                    }
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                }
+                recognizer.startListening(intent)
+            } catch (e: Exception) {
+                onError("ভয়েস লিসেনার চালু করা যায়নি: ${e.message}")
+            }
+        }
+    }
+
+    fun parseSpokenConfirmationDecision(rawText: String, maxOptions: Int): SpokenDecision {
+        val clean = SelfChatCopilot.banglaDigitsToAscii(rawText.trim().lowercase())
+            .replace(Regex("""[।,.!?]"""), " ")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+        if (clean.isEmpty()) return SpokenDecision("none")
+
+        if (Regex("""^(?:না|থাক|বাদ|বাদ দাও|বাতিল|বাতিল করো|ক্যান্সেল|ক্যানসেল|বন্ধ|বন্ধ করো|স্টপ|no|nope|cancel|abort|stop|don'?t)$""").matches(clean) ||
+            Regex("""(?:বাদ\s*দাও|বাতিল\s*কর|ক্যান্সেল\s*কর|পাঠাবা\s*না|কল\s*দিও\s*না|cancel\s*it)""").containsMatchIn(clean)
+        ) {
+            return SpokenDecision("cancel")
+        }
+
+        if (maxOptions > 0) {
+            val numMatch = Regex("""^(?:নম্বর\s*|নাম্বার\s*|অপশন\s*|option\s*|number\s*|#)?(\d{1,2})(?:\s*(?:নম্বর|নাম্বার|টা|টি|no|number))?$""").find(clean)
+            if (numMatch != null) {
+                val n = numMatch.groupValues[1].toIntOrNull() ?: -1
+                if (n in 1..maxOptions) {
+                    return SpokenDecision("select", n - 1)
+                }
+            }
+            val wordPairs = listOf(
+                0 to Regex("""^(?:এক|১ম|প্রথম|প্রথমটা|একেরটা|first|one)(?:\s*(?:নম্বর|নাম্বার|টা|টি))?$"""),
+                1 to Regex("""^(?:দুই|২য়|দ্বিতীয়|দ্বিতীয়|দুইয়েরটা|দুইটা|second|two)(?:\s*(?:নম্বর|নাম্বার|টা|টি))?$"""),
+                2 to Regex("""^(?:তিন|৩য়|তৃতীয়|তৃতীয়|তিনটা|third|three)(?:\s*(?:নম্বর|নাম্বার|টা|টি))?$"""),
+                3 to Regex("""^(?:চার|৪র্থ|চতুর্থ|চারটা|fourth|four)(?:\s*(?:নম্বর|নাম্বার|টা|টি))?$"""),
+                4 to Regex("""^(?:পাঁচ|পাচ|৫ম|পঞ্চম|পাঁচটা|fifth|five)(?:\s*(?:নম্বর|নাম্বার|টা|টি))?$"""),
+                5 to Regex("""^(?:ছয়|ছয়|৬ষ্ঠ|ষষ্ঠ|ছয়টা|sixth|six)(?:\s*(?:নম্বর|নাম্বার|টা|টি))?$"""),
+                6 to Regex("""^(?:সাত|৭ম|সপ্তম|সাতটা|seventh|seven)(?:\s*(?:নম্বর|নাম্বার|টা|টি))?$"""),
+                7 to Regex("""^(?:আট|৮ম|অষ্টম|আটটা|eighth|eight)(?:\s*(?:নম্বর|নাম্বার|টা|টি))?$""")
+            )
+            for ((idx, pat) in wordPairs) {
+                if (idx < maxOptions && pat.matches(clean)) {
+                    return SpokenDecision("select", idx)
+                }
+            }
+        }
+
+        if (Regex("""^(?:হ্যাঁ|হ্যা|হাঁ|জি|জ্বি|ঠিক আছে|ওকে|দাও|করো|কর|পাঠাও|পাঠিয়ে দাও|পাঠিয়ে দাও|কল দাও|ডিলিট করো|কনফার্ম|নিশ্চিত|yes|yeah|yep|ok|okay|confirm|proceed|do it|send|call)$""").matches(clean)) {
+            return SpokenDecision("confirm")
+        }
+        return SpokenDecision("none")
     }
 
     private fun callCustomWhisperStt(

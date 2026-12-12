@@ -108,6 +108,67 @@ object SkillAndBackupImporter {
         }
     }
 
+    fun importApiEnvFromUri(
+        context: Context,
+        uri: Uri,
+        store: BotConfigStore,
+        onProgress: ((percent: Int, etaSec: Int, detail: String) -> Unit)? = null
+    ): ImportSummaryResult {
+        val displayName = resolveDisplayName(context, uri)
+        val acc = ImportAccumulator(
+            sourceType = "api_env_file",
+            sourceLabel = displayName,
+            stripFirstSegment = false,
+            subpathFilter = ""
+        )
+        return try {
+            onProgress?.invoke(15, 3, "Reading $displayName...")
+            val bytes = context.contentResolver.openInputStream(uri)?.use {
+                readCappedBytes(it, MAX_TEXT_ENTRY_BYTES)
+            } ?: return ImportSummaryResult(
+                false, displayName, 0, 0, 0, 0, 0, 0, 0,
+                "ফাইলটি পড়া যায়নি ($displayName)।"
+            )
+            acc.filesScanned = 1
+            val text = String(bytes, StandardCharsets.UTF_8).trim()
+            if (text.isBlank()) {
+                return ImportSummaryResult(
+                    false, displayName, 1, 0, 0, 0, 0, 0, 0,
+                    "সিলেক্ট করা ফাইলটি খালি ($displayName)।"
+                )
+            }
+            if (text.startsWith("{")) {
+                parseConfigOrEnvJson(text, store, acc)
+            } else {
+                parseEnvAndKeys(text, store, acc)
+            }
+            val msg = if (acc.keysFound > 0) {
+                "✅ $displayName থেকে ${acc.keysFound}টি API Key/সেটিংস ইম্পোর্ট ও অটো-এনাবল হয়েছে (${acc.detectedEnvNames.distinct().joinToString(", ")})।"
+            } else {
+                "⚠️ $displayName ফাইলে কোনো নতুন বৈধ Gemini/OpenRouter Key পাওয়া যায়নি (আগে থেকেই একই Key থাকতে পারে)।"
+            }
+            onProgress?.invoke(100, 0, msg)
+            ImportSummaryResult(
+                success = acc.keysFound > 0,
+                sourceLabel = displayName,
+                filesScanned = 1,
+                skillsAdded = 0,
+                memoriesAdded = 0,
+                dictAdded = 0,
+                keysFound = acc.keysFound,
+                skippedServerSecrets = acc.skippedServerSecrets,
+                skippedEntries = 0,
+                message = msg
+            )
+        } catch (e: Exception) {
+            onProgress?.invoke(0, 0, ".env import error: ${e.message}")
+            ImportSummaryResult(
+                false, displayName, acc.filesScanned, 0, 0, 0, acc.keysFound,
+                acc.skippedServerSecrets, 0, "ইম্পোর্ট এরর ($displayName): ${e.message}"
+            )
+        }
+    }
+
     fun importFromUrlOrRepo(
         rawInput: String,
         store: BotConfigStore,
@@ -397,8 +458,29 @@ object SkillAndBackupImporter {
         }
     }
 
+    private fun stripInlineEnvComment(rawValue: String): String {
+        val v = rawValue.trim()
+        if (v.isEmpty()) return ""
+        if (v.startsWith("\"") || v.startsWith("'")) {
+            val quote = v[0]
+            val endQuote = v.indexOf(quote, startIndex = 1)
+            if (endQuote > 0) {
+                return v.substring(1, endQuote).trim()
+            }
+            return v.trim(quote).trim()
+        }
+        val hashIdx = v.indexOf(" #")
+        val cleaned = if (hashIdx >= 0) v.substring(0, hashIdx) else v
+        return cleaned.trim()
+    }
+
     private fun parseEnvAndKeys(text: String, store: BotConfigStore, acc: ImportAccumulator) {
         val envMap = LinkedHashMap<String, String>()
+        val bareGeminiKeys = LinkedHashSet<String>()
+        val bareOpenRouterKeys = LinkedHashSet<String>()
+        val geminiBareRegex = Regex("""AIza[0-9A-Za-z_-]{25,}""")
+        val orBareRegex = Regex("""sk-or-v1-[0-9A-Za-z_-]{20,}""")
+
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#")) continue
@@ -407,18 +489,27 @@ object SkillAndBackupImporter {
             val colon = clean.indexOf(':')
             val sep = when {
                 eq > 0 -> eq
-                colon > 0 && clean.substring(0, colon).trim().matches(Regex("""[A-Z0-9_]{3,}""")) -> colon
+                colon > 0 && clean.substring(0, colon).trim().matches(Regex("""[A-Za-z0-9_]{3,}""")) -> colon
                 else -> -1
             }
-            if (sep <= 0) continue
-            val key = clean.substring(0, sep).trim().trim('"', '\'').uppercase(Locale.US)
-            var value = clean.substring(sep + 1).trim()
-            if ((value.startsWith("\"") && value.endsWith("\"")) || (value.startsWith("'") && value.endsWith("'"))) {
-                value = value.substring(1, value.length - 1)
+            if (sep > 0) {
+                val key = clean.substring(0, sep).trim().trim('"', '\'').uppercase(Locale.US)
+                val value = stripInlineEnvComment(clean.substring(sep + 1))
+                if (key.isNotBlank() && value.isNotBlank()) {
+                    envMap[key] = value
+                }
+            } else {
+                geminiBareRegex.findAll(clean).forEach { bareGeminiKeys.add(it.value) }
+                orBareRegex.findAll(clean).forEach { bareOpenRouterKeys.add(it.value) }
             }
-            if (key.isNotBlank() && value.isNotBlank()) {
-                envMap[key] = value
-            }
+        }
+        if (bareGeminiKeys.isNotEmpty()) {
+            val existingMulti = envMap["GEMINI_API_KEYS"].orEmpty()
+            val combined = (listOf(existingMulti).filter { it.isNotBlank() } + bareGeminiKeys).joinToString(",")
+            envMap["GEMINI_API_KEYS"] = combined
+        }
+        if (bareOpenRouterKeys.isNotEmpty() && !envMap.containsKey("OPENROUTER_API_KEY")) {
+            envMap["OPENROUTER_API_KEY"] = bareOpenRouterKeys.first()
         }
         applyEnvMapToStore(envMap, store, acc)
     }
@@ -426,16 +517,16 @@ object SkillAndBackupImporter {
     private fun applyEnvMapToStore(env: Map<String, String>, store: BotConfigStore, acc: ImportAccumulator) {
         if (env.isEmpty()) return
         var s = store.loadSettings()
-        val geminiPool = mutableListOf(s.geminiKey1, s.geminiKey2, s.geminiKey3, s.geminiKey4)
+        val importedGemini = mutableListOf<String>()
+        val existingGemini = listOf(s.geminiKey1, s.geminiKey2, s.geminiKey3, s.geminiKey4)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-            .toMutableList()
 
         fun addGeminiKey(raw: String?) {
             val clean = raw?.trim().orEmpty()
             if (clean.length < 12 || clean.startsWith("your_", true)) return
-            if (clean !in geminiPool) {
-                geminiPool.add(clean)
+            if (clean !in importedGemini) {
+                importedGemini.add(clean)
                 acc.keysFound++
                 acc.detectedEnvNames.add("GEMINI")
             }
@@ -452,8 +543,9 @@ object SkillAndBackupImporter {
                 k == "GEMINI_API_KEY" || k == "GOOGLE_API_KEY" || k.startsWith("GEMINI_API_KEY_") -> {
                     addGeminiKey(v)
                 }
-                k == "OPENROUTER_API_KEY" && v.length >= 10 -> {
-                    s = s.copy(openRouterKey = v)
+                k == "OPENROUTER_API_KEY" && v.length >= 10 && !v.startsWith("your_", true) -> {
+                    s = s.copy(openRouterKey = v, openRouterEnabled = true)
+                    store.clearApiSlotHealth("openrouter")
                     acc.keysFound++
                     acc.detectedEnvNames.add("OPENROUTER")
                 }
@@ -492,12 +584,28 @@ object SkillAndBackupImporter {
             }
         }
 
-        if (geminiPool.isNotEmpty()) {
+        if (importedGemini.isNotEmpty()) {
+            val merged = LinkedHashSet<String>()
+            merged.addAll(importedGemini)
+            merged.addAll(existingGemini)
+            val finalPool = merged.toList()
+            val nk1 = finalPool.getOrElse(0) { "" }
+            val nk2 = finalPool.getOrElse(1) { "" }
+            val nk3 = finalPool.getOrElse(2) { "" }
+            val nk4 = finalPool.getOrElse(3) { "" }
+            if (nk1 != s.geminiKey1) store.clearApiSlotHealth("gemini_1")
+            if (nk2 != s.geminiKey2) store.clearApiSlotHealth("gemini_2")
+            if (nk3 != s.geminiKey3) store.clearApiSlotHealth("gemini_3")
+            if (nk4 != s.geminiKey4) store.clearApiSlotHealth("gemini_4")
             s = s.copy(
-                geminiKey1 = geminiPool.getOrElse(0) { s.geminiKey1 },
-                geminiKey2 = geminiPool.getOrElse(1) { s.geminiKey2 },
-                geminiKey3 = geminiPool.getOrElse(2) { s.geminiKey3 },
-                geminiKey4 = geminiPool.getOrElse(3) { s.geminiKey4 }
+                geminiKey1 = nk1,
+                geminiKey2 = nk2,
+                geminiKey3 = nk3,
+                geminiKey4 = nk4,
+                geminiKey1Enabled = if (nk1.isNotBlank()) true else s.geminiKey1Enabled,
+                geminiKey2Enabled = if (nk2.isNotBlank()) true else s.geminiKey2Enabled,
+                geminiKey3Enabled = if (nk3.isNotBlank()) true else s.geminiKey3Enabled,
+                geminiKey4Enabled = if (nk4.isNotBlank()) true else s.geminiKey4Enabled
             )
         }
         store.saveSettings(s)

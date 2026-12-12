@@ -93,70 +93,81 @@ object SelfChatCopilot {
         return Regex("""(?:অমুক\s*গ্রুপ|কোনো\s*(?:একটা|একটি)\s*গ্রুপ|একটা\s*গ্রুপ|একটি\s*গ্রুপ|that\s*group)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
     }
 
-    private fun resolveTargetGroup(rawOrLower: String, groups: List<Pair<String, String>>): Pair<String, String>? {
-        if (groups.isEmpty()) return null
-        val lower = rawOrLower.lowercase()
+    private fun resolveAllMatchingGroups(
+        rawOrLower: String,
+        groups: List<Pair<String, String>>,
+        limit: Int = 6
+    ): List<Pair<String, String>> {
+        if (groups.isEmpty()) return emptyList()
+        val lower = rawOrLower.lowercase().trim()
+        if (lower.isBlank()) return emptyList()
         val asciiLower = banglaDigitsToAscii(lower)
         val idxMatch = Regex("""(?:#|group\s*#?|গ্রুপ\s*#?)(\d{1,3})\b|(\d{1,3})\s*(?:নং|নম্বর)\s*গ্রুপ""", RegexOption.IGNORE_CASE).find(asciiLower)
         if (idxMatch != null) {
             val numStr = idxMatch.groupValues[1].ifBlank { idxMatch.groupValues[2] }
             val idx = numStr.toIntOrNull()?.minus(1) ?: -1
-            if (idx in groups.indices) return groups[idx]
+            if (idx in groups.indices) return listOf(groups[idx])
         }
 
-        // Exact substring match (longest group name first)
-        groups.filter { it.second.isNotBlank() }
-            .sortedByDescending { it.second.length }
-            .firstOrNull { (_, name) -> lower.contains(name.lowercase()) }
-            ?.let { return it }
+        groups.firstOrNull { it.first.equals(rawOrLower.trim(), ignoreCase = true) }?.let { return listOf(it) }
 
-        // Symbol-stripped clean substring match
         fun cleanWords(s: String): String = s.lowercase()
             .replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
             .replace(Regex("""\s{2,}"""), " ")
             .trim()
         val cleanCmd = cleanWords(asciiLower)
-        groups.filter { it.second.isNotBlank() }
-            .sortedByDescending { it.second.length }
-            .firstOrNull { (_, name) ->
-                val cn = cleanWords(name)
-                cn.length >= 2 && cleanCmd.contains(cn)
-            }
-            ?.let { return it }
-
-        // Token + Bangla-to-English phonetic skeleton matching
         val cmdTokens = cleanCmd.split(Regex("""\s+"""))
             .map { it.replace(Regex("""(?:ের|কে|র|তে|য়ে|য়ে)$"""), "").trim() }
-            .filter { it.length >= 2 && it !in NON_NAME_STOPWORDS && it !in setOf("অ্যান্টি", "এন্টি", "এন্ট্রি", "লিংক", "স্টিকার", "চালু", "বন্ধ", "অফ", "অন", "delete", "warn", "kick", "off", "on") }
-        if (cmdTokens.isEmpty()) return null
+            .filter { it.length >= 2 && it !in NON_NAME_STOPWORDS && it !in setOf("অ্যান্টি", "এন্টি", "এন্ট্রি", "লিংক", "স্টিকার", "চালু", "বন্ধ", "অফ", "অন", "delete", "warn", "kick", "off", "on", "group", "গ্রুপ") }
         val cmdSkeletons = cmdTokens.map { BotConfigStore.banglaToPhoneticSkeleton(it) }.filter { it.length >= 2 }
 
-        var bestGroup: Pair<String, String>? = null
-        var bestScore = 0
+        val scored = ArrayList<Pair<Int, Pair<String, String>>>()
         for (grp in groups) {
+            val gRawLower = grp.second.lowercase()
+            if (gRawLower.isBlank()) continue
             val gClean = cleanWords(grp.second)
-            if (gClean.isBlank()) continue
             val gTokens = gClean.split(Regex("""\s+""")).filter { it.length >= 2 }
             val gFullSkel = BotConfigStore.banglaToPhoneticSkeleton(gClean)
             var score = 0
-            for (tok in cmdTokens) {
-                if (gTokens.any { it == tok || (tok.length >= 4 && it.contains(tok)) }) score += 5
-            }
-            for (cSkel in cmdSkeletons) {
-                if (gFullSkel.isNotEmpty() && cSkel.length >= 3 && gFullSkel.contains(cSkel)) score += 3
-                for (gt in gTokens) {
-                    val gs = BotConfigStore.banglaToPhoneticSkeleton(gt)
-                    if (gs.length >= 2 && (gs == cSkel || (cSkel.length >= 3 && gs.contains(cSkel)))) {
-                        score += 5
+            if (gRawLower == lower || (gClean.isNotBlank() && gClean == cleanCmd)) {
+                score = 100
+            } else if (lower.contains(gRawLower) || (gClean.length >= 2 && cleanCmd.contains(gClean))) {
+                score = 88
+            } else if (cleanCmd.length >= 3 && gClean.contains(cleanCmd)) {
+                score = 76
+            } else {
+                for (tok in cmdTokens) {
+                    if (gTokens.any { it == tok || (tok.length >= 3 && it.contains(tok)) }) score += 5
+                }
+                for (cSkel in cmdSkeletons) {
+                    if (gFullSkel.isNotEmpty() && cSkel.length >= 3 && gFullSkel.contains(cSkel)) score += 3
+                    for (gt in gTokens) {
+                        val gs = BotConfigStore.banglaToPhoneticSkeleton(gt)
+                        if (gs.length >= 2 && (gs == cSkel || (cSkel.length >= 3 && gs.contains(cSkel)))) {
+                            score += 5
+                        }
                     }
                 }
             }
-            if (score > bestScore) {
-                bestScore = score
-                bestGroup = grp
+            if (score >= 5) {
+                scored.add(score to grp)
             }
         }
-        return if (bestScore >= 5) bestGroup else null
+        if (scored.isEmpty()) return emptyList()
+        val sorted = scored.sortedWith(
+            compareByDescending<Pair<Int, Pair<String, String>>> { it.first }
+                .thenByDescending { it.second.second.length }
+        )
+        val topScore = sorted.first().first
+        if (topScore >= 88) {
+            val highOnly = sorted.filter { it.first >= 85 }.map { it.second }.distinctBy { it.first }
+            if (highOnly.isNotEmpty()) return highOnly.take(limit)
+        }
+        return sorted.map { it.second }.distinctBy { it.first }.take(limit)
+    }
+
+    private fun resolveTargetGroup(rawOrLower: String, groups: List<Pair<String, String>>): Pair<String, String>? {
+        return resolveAllMatchingGroups(rawOrLower, groups, 1).firstOrNull()
     }
 
     private fun detectStyleFromText(text: String): String {
@@ -331,20 +342,101 @@ object SelfChatCopilot {
         contextChatJid: String = "",
         contextGroupName: String = "",
         context: android.content.Context? = null,
+        source: String = "self_chat",
+        bypassConfirmation: Boolean = false,
         onSettingsChanged: (BotSettings) -> Unit
     ): String {
         val trimmedRaw = rawText.trim()
         val hasDotPrefix = trimmedRaw.startsWith(".")
         val cleanText = trimmedRaw.removePrefix(".").trim()
         if (cleanText.isNotBlank()) {
-            WhatsAppBotService.appendLog("Copilot Rx: ${cleanText.take(70)}")
+            WhatsAppBotService.appendLog("Copilot Rx ($source): ${cleanText.take(70)}")
         }
-        val reply = processCommandInternal(cleanText, hasDotPrefix, store, statusLabel, contextChatJid, contextGroupName, context, onSettingsChanged)
+        val reply = processCommandInternal(
+            cleanText = cleanText,
+            hasDotPrefix = hasDotPrefix,
+            store = store,
+            statusLabel = statusLabel,
+            contextChatJid = contextChatJid,
+            contextGroupName = contextGroupName,
+            context = context,
+            source = source,
+            bypassConfirmation = bypassConfirmation,
+            onSettingsChanged = onSettingsChanged
+        )
         if (cleanText.isNotBlank() && reply.isNotBlank()) {
             store.appendTurn("SELF_COPILOT", "user", cleanText.take(1200))
             store.appendTurn("SELF_COPILOT", "assistant", reply.take(1500))
         }
         return reply
+    }
+
+    fun resolvePendingConfirmation(
+        choiceIndex: Int? = null,
+        approve: Boolean = true,
+        store: BotConfigStore,
+        statusLabel: String,
+        context: android.content.Context? = null,
+        onSettingsChanged: (BotSettings) -> Unit
+    ): String {
+        val pending = store.getPendingConfirmation()
+            ?: return "ℹ️ কোনো পেন্ডিং কনফার্মেশন বা সিলেকশন বাকি নেই।"
+        if (!approve) {
+            store.clearPendingConfirmation()
+            WhatsAppBotService.appendLog("Confirmation Cancelled: ${pending.title}")
+            return "🚫 বাতিল করা হয়েছে: *${pending.title}*।"
+        }
+        val chosen: DisambiguationCandidate? = if (pending.candidates.isNotEmpty()) {
+            when {
+                choiceIndex != null -> {
+                    if (choiceIndex !in pending.candidates.indices) {
+                        return "⚠️ দয়া করে ১ থেকে ${pending.candidates.size}-এর মধ্যে একটি সঠিক অপশন বেছে নিন।"
+                    }
+                    pending.candidates[choiceIndex]
+                }
+                !pending.requiresSelection && pending.candidates.size == 1 -> pending.candidates.first()
+                else -> return buildPendingConfirmationPromptText(pending)
+            }
+        } else {
+            null
+        }
+
+        store.clearPendingConfirmation()
+        val actionObj = try {
+            JSONObject(pending.payloadJson)
+        } catch (_: Exception) {
+            JSONObject().put("type", pending.actionType)
+        }
+        if (chosen != null) {
+            if (chosen.targetJid.endsWith("@g.us")) {
+                actionObj.put("groupTarget", chosen.targetJid)
+            } else {
+                val phoneDigits = normalizePhoneDigits(chosen.targetPhone)
+                    .ifBlank { normalizePhoneDigits(chosen.targetJid.substringBefore('@')) }
+                    .ifBlank { chosen.targetPhone }
+                if (phoneDigits.isNotBlank()) actionObj.put("phone", phoneDigits)
+                if (chosen.label.isNotBlank()) actionObj.put("name", chosen.label)
+            }
+        }
+        val plan = JSONObject().put("actions", JSONArray().put(actionObj))
+        val groups = fetchJoinedGroupsWithCount().map { it.first to it.second }
+        val selfHistory = store.getExtendedTurns("SELF_COPILOT", 12)
+        val (out, _) = executeAiActionPlanWithMeta(
+            plan = plan,
+            rawMessage = pending.rawCommand,
+            store = store,
+            groups = groups,
+            contextChatJid = "",
+            context = context,
+            selfHistory = selfHistory,
+            source = pending.source,
+            bypassConfirmation = true,
+            onSettingsChanged = onSettingsChanged
+        )
+        WhatsAppBotService.appendLog("Confirmation Executed: ${pending.title} (${chosen?.label ?: "approved"})")
+        val finalReply = out.ifBlank { "✅ সম্পন্ন হয়েছে: ${pending.title}" }
+        store.appendTurn("SELF_COPILOT", "assistant", finalReply.take(1500))
+        return finalReply
     }
 
     private fun isHistoryOrQuestionRequest(cleanText: String, lower: String): Boolean {
@@ -609,10 +701,38 @@ object SelfChatCopilot {
         contextChatJid: String,
         contextGroupName: String,
         context: android.content.Context?,
+        source: String,
+        bypassConfirmation: Boolean,
         onSettingsChanged: (BotSettings) -> Unit
     ): String {
         val lower = cleanText.lowercase()
         val settings = store.loadSettings()
+
+        // 0. Pending Zero-Mistake Confirmation / Disambiguation resolver
+        if (!bypassConfirmation) {
+            val pending = store.getPendingConfirmation()
+            if (pending != null) {
+                val decision = VoiceEngine.parseSpokenConfirmationDecision(cleanText, pending.candidates.size)
+                when (decision.kind) {
+                    "cancel" -> {
+                        return resolvePendingConfirmation(null, approve = false, store = store, statusLabel = statusLabel, context = context, onSettingsChanged = onSettingsChanged)
+                    }
+                    "select" -> {
+                        return resolvePendingConfirmation(decision.optionIndex, approve = true, store = store, statusLabel = statusLabel, context = context, onSettingsChanged = onSettingsChanged)
+                    }
+                    "confirm" -> {
+                        return if (!pending.requiresSelection || pending.candidates.size <= 1) {
+                            resolvePendingConfirmation(if (pending.candidates.isNotEmpty()) 0 else null, approve = true, store = store, statusLabel = statusLabel, context = context, onSettingsChanged = onSettingsChanged)
+                        } else {
+                            buildPendingConfirmationPromptText(pending)
+                        }
+                    }
+                    else -> {
+                        store.clearPendingConfirmation()
+                    }
+                }
+            }
+        }
 
         // 1. Full Command List (on demand)
         if (Regex("""^(?:help|commands?|command\s*list|cmd|cmds|list|menu|কমান্ড|কমান্ড\s*লিস্ট|হেল্প|মেনু|\?)$""", RegexOption.IGNORE_CASE).matches(lower)) {
@@ -1134,6 +1254,14 @@ object SelfChatCopilot {
                 return "📋 *Active Contact Rules (${policies.size}):*\n" +
                     policies.joinToString("\n") { "• ${it.name.ifBlank { "+${it.key}" }} (+${it.key}) -> *${it.mode}*${if (it.note.isNotBlank()) " (${it.note.take(40)})" else ""}" }
             }
+            Regex("""^(?:handsfree|hands[\s-]?free|হ্যান্ডস\s*ফ্রি|ভয়েস\s*এজেন্ট|ভয়েস\s*এজেন্ট)\s*(?:on|enable|অন|চালু)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                val updated = settings.copy(handsFreeVoiceEnabled = true); store.saveSettings(updated); onSettingsChanged(updated)
+                return "🎙️ *Hands-Free Voice Mode ON!* (এখন কথা বললে ও কনফার্মেশন পপআপে TTS পড়ে শোনাবে ও মাইক খুলবে)।"
+            }
+            Regex("""^(?:handsfree|hands[\s-]?free|হ্যান্ডস\s*ফ্রি|ভয়েস\s*এজেন্ট|ভয়েস\s*এজেন্ট)\s*(?:off|disable|অফ|বন্ধ)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                val updated = settings.copy(handsFreeVoiceEnabled = false); store.saveSettings(updated); onSettingsChanged(updated)
+                return "🔇 *Hands-Free Voice Mode OFF*।"
+            }
         }
         Regex("""^(?:limit|daily\s*limit|ডেইলি\s*লিমিট)\s*[:\-]?\s*(\d{1,4})$""", RegexOption.IGNORE_CASE).find(banglaDigitsToAscii(cleanText))?.let { m ->
             val cap = m.groupValues[1].toIntOrNull()?.coerceIn(5, 2000) ?: 120
@@ -1156,6 +1284,28 @@ object SelfChatCopilot {
             if (cap == null) return "Usage: *grouppeople 5* or *grouppeople all*"
             val updated = settings.copy(groupMaxPeople = cap); store.saveSettings(updated); onSettingsChanged(updated)
             return "👥 *Global Group People Cap* set to *${if (cap == 0) "ALL members" else "$cap members"}*."
+        }
+
+        // Strict WhatsApp Call Layer-0 Shortcut (zero-token & instant when unmistakable call syntax is given)
+        if (!isStatusQuestionNotCommand(lower) && !isHistoryOrQuestionRequest(cleanText, lower)) {
+            val nfcCallText = java.text.Normalizer.normalize(cleanText, java.text.Normalizer.Form.NFC)
+            val directCallTarget = Regex("""^(?:whatsapp\s*(?:voice|audio|video)?\s*call|call\s+(?:on\s+)?whatsapp|হোয়াটসঅ্যাপ(?:ে)?\s*(?:ভয়েস|অডিও|ভিডিও)?\s*কল)\s+(.+)$""", RegexOption.IGNORE_CASE).find(nfcCallText)?.groupValues?.getOrNull(1)?.trim()
+                ?: Regex("""^(.+?)(?:কে|এ)\s*(?:হোয়াটসঅ্যাপ(?:ে)?\s*)?(?:ভয়েস|অডিও|ভিডিও)\s*কল\s*(?:দাও|করো|কর|লাগাও)$""", RegexOption.IGNORE_CASE).find(nfcCallText)?.groupValues?.getOrNull(1)?.trim()
+            if (!directCallTarget.isNullOrBlank()) {
+                val isVideo = Regex("""(?:video|ভিডিও)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+                val targetPhone = extractPhones(directCallTarget).firstOrNull().orEmpty()
+                val targetName = if (targetPhone.isBlank()) directCallTarget.replace(Regex("""(?:কে|এ|হোয়াটসঅ্যাপ(?:ে)?)$"""), "").trim() else ""
+                return executeWhatsAppCallAction(
+                    phone = targetPhone,
+                    name = targetName,
+                    isVideo = isVideo,
+                    rawCommand = cleanText,
+                    store = store,
+                    context = context,
+                    source = source,
+                    bypassConfirmation = bypassConfirmation
+                )
+            }
         }
 
         // Strict dot-prefixed explicit Bot shortcuts (only when owner intentionally starts with '.')
@@ -1269,6 +1419,8 @@ object SelfChatCopilot {
                     contextChatJid = contextChatJid,
                     context = context,
                     selfHistory = selfHistory,
+                    source = source,
+                    bypassConfirmation = bypassConfirmation,
                     onSettingsChanged = onSettingsChanged
                 )
                 val verifiedReply = enforceNoFakeStallGuard(
@@ -1821,6 +1973,7 @@ object SelfChatCopilot {
             "voicereplyenabled", "voicereply" -> saveAndNotify(cur.copy(voiceReplyEnabled = boolVal), "voiceReplyEnabled")
             "realtimereadenabled", "realtimeread", "realtime" -> saveAndNotify(cur.copy(realtimeReadEnabled = boolVal), "realtimeReadEnabled")
             "realtimedigestselfchat", "realtimealert", "realtimeselfalert" -> saveAndNotify(cur.copy(realtimeDigestSelfChat = boolVal), "realtimeDigestSelfChat")
+            "handsfreevoiceenabled", "handsfreevoice", "handsfree", "voiceagent" -> saveAndNotify(cur.copy(handsFreeVoiceEnabled = boolVal), "handsFreeVoiceEnabled")
             "zerotokenmode", "zerotoken" -> saveAndNotify(cur.copy(zeroTokenMode = boolVal), "zeroTokenMode")
             "smarthybridagent", "smarthybrid", "hybridagent" -> saveAndNotify(cur.copy(smartHybridAgent = boolVal), "smartHybridAgent")
             "selfchatenabled", "selfchat" -> saveAndNotify(cur.copy(selfChatEnabled = boolVal), "selfChatEnabled")
@@ -1937,6 +2090,149 @@ object SelfChatCopilot {
         return out.toString().trim()
     }
 
+    private fun buildPendingConfirmationPromptText(pending: PendingAgentConfirmation): String {
+        return buildString {
+            appendLine("⚠️ *${pending.title}*")
+            appendLine(pending.summary)
+            if (pending.candidates.isNotEmpty()) {
+                appendLine()
+                pending.candidates.forEach { c ->
+                    val detailPart = if (c.detail.isNotBlank() && c.detail != c.label) " (${c.detail})" else ""
+                    appendLine("${c.index}. *${c.label}*$detailPart")
+                }
+            }
+            appendLine()
+            if (pending.requiresSelection && pending.candidates.size > 1) {
+                append("👉 নিশ্চিত করতে লিখুন বা বলুন: *১*, *২* (অথবা *না* / *বাতিল*)।")
+            } else {
+                append("👉 নিশ্চিত করতে লিখুন বা বলুন: *হ্যাঁ* / *Confirm* অথবা বাতিল করতে *না* / *Cancel*।")
+            }
+        }.trim()
+    }
+
+    private fun triggerPendingConfirmation(
+        store: BotConfigStore,
+        actionType: String,
+        title: String,
+        summary: String,
+        rawCommand: String,
+        actionObj: JSONObject,
+        candidates: List<DisambiguationCandidate>,
+        requiresSelection: Boolean,
+        source: String
+    ): String {
+        val cleanPayload = try {
+            JSONObject(actionObj.toString())
+        } catch (_: Exception) {
+            JSONObject().put("type", actionType)
+        }
+        val pending = PendingAgentConfirmation(
+            id = "conf_${System.currentTimeMillis()}",
+            actionType = actionType,
+            title = title,
+            summary = summary,
+            rawCommand = rawCommand,
+            payloadJson = cleanPayload.toString(),
+            candidates = candidates,
+            requiresSelection = requiresSelection,
+            source = source,
+            createdAtMs = System.currentTimeMillis()
+        )
+        store.setPendingConfirmation(pending)
+        WhatsAppBotService.appendLog("Zero-Mistake Guard paused ($actionType, sel=$requiresSelection, cands=${candidates.size}): $title")
+        return buildPendingConfirmationPromptText(pending)
+    }
+
+    private fun executeWhatsAppCallAction(
+        phone: String,
+        name: String,
+        isVideo: Boolean,
+        rawCommand: String,
+        store: BotConfigStore,
+        context: android.content.Context?,
+        source: String,
+        bypassConfirmation: Boolean
+    ): String {
+        val kindBn = if (isVideo) "ভিডিও কল" else "ভয়েস কল"
+        var targetPhone = normalizePhoneDigits(phone).ifBlank { phone.filter { it.isDigit() } }
+        var targetLabel = name.ifBlank { if (targetPhone.isNotBlank()) "+$targetPhone" else "" }
+        var targetJid = if (targetPhone.isNotBlank()) "$targetPhone@s.whatsapp.net" else ""
+
+        if (targetPhone.isBlank() && name.isNotBlank()) {
+            val matches = store.findAllMatchingUnifiedContacts(name, 6)
+            if (matches.isEmpty()) {
+                return "⚠️ \"$name\" নামে কোনো সেভড বা পরিচিত WhatsApp কন্টাক্ট পাওয়া যায়নি। সঠিক নাম বা ফোন নাম্বার দিন।"
+            }
+            if (matches.size > 1 && !bypassConfirmation) {
+                val cands = matches.mapIndexed { idx, c ->
+                    DisambiguationCandidate(
+                        index = idx + 1,
+                        label = c.name,
+                        detail = "+${c.phoneKey}",
+                        targetJid = c.jid,
+                        targetPhone = c.phoneKey
+                    )
+                }
+                val payload = JSONObject()
+                    .put("type", "call_whatsapp")
+                    .put("callType", if (isVideo) "video" else "voice")
+                return triggerPendingConfirmation(
+                    store = store,
+                    actionType = "call_whatsapp",
+                    title = if (isVideo) "📹 WhatsApp ভিডিও কল — কন্টাক্ট নির্বাচন" else "📞 WhatsApp ভয়েস কল — কন্টাক্ট নির্বাচন",
+                    summary = "\"$name\" নামে ${matches.size}টি কন্টাক্ট পাওয়া গেছে। কাকে WhatsApp $kindBn করবেন?",
+                    rawCommand = rawCommand,
+                    actionObj = payload,
+                    candidates = cands,
+                    requiresSelection = true,
+                    source = source
+                )
+            }
+            val pick = matches.first()
+            targetPhone = normalizePhoneDigits(pick.phoneKey).ifBlank { pick.phoneKey }
+            targetLabel = pick.name
+            targetJid = pick.jid
+        }
+
+        if (targetPhone.isBlank()) {
+            return "⚠️ WhatsApp $kindBn করার জন্য কন্টাক্টের নাম বা ফোন নাম্বার দিন।"
+        }
+
+        if (!bypassConfirmation) {
+            val payload = JSONObject()
+                .put("type", "call_whatsapp")
+                .put("callType", if (isVideo) "video" else "voice")
+                .put("phone", targetPhone)
+                .put("name", targetLabel)
+            return triggerPendingConfirmation(
+                store = store,
+                actionType = "call_whatsapp",
+                title = if (isVideo) "📹 WhatsApp ভিডিও কল কনফার্মেশন" else "📞 WhatsApp ভয়েস কল কনফার্মেশন",
+                summary = "আপনি কি *$targetLabel* (+$targetPhone)-কে WhatsApp $kindBn করতে চান?",
+                rawCommand = rawCommand,
+                actionObj = payload,
+                candidates = listOf(DisambiguationCandidate(1, targetLabel, "+$targetPhone", targetJid, targetPhone)),
+                requiresSelection = false,
+                source = source
+            )
+        }
+
+        val ctx = context ?: return "⚠️ অ্যাপ কনটেক্সট পাওয়া না যাওয়ায় WhatsApp কল স্ক্রিন খোলা যায়নি।"
+        val (callIntent, modeDesc) = ContactManager.buildWhatsAppCallIntent(ctx, targetPhone, isVideo)
+        if (callIntent == null) {
+            return "⚠️ $modeDesc — ডিভাইসে WhatsApp ইনস্টল করা আছে কিনা যাচাই করুন।"
+        }
+        val launchedDirect = MainActivity.launchExternalIntent(callIntent)
+        return if (launchedDirect) {
+            WhatsAppBotService.appendLog("WhatsApp Call Launched ($kindBn) -> $targetLabel (+$targetPhone) [$modeDesc]")
+            "📞 *$targetLabel* (+$targetPhone)-এর জন্য WhatsApp $kindBn স্ক্রিন চালু করা হয়েছে ($modeDesc)।"
+        } else {
+            WhatsAppBotService.postWhatsAppCallReadyNotification(ctx, targetLabel, targetPhone, isVideo, callIntent)
+            WhatsAppBotService.appendLog("WhatsApp Call Notification Posted ($kindBn) -> $targetLabel (+$targetPhone)")
+            "🔔 ব্যাকগ্রাউন্ড সীমাবদ্ধতার (Android BAL) কারণে সরাসরি ডায়ালার না খুলে আপনার ফোনে *Call Ready* নোটিফিকেশন পাঠানো হয়েছে — এক ট্যাপেই *$targetLabel* (+$targetPhone)-কে $kindBn শুরু হবে।"
+        }
+    }
+
     private fun executeAiActionPlanWithMeta(
         plan: JSONObject,
         rawMessage: String,
@@ -1945,6 +2241,8 @@ object SelfChatCopilot {
         contextChatJid: String,
         context: android.content.Context?,
         selfHistory: List<ChatTurn>,
+        source: String = "self_chat",
+        bypassConfirmation: Boolean = false,
         onSettingsChanged: (BotSettings) -> Unit
     ): Pair<String, Set<String>> {
         val replyText = plan.optString("replyText", "").ifBlank { plan.optString("confirmText", "") }.trim()
@@ -1978,8 +2276,10 @@ object SelfChatCopilot {
         val geminiKeys = store.getGeminiKeys()
         var lastTargetJid = ""
         var lastTargetName = ""
+        var pausedForConfirmation = false
 
         for (a in orderedActions) {
+            if (pausedForConfirmation) break
             val type = a.optString("type", "").lowercase().trim()
             if (type.isNotBlank()) executedTypes.add(type)
             val phone = normalizePhoneDigits(a.optString("phone", ""))
@@ -1992,6 +2292,24 @@ object SelfChatCopilot {
             val msg = a.optString("message", "").trim()
 
             when (type) {
+                "call_whatsapp" -> {
+                    val callTypeStr = a.optString("callType", "voice").lowercase().trim()
+                    val isVideo = callTypeStr == "video" || Regex("""(?:video|ভিডিও)""", RegexOption.IGNORE_CASE).containsMatchIn(rawLower)
+                    val outCall = executeWhatsAppCallAction(
+                        phone = phone,
+                        name = name.ifBlank { lastTargetName },
+                        isVideo = isVideo,
+                        rawCommand = rawMessage,
+                        store = store,
+                        context = context,
+                        source = source,
+                        bypassConfirmation = bypassConfirmation
+                    )
+                    results.add(outCall)
+                    if (!bypassConfirmation && store.getPendingConfirmation() != null) {
+                        pausedForConfirmation = true
+                    }
+                }
                 "audit_contact_channels" -> {
                     val queryStr = phone.ifBlank { name }.ifBlank { a.optString("query", "").trim() }.ifBlank { rawMessage }
                     val audit = store.auditAllContactCommunicationChannels(queryStr, context)
@@ -2090,46 +2408,154 @@ object SelfChatCopilot {
                 "group_member_action" -> {
                     val subAction = a.optString("subAction", "").lowercase().trim()
                     val gTarget = a.optString("groupTarget", "").trim()
-                    val matched = when {
-                        gTarget.isNotBlank() -> resolveTargetGroup(gTarget, groups) ?: groups.firstOrNull { it.first == gTarget }
-                        contextChatJid.endsWith("@g.us") -> groups.firstOrNull { it.first == contextChatJid } ?: (contextChatJid to contextChatJid.substringBefore('@'))
-                        else -> null
+                    val matchingGroups = when {
+                        gTarget.isNotBlank() -> resolveAllMatchingGroups(gTarget, groups, 6)
+                        contextChatJid.endsWith("@g.us") -> listOfNotNull(
+                            groups.firstOrNull { it.first == contextChatJid } ?: (contextChatJid to contextChatJid.substringBefore('@'))
+                        )
+                        else -> emptyList()
                     }
-                    if (matched == null) {
+                    if (matchingGroups.isEmpty()) {
                         results.add("⚠️ কোন গ্রুপে এই কাজটি করতে চান তার নাম বা #নম্বর উল্লেখ করুন।")
-                    } else if (!Wabridge.isConnected()) {
-                        results.add("⚠️ WhatsApp কানেক্টেড নেই—গ্রুপ অ্যাকশন চালানো যায়নি।")
+                    } else if (matchingGroups.size > 1 && !bypassConfirmation) {
+                        val cands = matchingGroups.mapIndexed { idx, (gj, gn) ->
+                            DisambiguationCandidate(idx + 1, gn, gj.substringBefore('@'), gj, "")
+                        }
+                        results.add(
+                            triggerPendingConfirmation(
+                                store = store,
+                                actionType = "group_member_action",
+                                title = "👥 গ্রুপ নির্বাচন ($subAction)",
+                                summary = "\"$gTarget\" নামে ${matchingGroups.size}টি গ্রুপ পাওয়া গেছে। কোন গ্রুপে `$subAction` চালাবেন?",
+                                rawCommand = rawMessage,
+                                actionObj = a,
+                                candidates = cands,
+                                requiresSelection = true,
+                                source = source
+                            )
+                        )
+                        pausedForConfirmation = true
                     } else {
-                        val (gJid, gName) = matched
-                        val rawTargetPhone = phone.ifBlank { store.findContactByNameOrPhone(name)?.phoneKey.orEmpty() }
-                        val targetPhone = normalizePhoneDigits(rawTargetPhone).ifBlank { rawTargetPhone.filter { it.isDigit() } }
-                        val memberJid = if (targetPhone.isNotBlank()) "${targetPhone}@s.whatsapp.net" else ""
-                        try {
-                            when (subAction) {
-                                "add" -> {
-                                    if (memberJid.isBlank()) results.add("⚠️ *$gName* গ্রুপে অ্যাড করার জন্য সঠিক ফোন নাম্বার দিন।")
-                                    else { Wabridge.addGroupMember(gJid, memberJid); results.add("✅ *+$targetPhone*-কে *$gName* গ্রুপে অ্যাড করা হয়েছে।") }
+                        val (gJid, gName) = matchingGroups.first()
+                        val needsMember = subAction in setOf("add", "kick", "remove", "promote", "demote")
+                        val contactMatches = if (needsMember && phone.isBlank() && name.isNotBlank()) {
+                            store.findAllMatchingUnifiedContacts(name, 6)
+                        } else emptyList()
+
+                        if (needsMember && phone.isBlank() && contactMatches.size > 1 && !bypassConfirmation) {
+                            val cands = contactMatches.mapIndexed { idx, c ->
+                                DisambiguationCandidate(idx + 1, c.name, "+${c.phoneKey}", c.jid, c.phoneKey)
+                            }
+                            val copyObj = JSONObject(a.toString()).put("groupTarget", gJid)
+                            results.add(
+                                triggerPendingConfirmation(
+                                    store = store,
+                                    actionType = "group_member_action",
+                                    title = "👤 গ্রুপ মেম্বার নির্বাচন ($gName)",
+                                    summary = "\"$name\" নামে ${contactMatches.size}টি কন্টাক্ট পাওয়া গেছে। *$gName* গ্রুপে কার ওপর `$subAction` চালাবেন?",
+                                    rawCommand = rawMessage,
+                                    actionObj = copyObj,
+                                    candidates = cands,
+                                    requiresSelection = true,
+                                    source = source
+                                )
+                            )
+                            pausedForConfirmation = true
+                        } else {
+                            val rawTargetPhone = phone.ifBlank { contactMatches.firstOrNull()?.phoneKey.orEmpty() }
+                            val targetPhone = normalizePhoneDigits(rawTargetPhone).ifBlank { rawTargetPhone.filter { it.isDigit() } }
+                            val targetPersonLabel = name.ifBlank { contactMatches.firstOrNull()?.name ?: if (targetPhone.isNotBlank()) "+$targetPhone" else "" }
+                            val memberJid = if (targetPhone.isNotBlank()) "${targetPhone}@s.whatsapp.net" else ""
+                            val highRiskGroupSub = subAction in setOf("kick", "remove", "leave", "demote", "promote", "rename", "set_desc")
+                            if (highRiskGroupSub && !bypassConfirmation) {
+                                val detailText = when (subAction) {
+                                    "leave" -> "বট নিজেই *$gName* গ্রুপ থেকে বের হয়ে যাবে (Leave Group)।"
+                                    "rename" -> "*$gName* গ্রুপের নাম বদলে \"${msg.ifBlank { a.optString("value", "") }}\" রাখা হবে।"
+                                    "set_desc" -> "*$gName* গ্রুপের Description আপডেট করা হবে।"
+                                    "kick", "remove" -> "*$targetPersonLabel* (+$targetPhone)-কে *$gName* গ্রুপ থেকে রিমুভ করা হবে।"
+                                    "promote" -> "*$targetPersonLabel* (+$targetPhone)-কে *$gName* গ্রুপের অ্যাডমিন বানানো হবে।"
+                                    "demote" -> "*$targetPersonLabel* (+$targetPhone)-এর *$gName* গ্রুপ অ্যাডমিন পদ সরানো হবে।"
+                                    else -> "*$gName* গ্রুপে `$subAction` চালানো হবে।"
                                 }
-                                "kick", "remove" -> {
-                                    if (memberJid.isBlank()) results.add("⚠️ *$gName* গ্রুপ থেকে রিমুভ করার জন্য সঠিক ফোন নাম্বার দিন।")
-                                    else { Wabridge.kickGroupMember(gJid, memberJid); results.add("🗑️ *+$targetPhone*-কে *$gName* গ্রুপ থেকে রিমুভ করা হয়েছে।") }
+                                val copyObj = JSONObject(a.toString()).put("groupTarget", gJid)
+                                if (targetPhone.isNotBlank()) copyObj.put("phone", targetPhone)
+                                val candList = if (targetPhone.isNotBlank()) {
+                                    listOf(DisambiguationCandidate(1, targetPersonLabel, "+$targetPhone", memberJid, targetPhone))
+                                } else {
+                                    listOf(DisambiguationCandidate(1, gName, subAction, gJid, ""))
                                 }
-                                "close", "mute" -> {
-                                    Wabridge.setGroupAnnounce(gJid, true); results.add("🔒 *$gName* গ্রুপ ক্লোজ করা হয়েছে (শুধু অ্যাডমিন মেসেজ দেবে)।")
-                                }
-                                "open", "unmute" -> {
-                                    Wabridge.setGroupAnnounce(gJid, false); results.add("🔓 *$gName* গ্রুপ ওপেন করা হয়েছে (সব মেম্বার মেসেজ দেবে)।")
-                                }
-                                "lock" -> {
-                                    Wabridge.setGroupLocked(gJid, true); results.add("🔐 *$gName* গ্রুপের তথ্য লক করা হয়েছে।")
-                                }
-                                "unlock" -> {
-                                    Wabridge.setGroupLocked(gJid, false); results.add("🔓 *$gName* গ্রুপের তথ্য আনলক করা হয়েছে।")
+                                results.add(
+                                    triggerPendingConfirmation(
+                                        store = store,
+                                        actionType = "group_member_action",
+                                        title = "🛡️ গ্রুপ অ্যাডমিন কনফার্মেশন ($subAction)",
+                                        summary = detailText,
+                                        rawCommand = rawMessage,
+                                        actionObj = copyObj,
+                                        candidates = candList,
+                                        requiresSelection = false,
+                                        source = source
+                                    )
+                                )
+                                pausedForConfirmation = true
+                            } else if (!Wabridge.isConnected()) {
+                                results.add("⚠️ WhatsApp কানেক্টেড নেই—গ্রুপ অ্যাকশন চালানো যায়নি।")
+                            } else {
+                                try {
+                                    when (subAction) {
+                                        "add" -> {
+                                            if (memberJid.isBlank()) results.add("⚠️ *$gName* গ্রুপে অ্যাড করার জন্য সঠিক ফোন নাম্বার দিন।")
+                                            else { Wabridge.addGroupMember(gJid, memberJid); results.add("✅ *$targetPersonLabel* (+$targetPhone)-কে *$gName* গ্রুপে অ্যাড করা হয়েছে।") }
+                                        }
+                                        "kick", "remove" -> {
+                                            if (memberJid.isBlank()) results.add("⚠️ *$gName* গ্রুপ থেকে রিমুভ করার জন্য সঠিক ফোন নাম্বার দিন।")
+                                            else { Wabridge.kickGroupMember(gJid, memberJid); results.add("🗑️ *$targetPersonLabel* (+$targetPhone)-কে *$gName* গ্রুপ থেকে রিমুভ করা হয়েছে।") }
+                                        }
+                                        "promote" -> {
+                                            if (memberJid.isBlank()) results.add("⚠️ অ্যাডমিন করার জন্য মেম্বারের ফোন নাম্বার দিন।")
+                                            else { Wabridge.promoteGroupMember(gJid, memberJid); results.add("👑 *$targetPersonLabel* (+$targetPhone)-কে *$gName* গ্রুপের অ্যাডমিন করা হয়েছে।") }
+                                        }
+                                        "demote" -> {
+                                            if (memberJid.isBlank()) results.add("⚠️ অ্যাডমিন রিমুভ করার জন্য মেম্বারের ফোন নাম্বার দিন।")
+                                            else { Wabridge.demoteGroupMember(gJid, memberJid); results.add("⬇️ *$targetPersonLabel* (+$targetPhone)-কে *$gName* গ্রুপের অ্যাডমিন থেকে সরানো হয়েছে।") }
+                                        }
+                                        "close", "mute" -> {
+                                            Wabridge.setGroupAnnounce(gJid, true); results.add("🔒 *$gName* গ্রুপ ক্লোজ করা হয়েছে (শুধু অ্যাডমিন মেসেজ দেবে)।")
+                                        }
+                                        "open", "unmute" -> {
+                                            Wabridge.setGroupAnnounce(gJid, false); results.add("🔓 *$gName* গ্রুপ ওপেন করা হয়েছে (সব মেম্বার মেসেজ দেবে)।")
+                                        }
+                                        "lock" -> {
+                                            Wabridge.setGroupLocked(gJid, true); results.add("🔐 *$gName* গ্রুপের তথ্য লক করা হয়েছে।")
+                                        }
+                                        "unlock" -> {
+                                            Wabridge.setGroupLocked(gJid, false); results.add("🔓 *$gName* গ্রুপের তথ্য আনলক করা হয়েছে।")
+                                        }
+                                        "rename" -> {
+                                            val newName = msg.ifBlank { a.optString("value", "") }.ifBlank { a.optString("title", "") }.trim()
+                                            if (newName.isBlank()) results.add("⚠️ গ্রুপের নতুন নাম খালি রাখা যাবে না।")
+                                            else { Wabridge.setGroupName(gJid, newName); results.add("✏️ *$gName* গ্রুপের নতুন নাম সেট করা হয়েছে: *$newName*") }
+                                        }
+                                        "set_desc" -> {
+                                            val newDesc = msg.ifBlank { rule }.ifBlank { a.optString("value", "") }.ifBlank { a.optString("description", "") }.trim()
+                                            Wabridge.setGroupDescription(gJid, newDesc)
+                                            results.add("📝 *$gName* গ্রুপের Description আপডেট করা হয়েছে।")
+                                        }
+                                        "invite_link" -> {
+                                            val resetLink = a.optBoolean("reset", false)
+                                            val link = Wabridge.getGroupInviteLink(gJid, resetLink)
+                                            results.add("🔗 *$gName* গ্রুপের ইনভাইট লিংক:\n$link")
+                                        }
+                                        "leave" -> {
+                                            Wabridge.leaveGroup(gJid)
+                                            results.add("🚪 *$gName* গ্রুপ থেকে বের হয়ে আসা হয়েছে (Left Group)।")
+                                        }
+                                    }
+                                    WhatsAppBotService.appendLog("Gateway Group Action ($subAction) on $gName")
+                                } catch (e: Exception) {
+                                    results.add("⚠️ *$gName* গ্রুপে অ্যাকশন ব্যর্থ (বট অ্যাডমিন কিনা দেখুন): ${e.message}")
                                 }
                             }
-                            WhatsAppBotService.appendLog("Gateway Group Action ($subAction) on $gName")
-                        } catch (e: Exception) {
-                            results.add("⚠️ *$gName* গ্রুপে অ্যাকশন ব্যর্থ (বট অ্যাডমিন কিনা দেখুন): ${e.message}")
                         }
                     }
                 }
@@ -2198,50 +2624,93 @@ object SelfChatCopilot {
                 }
                 "schedule_message" -> {
                     val gTarget = a.optString("groupTarget", "").trim()
-                    val matchedGrp = if (gTarget.isNotBlank()) resolveTargetGroup(gTarget, groups) else null
-                    val savedMatch = if (matchedGrp == null && phone.isBlank() && name.isNotBlank()) store.findContactByNameOrPhone(name) else null
-                    val rawJid = when {
-                        matchedGrp != null -> matchedGrp.first
-                        phone.isNotBlank() -> "$phone@s.whatsapp.net"
-                        savedMatch != null -> savedMatch.jid
-                        else -> lastTargetJid
-                    }
-                    val targetJid = if (matchedGrp != null) matchedGrp.first else BotConfigStore.resolveCanonicalJidSafe(rawJid)
-                    val targetLabel = when {
-                        matchedGrp != null -> matchedGrp.second
-                        name.isNotBlank() -> name
-                        savedMatch != null -> savedMatch.name
-                        phone.isNotBlank() -> "+$phone"
-                        else -> lastTargetName
-                    }
-                    val delayMins = a.optInt("delayMinutes", 0)
-                    val rawTime = a.optString("scheduleTime", "").trim()
-                    val nowMs = System.currentTimeMillis()
-                    val scheduledMs = when {
-                        delayMins > 0 -> nowMs + delayMins * 60_000L
-                        rawTime.isNotBlank() -> BotConfigStore.parseScheduleTimeMs(rawTime, nowMs)
-                        else -> null
-                    }
-                    val aiPrompt = a.optString("aiPrompt", "").trim()
-                    val recurrence = if (a.optString("recurrence", "once").equals("daily", true)) "daily" else "once"
-                    if (targetJid.isBlank()) {
-                        results.add("⚠️ শিডিউল করার জন্য সঠিক কন্টাক্ট নাম, ফোন নাম্বার বা গ্রুপ পাওয়া যায়নি।")
-                    } else if (scheduledMs == null) {
-                        results.add("⚠️ *$targetLabel*-এর জন্য শিডিউলের সময়টি পরিষ্কারভাবে বোঝা যায়নি।")
-                    } else if (msg.isBlank() && aiPrompt.isBlank()) {
-                        results.add("⚠️ *$targetLabel*-কে শিডিউলে কী মেসেজ পাঠানো হবে তা পাওয়া যায়নি।")
-                    } else {
-                        val taskId = store.insertScheduledTask(
-                            targetJid = targetJid,
-                            targetName = targetLabel,
-                            messageText = msg,
-                            aiPrompt = aiPrompt,
-                            recurrence = recurrence,
-                            scheduledAtMs = scheduledMs
+                    val matchedGroups = if (gTarget.isNotBlank()) resolveAllMatchingGroups(gTarget, groups, 6) else emptyList()
+                    val contactMatches = if (matchedGroups.isEmpty() && phone.isBlank() && name.isNotBlank()) {
+                        store.findAllMatchingUnifiedContacts(name, 6)
+                    } else emptyList()
+
+                    if (!bypassConfirmation && matchedGroups.size > 1) {
+                        val cands = matchedGroups.mapIndexed { idx, (gj, gn) ->
+                            DisambiguationCandidate(idx + 1, gn, gj.substringBefore('@'), gj, "")
+                        }
+                        results.add(
+                            triggerPendingConfirmation(
+                                store = store,
+                                actionType = "schedule_message",
+                                title = "⏰ শিডিউল — গ্রুপ নির্বাচন",
+                                summary = "\"$gTarget\" নামে ${matchedGroups.size}টি গ্রুপ পাওয়া গেছে। কোন গ্রুপে মেসেজ শিডিউল করবেন?",
+                                rawCommand = rawMessage,
+                                actionObj = a,
+                                candidates = cands,
+                                requiresSelection = true,
+                                source = source
+                            )
                         )
-                        context?.let { WhatsAppBotService.scheduleNextTaskAlarm(it) }
-                        onSettingsChanged(store.loadSettings())
-                        results.add("⏰ Scheduled (#$taskId) -> *$targetLabel* at *${BotConfigStore.formatBdTime(scheduledMs)}* [$recurrence]")
+                        pausedForConfirmation = true
+                    } else if (!bypassConfirmation && gTarget.isBlank() && phone.isBlank() && contactMatches.size > 1) {
+                        val cands = contactMatches.mapIndexed { idx, c ->
+                            DisambiguationCandidate(idx + 1, c.name, "+${c.phoneKey}", c.jid, c.phoneKey)
+                        }
+                        results.add(
+                            triggerPendingConfirmation(
+                                store = store,
+                                actionType = "schedule_message",
+                                title = "⏰ শিডিউল — কন্টাক্ট নির্বাচন",
+                                summary = "\"$name\" নামে ${contactMatches.size}টি কন্টাক্ট পাওয়া গেছে। কাকে শিডিউল মেসেজ দেবেন?",
+                                rawCommand = rawMessage,
+                                actionObj = a,
+                                candidates = cands,
+                                requiresSelection = true,
+                                source = source
+                            )
+                        )
+                        pausedForConfirmation = true
+                    } else {
+                        val matchedGrp = matchedGroups.firstOrNull()
+                        val savedMatch = contactMatches.firstOrNull()
+                        val rawJid = when {
+                            matchedGrp != null -> matchedGrp.first
+                            phone.isNotBlank() -> "$phone@s.whatsapp.net"
+                            savedMatch != null -> savedMatch.jid
+                            else -> lastTargetJid
+                        }
+                        val targetJid = if (matchedGrp != null) matchedGrp.first else BotConfigStore.resolveCanonicalJidSafe(rawJid)
+                        val targetLabel = when {
+                            matchedGrp != null -> matchedGrp.second
+                            savedMatch != null -> savedMatch.name
+                            name.isNotBlank() -> name
+                            phone.isNotBlank() -> "+$phone"
+                            else -> lastTargetName
+                        }
+                        val delayMins = a.optInt("delayMinutes", 0)
+                        val rawTime = a.optString("scheduleTime", "").trim()
+                        val nowMs = System.currentTimeMillis()
+                        val scheduledMs = when {
+                            delayMins > 0 -> nowMs + delayMins * 60_000L
+                            rawTime.isNotBlank() -> BotConfigStore.parseScheduleTimeMs(rawTime, nowMs)
+                            else -> null
+                        }
+                        val aiPrompt = a.optString("aiPrompt", "").trim()
+                        val recurrence = if (a.optString("recurrence", "once").equals("daily", true)) "daily" else "once"
+                        if (targetJid.isBlank()) {
+                            results.add("⚠️ শিডিউল করার জন্য সঠিক কন্টাক্ট নাম, ফোন নাম্বার বা গ্রুপ পাওয়া যায়নি।")
+                        } else if (scheduledMs == null) {
+                            results.add("⚠️ *$targetLabel*-এর জন্য শিডিউলের সময়টি পরিষ্কারভাবে বোঝা যায়নি।")
+                        } else if (msg.isBlank() && aiPrompt.isBlank()) {
+                            results.add("⚠️ *$targetLabel*-কে শিডিউলে কী মেসেজ পাঠানো হবে তা পাওয়া যায়নি।")
+                        } else {
+                            val taskId = store.insertScheduledTask(
+                                targetJid = targetJid,
+                                targetName = targetLabel,
+                                messageText = msg,
+                                aiPrompt = aiPrompt,
+                                recurrence = recurrence,
+                                scheduledAtMs = scheduledMs
+                            )
+                            context?.let { WhatsAppBotService.scheduleNextTaskAlarm(it) }
+                            onSettingsChanged(store.loadSettings())
+                            results.add("⏰ Scheduled (#$taskId) -> *$targetLabel* at *${BotConfigStore.formatBdTime(scheduledMs)}* [$recurrence]")
+                        }
                     }
                 }
                 "cancel_schedule" -> {
@@ -2301,13 +2770,54 @@ object SelfChatCopilot {
                 "delete_contact" -> {
                     val queryKey = phone.ifBlank { name }.ifBlank { a.optString("query", "").trim() }.ifBlank { lastTargetName }
                     if (queryKey.isNotBlank()) {
-                        val delRes = store.deleteContactEverywhere(queryKey)
-                        val note = if (delRes.hasDeviceWritePerm) {
-                            "ফোনের কন্টাক্ট বুক: *${delRes.deviceDeletedCount}*টি ডিলিট"
+                        val matches = if (phone.isBlank()) store.findAllMatchingUnifiedContacts(queryKey, 6) else emptyList()
+                        if (!bypassConfirmation && phone.isBlank() && matches.size > 1) {
+                            val cands = matches.mapIndexed { idx, c ->
+                                DisambiguationCandidate(idx + 1, c.name, "+${c.phoneKey}", c.jid, c.phoneKey)
+                            }
+                            results.add(
+                                triggerPendingConfirmation(
+                                    store = store,
+                                    actionType = "delete_contact",
+                                    title = "🗑️ কন্টাক্ট ডিলিট — সঠিকজন বেছে নিন",
+                                    summary = "\"$queryKey\" নামে ${matches.size}টি কন্টাক্ট পাওয়া গেছে। কোনটি ডিলিট করবেন?",
+                                    rawCommand = rawMessage,
+                                    actionObj = a,
+                                    candidates = cands,
+                                    requiresSelection = true,
+                                    source = source
+                                )
+                            )
+                            pausedForConfirmation = true
+                        } else if (!bypassConfirmation) {
+                            val pick = matches.firstOrNull()
+                            val label = pick?.name ?: name.ifBlank { "+$phone".takeIf { phone.isNotBlank() } ?: queryKey }
+                            val pVal = pick?.phoneKey ?: phone
+                            val jidVal = pick?.jid.orEmpty()
+                            val cand = listOf(DisambiguationCandidate(1, label, if (pVal.isNotBlank()) "+$pVal" else queryKey, jidVal, pVal))
+                            results.add(
+                                triggerPendingConfirmation(
+                                    store = store,
+                                    actionType = "delete_contact",
+                                    title = "🗑️ কন্টাক্ট ডিলিট কনফার্মেশন",
+                                    summary = "আপনি কি নিশ্চিত *$label*${if (pVal.isNotBlank()) " (+$pVal)" else ""}-কে অ্যাপ ও ফোনের কন্টাক্ট থেকে ডিলিট করতে চান?",
+                                    rawCommand = rawMessage,
+                                    actionObj = a,
+                                    candidates = cand,
+                                    requiresSelection = false,
+                                    source = source
+                                )
+                            )
+                            pausedForConfirmation = true
                         } else {
-                            "ফোনের কন্টাক্ট বুক থেকে ডিলিট করতে *Allow Contacts* দিন"
+                            val delRes = store.deleteContactEverywhere(queryKey)
+                            val note = if (delRes.hasDeviceWritePerm) {
+                                "ফোনের কন্টাক্ট বুক: *${delRes.deviceDeletedCount}*টি ডিলিট"
+                            } else {
+                                "ফোনের কন্টাক্ট বুক থেকে ডিলিট করতে *Allow Contacts* দিন"
+                            }
+                            results.add("🗑️ কন্টাক্ট ডিলিট ($queryKey): অ্যাপ DB *${delRes.botDeletedCount}* রেকর্ড মুছেছে | $note")
                         }
-                        results.add("🗑️ কন্টাক্ট ডিলিট ($queryKey): অ্যাপ DB *${delRes.botDeletedCount}* রেকর্ড মুছেছে | $note")
                     }
                 }
                 "send_dm" -> {
@@ -2315,55 +2825,100 @@ object SelfChatCopilot {
                         WhatsAppBotService.appendLog("AI Action Guard blocked send_dm for: ${rawMessage.take(50)}")
                         continue
                     }
-                    val savedMatch = if (phone.isBlank() && name.isNotBlank()) store.findContactByNameOrPhone(name) else null
-                    val rawJid = when {
-                        phone.isNotBlank() -> "$phone@s.whatsapp.net"
-                        savedMatch != null -> savedMatch.jid
-                        else -> lastTargetJid
-                    }
-                    val jid = BotConfigStore.resolveCanonicalJidSafe(rawJid)
-                    val targetLabel = name.ifBlank { savedMatch?.name ?: lastTargetName.ifBlank { "+$phone" } }
-                    if (jid.isNotBlank()) {
-                        lastTargetJid = jid
-                        lastTargetName = targetLabel
-                        store.clearTakeoverFor(jid)
-                        if (style.isNotBlank() || rule.isNotBlank()) {
-                            store.upsertContactPolicy(jid, targetLabel, style.ifBlank { "normal" }, rule)
+                    val contactMatches = if (phone.isBlank() && name.isNotBlank()) {
+                        store.findAllMatchingUnifiedContacts(name, 6)
+                    } else emptyList()
+
+                    if (!bypassConfirmation && phone.isBlank() && name.isNotBlank() && contactMatches.size > 1) {
+                        val cands = contactMatches.mapIndexed { idx, c ->
+                            DisambiguationCandidate(idx + 1, c.name, "+${c.phoneKey}", c.jid, c.phoneKey)
                         }
-                        if (!Wabridge.isConnected()) {
-                            results.add("⚠️ WhatsApp কানেক্টেড নেই—*$targetLabel*-কে মেসেজ পাঠানো যায়নি।")
-                            continue
-                        }
-                        val prof = store.getContactProfile(jid, phone)
-                        val directives = store.buildDynamicAgentDirectivesForChat(jid, phone, targetLabel)
-                        val outMsg = msg.ifBlank {
-                            AiBrainEngine.generateStarterMessage(
-                                settings = settings,
-                                geminiKeys = geminiKeys,
-                                targetName = targetLabel,
-                                instructionText = rule.ifBlank { msg },
-                                desiredStyle = style,
-                                starterHint = starter,
-                                honorific = honorific.ifBlank { prof?.honorific.orEmpty() },
-                                customNickname = nickname.ifBlank { prof?.customNickname.orEmpty() },
-                                dynamicDirectives = directives,
-                                store = store
+                        val preview = if (msg.isNotBlank()) "\nমেসেজ: \"${msg.take(100)}\"" else ""
+                        results.add(
+                            triggerPendingConfirmation(
+                                store = store,
+                                actionType = "send_dm",
+                                title = "📩 মেসেজ প্রাপক নির্বাচন করুন",
+                                summary = "\"$name\" নামে ${contactMatches.size}টি কন্টাক্ট পাওয়া গেছে। কাকে মেসেজ পাঠাবেন?$preview",
+                                rawCommand = rawMessage,
+                                actionObj = a,
+                                candidates = cands,
+                                requiresSelection = true,
+                                source = source
                             )
+                        )
+                        pausedForConfirmation = true
+                    } else if (phone.isBlank() && name.isNotBlank() && contactMatches.isEmpty() && lastTargetJid.isBlank()) {
+                        results.add("⚠️ \"$name\" নামে কোনো কন্টাক্ট পাওয়া যায়নি—ভুল ব্যক্তিকে না পাঠাতে মেসেজ থামানো হয়েছে। সঠিক নাম বা ফোন নাম্বার দিন।")
+                    } else {
+                        val savedMatch = contactMatches.firstOrNull()
+                        val rawJid = when {
+                            phone.isNotBlank() -> "$phone@s.whatsapp.net"
+                            savedMatch != null -> savedMatch.jid
+                            else -> lastTargetJid
                         }
-                        if (outMsg.isBlank()) {
-                            results.add("⚠️ *$targetLabel*-কে পাঠানো যায়নি—AI API বন্ধ বা ব্যর্থ (বট নিজে কোনো মেসেজ পাঠায় না)।\n${store.buildCompactApiAlert(settings)}")
-                        } else {
-                            try {
-                                Wabridge.sendPresence(jid, true)
-                                Thread.sleep(550L)
-                                Wabridge.sendText(jid, outMsg, "", "", "", "")
-                                Wabridge.sendPresence(jid, false)
-                                store.appendOwnerTurn(jid, outMsg)
-                                store.incrementDailyReplyCount()
-                                WhatsAppBotService.appendLog("AI Co-Pilot DM Sent -> $targetLabel")
-                                results.add("📩 *$targetLabel*-কে পাঠানো হয়েছে: \"$outMsg\"")
-                            } catch (e: Exception) {
-                                results.add("⚠️ মেসেজ পাঠানো যায়নি: ${e.message}")
+                        val jid = BotConfigStore.resolveCanonicalJidSafe(rawJid)
+                        val targetPhone = phone.ifBlank { savedMatch?.phoneKey.orEmpty() }
+                        val targetLabel = savedMatch?.name ?: name.ifBlank { lastTargetName.ifBlank { "+$targetPhone" } }
+
+                        if (!bypassConfirmation && a.optBoolean("requiresConfirmation", false) && jid.isNotBlank()) {
+                            val cand = listOf(DisambiguationCandidate(1, targetLabel, "+$targetPhone", jid, targetPhone))
+                            results.add(
+                                triggerPendingConfirmation(
+                                    store = store,
+                                    actionType = "send_dm",
+                                    title = "📩 মেসেজ পাঠানোর কনফার্মেশন",
+                                    summary = "*$targetLabel* (+$targetPhone)-কে নিচের মেসেজটি পাঠাবো?\n\"${msg.ifBlank { "(AI জেনারেটেড মেসেজ)" }.take(150)}\"",
+                                    rawCommand = rawMessage,
+                                    actionObj = JSONObject(a.toString()).put("phone", targetPhone).put("name", targetLabel),
+                                    candidates = cand,
+                                    requiresSelection = false,
+                                    source = source
+                                )
+                            )
+                            pausedForConfirmation = true
+                        } else if (jid.isNotBlank()) {
+                            lastTargetJid = jid
+                            lastTargetName = targetLabel
+                            store.clearTakeoverFor(jid)
+                            if (style.isNotBlank() || rule.isNotBlank()) {
+                                store.upsertContactPolicy(jid, targetLabel, style.ifBlank { "normal" }, rule)
+                            }
+                            if (!Wabridge.isConnected()) {
+                                results.add("⚠️ WhatsApp কানেক্টেড নেই—*$targetLabel*-কে মেসেজ পাঠানো যায়নি।")
+                                continue
+                            }
+                            val prof = store.getContactProfile(jid, targetPhone)
+                            val directives = store.buildDynamicAgentDirectivesForChat(jid, targetPhone, targetLabel)
+                            val outMsg = msg.ifBlank {
+                                AiBrainEngine.generateStarterMessage(
+                                    settings = settings,
+                                    geminiKeys = geminiKeys,
+                                    targetName = targetLabel,
+                                    instructionText = rule.ifBlank { msg },
+                                    desiredStyle = style,
+                                    starterHint = starter,
+                                    honorific = honorific.ifBlank { prof?.honorific.orEmpty() },
+                                    customNickname = nickname.ifBlank { prof?.customNickname.orEmpty() },
+                                    dynamicDirectives = directives,
+                                    store = store
+                                )
+                            }
+                            if (outMsg.isBlank()) {
+                                results.add("⚠️ *$targetLabel*-কে পাঠানো যায়নি—AI API বন্ধ বা ব্যর্থ (বট নিজে কোনো মেসেজ পাঠায় না)।\n${store.buildCompactApiAlert(settings)}")
+                            } else {
+                                try {
+                                    Wabridge.sendPresence(jid, true)
+                                    Thread.sleep(550L)
+                                    Wabridge.sendText(jid, outMsg, "", "", "", "")
+                                    Wabridge.sendPresence(jid, false)
+                                    store.appendOwnerTurn(jid, outMsg)
+                                    store.incrementDailyReplyCount()
+                                    WhatsAppBotService.appendLog("AI Co-Pilot DM Sent -> $targetLabel")
+                                    results.add("📩 *$targetLabel*-কে পাঠানো হয়েছে: \"$outMsg\"")
+                                } catch (e: Exception) {
+                                    results.add("⚠️ মেসেজ পাঠানো যায়নি: ${e.message}")
+                                }
                             }
                         }
                     }
@@ -2395,27 +2950,50 @@ object SelfChatCopilot {
                     }
                     val selfJid = try { Wabridge.getSelfJID() } catch (_: Exception) { "" }
                     val list = store.getAllKnownRecipientJids(selfJid)
-                    var sent = 0
-                    for ((rawJid, rName) in list.take(20)) {
-                        val jid = BotConfigStore.resolveCanonicalJidSafe(rawJid)
-                        val outMsg = msg.ifBlank {
-                            AiBrainEngine.generateStarterMessage(settings, geminiKeys, rName, rule, style, starter, dynamicDirectives = store.buildDynamicAgentDirectivesForChat(jid, "", rName), store = store)
+                    if (!bypassConfirmation) {
+                        val batchCount = minOf(list.size, 20)
+                        if (batchCount == 0) {
+                            results.add("⚠️ নক করার মতো কোনো সংরক্ষিত কন্টাক্ট পাওয়া যায়নি।")
+                        } else {
+                            val msgPreview = msg.ifBlank { "(প্রত্যেকের জন্য AI আলাদাভাবে শুভেচ্ছা/মেসেজ লিখবে)" }.take(120)
+                            results.add(
+                                triggerPendingConfirmation(
+                                    store = store,
+                                    actionType = "knock_all",
+                                    title = "📣 ব্রডকাস্ট / সবাইকে নক কনফার্মেশন",
+                                    summary = "মোট *$batchCount* জন পরিচিত কন্টাক্টকে নক পাঠানো হবে।\nবার্তা: \"$msgPreview\"",
+                                    rawCommand = rawMessage,
+                                    actionObj = a,
+                                    candidates = emptyList(),
+                                    requiresSelection = false,
+                                    source = source
+                                )
+                            )
+                            pausedForConfirmation = true
                         }
-                        if (outMsg.isBlank()) continue
-                        try {
-                            if (style.isNotBlank()) store.upsertContactPolicy(jid, rName, style, rule)
-                            store.clearTakeoverFor(jid)
-                            Wabridge.sendText(jid, outMsg, "", "", "", "")
-                            store.appendOwnerTurn(jid, outMsg)
-                            store.incrementDailyReplyCount()
-                            sent += 1
-                            Thread.sleep(500L)
-                        } catch (_: Exception) {}
-                    }
-                    if (sent == 0) {
-                        results.add("⚠️ কাউকেই নক করা যায়নি—AI API বন্ধ/ব্যর্থ (বট নিজে কোনো টেক্সট পাঠায় না)।\n${store.buildCompactApiAlert(settings)}")
                     } else {
-                        results.add("✅ মোট *$sent* জনকে নক করা হয়েছে।")
+                        var sent = 0
+                        for ((rawJid, rName) in list.take(20)) {
+                            val jid = BotConfigStore.resolveCanonicalJidSafe(rawJid)
+                            val outMsg = msg.ifBlank {
+                                AiBrainEngine.generateStarterMessage(settings, geminiKeys, rName, rule, style, starter, dynamicDirectives = store.buildDynamicAgentDirectivesForChat(jid, "", rName), store = store)
+                            }
+                            if (outMsg.isBlank()) continue
+                            try {
+                                if (style.isNotBlank()) store.upsertContactPolicy(jid, rName, style, rule)
+                                store.clearTakeoverFor(jid)
+                                Wabridge.sendText(jid, outMsg, "", "", "", "")
+                                store.appendOwnerTurn(jid, outMsg)
+                                store.incrementDailyReplyCount()
+                                sent += 1
+                                Thread.sleep(500L)
+                            } catch (_: Exception) {}
+                        }
+                        if (sent == 0) {
+                            results.add("⚠️ কাউকেই নক করা যায়নি—AI API বন্ধ/ব্যর্থ (বট নিজে কোনো টেক্সট পাঠায় না)।\n${store.buildCompactApiAlert(settings)}")
+                        } else {
+                            results.add("✅ মোট *$sent* জনকে নক করা হয়েছে।")
+                        }
                     }
                 }
                 "set_contact_rule", "set_honorific" -> {
@@ -2587,6 +3165,7 @@ object SelfChatCopilot {
                         "voicereply" -> cur.copy(voiceReplyEnabled = on)
                         "realtimeread", "realtime" -> cur.copy(realtimeReadEnabled = on)
                         "realtimealert" -> cur.copy(realtimeDigestSelfChat = on)
+                        "handsfree", "handsfreevoice" -> cur.copy(handsFreeVoiceEnabled = on)
                         "zerotoken" -> cur.copy(zeroTokenMode = on)
                         "smarthybrid" -> cur.copy(smartHybridAgent = on)
                         else -> cur
@@ -2601,6 +3180,7 @@ object SelfChatCopilot {
         }
         val joined = results.distinct().joinToString("\n")
         val finalOut = when {
+            pausedForConfirmation -> joined
             joined.isNotBlank() && replyText.isNotBlank() && !joined.contains(replyText.take(40)) -> "$joined\n\n$replyText"
             joined.isNotBlank() -> joined
             else -> replyText

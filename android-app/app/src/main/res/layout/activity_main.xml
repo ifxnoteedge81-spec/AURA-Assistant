@@ -42,7 +42,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginStart="10dp"
                     android:layout_weight="1"
-                    android:text="WaNexus 3D WhatsApp Engine"
+                    android:text="WaNexus Futuristic WhatsApp Agent"
                     android:textColor="#ECFDF5"
                     android:textSize="18sp"
                     android:textStyle="bold" />
@@ -204,6 +204,76 @@
                     android:textSize="12sp"
                     android:textStyle="bold" />
             </LinearLayout>
+        </LinearLayout>
+
+        <!-- Digital Futuristic Voice & Hands-Free Agent HUD Bar -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_futuristic_voice_bar"
+            android:orientation="vertical"
+            android:padding="14dp">
+
+            <TextView
+                android:id="@+id/hudVoiceStatusText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="🎙️ Futuristic Voice Agent · Ready (bn-BD / en-US)"
+                android:textColor="#22D3EE"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/hudVoiceTranscriptText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="বলুন: 'রহিমকে কল দাও', 'রাহুলকে হাই পাঠাও', বা 'রিয়েল টাইম দেখাও'"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnHudVoiceMic"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_weight="1.8"
+                    android:background="@drawable/bg_futuristic_mic_btn"
+                    android:text="🎙️ বলুন / Voice Command"
+                    android:textAllCaps="false"
+                    android:textColor="#04101B"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnHudVoiceStop"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="0.8"
+                    android:background="@drawable/bg_3d_btn_secondary"
+                    android:text="⏹️ Stop"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <Switch
+                android:id="@+id/switchHandsFreeVoice"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:checked="true"
+                android:text="Hands-Free Voice Mode (TTS + Auto-Confirm Mic)"
+                android:textColor="#A7F3D0"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <!-- 4-Tab Navigation Bar -->
@@ -430,6 +500,30 @@
                 android:textColor="#94A3B8"
                 android:textSize="12sp" />
 
+            <TextView
+                android:id="@+id/apiTotalTokensBadge"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_3d_input"
+                android:padding="8dp"
+                android:text="🔋 মোট টোকেন পুল: 0 টোকেন (প্রত্যেক Key-এর পাশে Test বাটনে চাপ দিন)"
+                android:textColor="#38BDF8"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnImportEnvFile"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_3d_btn_primary"
+                android:text="📂 Import .env / API Keys File (Phone Storage)"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
             <!-- Gemini Slot 1 -->
             <LinearLayout
                 android:layout_width="match_parent"
@@ -452,6 +546,18 @@
                         android:text="Gemini Key #1 (Primary)"
                         android:textColor="#E2E8F0"
                         android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnTestGemini1"
+                        android:layout_width="54dp"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_3d_btn_secondary"
+                        android:text="Test"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
                         android:textStyle="bold" />
 
                     <Switch
@@ -541,6 +647,18 @@
                         android:textSize="12sp"
                         android:textStyle="bold" />
 
+                    <Button
+                        android:id="@+id/btnTestGemini2"
+                        android:layout_width="54dp"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_3d_btn_secondary"
+                        android:text="Test"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
                     <Switch
                         android:id="@+id/switchGemini2Enabled"
                         android:layout_width="wrap_content"
@@ -626,6 +744,18 @@
                         android:text="Gemini Key #3 (Backup)"
                         android:textColor="#E2E8F0"
                         android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnTestGemini3"
+                        android:layout_width="54dp"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_3d_btn_secondary"
+                        android:text="Test"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
                         android:textStyle="bold" />
 
                     <Switch
@@ -715,6 +845,18 @@
                         android:textSize="12sp"
                         android:textStyle="bold" />
 
+                    <Button
+                        android:id="@+id/btnTestGemini4"
+                        android:layout_width="54dp"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_3d_btn_secondary"
+                        android:text="Test"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
                     <Switch
                         android:id="@+id/switchGemini4Enabled"
                         android:layout_width="wrap_content"
@@ -800,6 +942,18 @@
                         android:text="OpenRouter Fallback Key"
                         android:textColor="#E2E8F0"
                         android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnTestOpenRouter"
+                        android:layout_width="54dp"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_3d_btn_secondary"
+                        android:text="Test"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
                         android:textStyle="bold" />
 
                     <Switch
@@ -1131,6 +1285,14 @@
                 android:layout_marginTop="6dp"
                 android:text="Group Anti-Sticker Auto-Delete (Silent)"
                 android:textColor="#E2E8F0" />
+
+            <Switch
+                android:id="@+id/switchStrictAdminMod"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Group Strict Admin: Also Delete Admins' Links/Stickers"
+                android:textColor="#FDE68A" />
 
             <Switch
                 android:id="@+id/switchHumanTyping"
@@ -1683,17 +1845,37 @@
                 android:textColorHint="#64748B"
                 android:textSize="13sp" />
 
-            <Button
-                android:id="@+id/btnRunSelfChatCmd"
+            <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="46dp"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:background="@drawable/bg_3d_btn_primary"
-                android:text="Execute Command &amp; Sync"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textSize="14sp"
-                android:textStyle="bold" />
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnRunSelfChatCmd"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_weight="1.6"
+                    android:background="@drawable/bg_3d_btn_primary"
+                    android:text="Execute Command &amp; Sync"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnSelfChatVoiceMic"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="0.85"
+                    android:background="@drawable/bg_futuristic_mic_btn"
+                    android:text="🎙️ বলুন"
+                    android:textAllCaps="false"
+                    android:textColor="#04101B"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
             <LinearLayout
                 android:layout_width="match_parent"

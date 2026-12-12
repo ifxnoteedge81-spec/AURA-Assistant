@@ -50,7 +50,10 @@ data class ApiSlotHealth(
     val state: String, // OK, FAIL, DISABLED, EMPTY, UNTESTED
     val message: String,
     val checkedAtMs: Long,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val tokenCapacity: Long = 0L,
+    val modelName: String = "",
+    val extraInfo: String = ""
 )
 
 data class ContactHistoryInspection(
@@ -81,6 +84,31 @@ data class ContactChannelAudit(
     val availableChannels: List<String>,
     val blockers: List<String>
 )
+
+data class DisambiguationCandidate(
+    val index: Int,
+    val label: String,
+    val detail: String,
+    val targetJid: String,
+    val targetPhone: String
+)
+
+data class PendingAgentConfirmation(
+    val id: String,
+    val actionType: String,
+    val title: String,
+    val summary: String,
+    val rawCommand: String,
+    val payloadJson: String,
+    val candidates: List<DisambiguationCandidate>,
+    val requiresSelection: Boolean,
+    val source: String,
+    val createdAtMs: Long
+)
+
+interface PendingConfirmationListener {
+    fun onPendingConfirmationChanged(pending: PendingAgentConfirmation?)
+}
 
 data class BotSettings(
     val masterEnabled: Boolean = true,
@@ -142,7 +170,8 @@ data class BotSettings(
     val zeroTokenMode: Boolean = false,
     val smartHybridAgent: Boolean = true,
     val realtimeReadEnabled: Boolean = true,
-    val realtimeDigestSelfChat: Boolean = false
+    val realtimeDigestSelfChat: Boolean = false,
+    val handsFreeVoiceEnabled: Boolean = true
 )
 
 class BotConfigStore(context: Context) {
@@ -394,7 +423,8 @@ class BotConfigStore(context: Context) {
             zeroTokenMode = prefs.getBoolean("zeroTokenMode", false),
             smartHybridAgent = prefs.getBoolean("smartHybridAgent", true),
             realtimeReadEnabled = prefs.getBoolean("realtimeReadEnabled", true),
-            realtimeDigestSelfChat = prefs.getBoolean("realtimeDigestSelfChat", false)
+            realtimeDigestSelfChat = prefs.getBoolean("realtimeDigestSelfChat", false),
+            handsFreeVoiceEnabled = prefs.getBoolean("handsFreeVoiceEnabled", true)
         )
     }
 
@@ -475,6 +505,7 @@ class BotConfigStore(context: Context) {
             .putBoolean("smartHybridAgent", s.smartHybridAgent)
             .putBoolean("realtimeReadEnabled", s.realtimeReadEnabled)
             .putBoolean("realtimeDigestSelfChat", s.realtimeDigestSelfChat)
+            .putBoolean("handsFreeVoiceEnabled", s.handsFreeVoiceEnabled)
             .putBoolean("ai_only_mode_migrated_v1", true)
             .putBoolean("ai_connected_gateway_v2", true)
             .putBoolean("realtime_read_default_v1", true)
@@ -498,12 +529,23 @@ class BotConfigStore(context: Context) {
         return if (s.openRouterEnabled) s.openRouterKey.trim() else ""
     }
 
-    fun recordApiSlotHealth(slotId: String, state: String, message: String, latencyMs: Long = 0L) = synchronized(lock) {
+    fun recordApiSlotHealth(
+        slotId: String,
+        state: String,
+        message: String,
+        latencyMs: Long = 0L,
+        tokenCapacity: Long = 0L,
+        modelName: String = "",
+        extraInfo: String = ""
+    ) = synchronized(lock) {
         val obj = JSONObject()
             .put("state", state.uppercase(Locale.US))
             .put("msg", message.take(220))
             .put("ts", System.currentTimeMillis())
             .put("ms", latencyMs)
+            .put("tok", tokenCapacity.coerceAtLeast(0L))
+            .put("mdl", modelName.take(80))
+            .put("ext", extraInfo.take(120))
         prefs.edit().putString("api_health_$slotId", obj.toString()).apply()
     }
 
@@ -515,23 +557,43 @@ class BotConfigStore(context: Context) {
         if (!hasKey) {
             return ApiSlotHealth(slotId, label, "EMPTY", "Empty ⚪ · কোনো Key সেভ করা নেই", 0L, 0L)
         }
-        if (!enabled) {
-            return ApiSlotHealth(slotId, label, "DISABLED", "Disabled ⏸️ · সুইচ বন্ধ (এই Key ব্যবহার হবে না)", 0L, 0L)
-        }
         val raw = prefs.getString("api_health_$slotId", null)
-        if (raw.isNullOrBlank()) {
-            return ApiSlotHealth(slotId, label, "UNTESTED", "Saved 🔒 · এখনো টেস্ট বা ব্যবহার হয়নি", 0L, 0L)
+        val saved = if (!raw.isNullOrBlank()) {
+            try {
+                val obj = JSONObject(raw)
+                ApiSlotHealth(
+                    slotId = slotId,
+                    label = label,
+                    state = obj.optString("state", "UNTESTED").ifBlank { "UNTESTED" },
+                    message = obj.optString("msg", ""),
+                    checkedAtMs = obj.optLong("ts", 0L),
+                    latencyMs = obj.optLong("ms", 0L),
+                    tokenCapacity = obj.optLong("tok", 0L),
+                    modelName = obj.optString("mdl", ""),
+                    extraInfo = obj.optString("ext", "")
+                )
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+
+        if (!enabled) {
+            val tokSuffix = if (saved != null && saved.state == "OK" && saved.tokenCapacity > 0L) {
+                " · ${formatTokenShort(saved.tokenCapacity)}"
+            } else ""
+            return ApiSlotHealth(
+                slotId = slotId,
+                label = label,
+                state = "DISABLED",
+                message = "Disabled ⏸️ · সুইচ বন্ধ$tokSuffix",
+                checkedAtMs = saved?.checkedAtMs ?: 0L,
+                latencyMs = saved?.latencyMs ?: 0L,
+                tokenCapacity = saved?.tokenCapacity ?: 0L,
+                modelName = saved?.modelName.orEmpty(),
+                extraInfo = saved?.extraInfo.orEmpty()
+            )
         }
-        return try {
-            val obj = JSONObject(raw)
-            val state = obj.optString("state", "UNTESTED").ifBlank { "UNTESTED" }
-            val msg = obj.optString("msg", "")
-            val ts = obj.optLong("ts", 0L)
-            val ms = obj.optLong("ms", 0L)
-            ApiSlotHealth(slotId, label, state, msg, ts, ms)
-        } catch (_: Exception) {
-            ApiSlotHealth(slotId, label, "UNTESTED", "Saved 🔒 · টেস্ট করে দেখুন", 0L, 0L)
-        }
+        return saved ?: ApiSlotHealth(slotId, label, "UNTESTED", "Saved 🔒 · পাশে Test বাটনে চাপ দিন", 0L, 0L)
     }
 
     fun getAllApiDiagnostics(s: BotSettings = loadSettings()): List<ApiSlotHealth> {
@@ -544,14 +606,31 @@ class BotConfigStore(context: Context) {
         )
     }
 
+    fun computeTotalApiTokenPool(s: BotSettings = loadSettings()): Pair<Long, Int> {
+        val slots = getAllApiDiagnostics(s)
+        var totalTokens = 0L
+        var healthyCount = 0
+        for (sl in slots) {
+            if (sl.state == "OK") {
+                healthyCount++
+                if (sl.tokenCapacity > 0L) {
+                    totalTokens += sl.tokenCapacity
+                }
+            }
+        }
+        return totalTokens to healthyCount
+    }
+
     fun buildCompactApiAlert(s: BotSettings = loadSettings()): String {
         val slots = getAllApiDiagnostics(s)
         val okCount = slots.count { it.state == "OK" }
         val activeCount = slots.count { it.state != "EMPTY" && it.state != "DISABLED" }
         val disabledCount = slots.count { it.state == "DISABLED" }
+        val (totalTok, _) = computeTotalApiTokenPool(s)
         val failedList = slots.filter { it.state == "FAIL" }
         return buildString {
-            appendLine("🔑 *AI API Key Health ($activeCount active / $okCount verified / $disabledCount disabled):*")
+            val poolNote = if (totalTok > 0L) " | মোট ক্যাপাসিটি: ${formatTokenShort(totalTok)}" else ""
+            appendLine("🔑 *AI API Key Health ($activeCount active / $okCount healthy / $disabledCount disabled$poolNote):*")
             for (sl in slots) {
                 val icon = when (sl.state) {
                     "OK" -> "✅"
@@ -568,6 +647,8 @@ class BotConfigStore(context: Context) {
             }
         }
     }
+
+
 
     private fun todayBdKey(): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
@@ -1080,43 +1161,150 @@ class BotConfigStore(context: Context) {
         }
     }
 
-    fun findContactByNameOrPhone(query: String): SavedContact? {
+    fun findAllMatchingUnifiedContacts(query: String, limit: Int = 8): List<SavedContact> {
         val clean = query.trim().lowercase()
-        if (clean.length < 2) return null
+        if (clean.length < 2) return emptyList()
         val systemWords = setOf(
             "skill", "skills", "system", "list", "contacts", "contact", "logs", "log",
             "status", "rules", "rule", "settings", "setting", "vault", "schedule", "schedules",
             "স্কিল", "সিস্টেম", "লিস্ট", "কন্টাক্ট", "লগ", "স্ট্যাটাস", "রুল", "সেটিংস", "ভল্ট", "শিডিউল"
         )
-        if (clean in systemWords) return null
+        if (clean in systemWords) return emptyList()
+
         val norm = normalizePhoneKey(clean)
         val list = getAllUnifiedContacts(includeWhatsAppStore = true)
         if (norm.isNotEmpty()) {
-            list.firstOrNull { it.phoneKey == norm }?.let { return it }
+            val phoneHits = list.filter { it.phoneKey == norm }
+            if (phoneHits.isNotEmpty()) return phoneHits.take(limit)
         }
-        list.firstOrNull { it.name.lowercase() == clean }?.let { return it }
-        list.firstOrNull { c ->
-            val cn = c.name.trim().lowercase()
-            cn.length >= 3 && !cn.startsWith("+") &&
-                (cn == clean || Regex("""(?<!\p{L})${Regex.escape(cn)}(?!\p{L})""").containsMatchIn(clean))
-        }?.let { return it }
 
+        val cleanWords = clean.replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
+            .split(Regex("""\s+"""))
+            .map { it.replace(Regex("""(?:ের|কে|র|তে|য়ে|য়ে)$"""), "").trim() }
+            .filter { it.length >= 2 }
         val qPhonetic = banglaToPhoneticSkeleton(clean)
-        if (qPhonetic.length >= 3) {
-            list.firstOrNull { c ->
-                c.name.isNotBlank() && !c.name.startsWith("+") && banglaToPhoneticSkeleton(c.name) == qPhonetic
-            }?.let { return it }
-            if (qPhonetic.length >= 4) {
-                list.firstOrNull { c ->
-                    if (c.name.isBlank() || c.name.startsWith("+")) false
-                    else {
-                        val cPhon = banglaToPhoneticSkeleton(c.name)
-                        cPhon.length >= 4 && (cPhon.contains(qPhonetic) || qPhonetic.contains(cPhon))
+
+        val scored = ArrayList<Pair<Int, SavedContact>>()
+        for (c in list) {
+            val rawName = c.name.trim()
+            if (rawName.isBlank() || rawName.startsWith("+") || rawName.equals("Friend", true)) continue
+            val cn = rawName.lowercase()
+            val cCleanWords = cn.replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
+                .split(Regex("""\s+"""))
+                .filter { it.length >= 2 }
+            val cPhon = banglaToPhoneticSkeleton(rawName)
+
+            var score = 0
+            when {
+                cn == clean -> score = 100
+                cn.length >= 3 && Regex("""(?<!\p{L})${Regex.escape(clean)}(?!\p{L})""").containsMatchIn(cn) -> score = 88
+                cn.length >= 3 && Regex("""(?<!\p{L})${Regex.escape(cn)}(?!\p{L})""").containsMatchIn(clean) -> score = 85
+                cleanWords.any { qw -> cCleanWords.any { cw -> cw == qw } } -> score = 78
+                clean.length >= 3 && cn.contains(clean) -> score = 72
+                qPhonetic.length >= 3 && cPhon == qPhonetic -> score = 70
+                qPhonetic.length >= 4 && cPhon.length >= 4 && (cPhon.contains(qPhonetic) || qPhonetic.contains(cPhon)) -> score = 60
+                else -> {
+                    for (qw in cleanWords) {
+                        val wSk = banglaToPhoneticSkeleton(qw)
+                        if (wSk.length >= 3 && cCleanWords.any { cw -> banglaToPhoneticSkeleton(cw) == wSk }) {
+                            score = 65
+                            break
+                        }
                     }
-                }?.let { return it }
+                }
+            }
+            if (score >= 60) {
+                scored.add(score to c)
             }
         }
-        return null
+        return scored
+            .sortedWith(compareByDescending<Pair<Int, SavedContact>> { it.first }.thenBy { it.second.name.length })
+            .map { it.second }
+            .distinctBy { it.phoneKey }
+            .take(limit)
+    }
+
+    fun findContactByNameOrPhone(query: String): SavedContact? {
+        return findAllMatchingUnifiedContacts(query, 1).firstOrNull()
+    }
+
+    fun setPendingConfirmation(pending: PendingAgentConfirmation) {
+        val obj = JSONObject().apply {
+            put("id", pending.id)
+            put("actionType", pending.actionType)
+            put("title", pending.title)
+            put("summary", pending.summary)
+            put("rawCommand", pending.rawCommand)
+            put("payloadJson", pending.payloadJson)
+            put("requiresSelection", pending.requiresSelection)
+            put("source", pending.source)
+            put("createdAtMs", pending.createdAtMs)
+            val arr = JSONArray()
+            for (c in pending.candidates) {
+                arr.put(
+                    JSONObject()
+                        .put("index", c.index)
+                        .put("label", c.label)
+                        .put("detail", c.detail)
+                        .put("targetJid", c.targetJid)
+                        .put("targetPhone", c.targetPhone)
+                )
+            }
+            put("candidates", arr)
+        }
+        synchronized(lock) {
+            prefs.edit().putString("pending_agent_confirmation_json", obj.toString()).apply()
+        }
+        notifyPendingConfirmationListeners(pending)
+    }
+
+    fun getPendingConfirmation(maxAgeMs: Long = 5 * 60_000L): PendingAgentConfirmation? {
+        val raw = synchronized(lock) { prefs.getString("pending_agent_confirmation_json", null) } ?: return null
+        return try {
+            val obj = JSONObject(raw)
+            val createdAt = obj.optLong("createdAtMs", 0L)
+            if (createdAt <= 0L || System.currentTimeMillis() - createdAt > maxAgeMs) {
+                clearPendingConfirmation()
+                return null
+            }
+            val arr = obj.optJSONArray("candidates")
+            val candidates = ArrayList<DisambiguationCandidate>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    candidates.add(
+                        DisambiguationCandidate(
+                            index = o.optInt("index", i + 1),
+                            label = o.optString("label", ""),
+                            detail = o.optString("detail", ""),
+                            targetJid = o.optString("targetJid", ""),
+                            targetPhone = o.optString("targetPhone", "")
+                        )
+                    )
+                }
+            }
+            PendingAgentConfirmation(
+                id = obj.optString("id", ""),
+                actionType = obj.optString("actionType", ""),
+                title = obj.optString("title", ""),
+                summary = obj.optString("summary", ""),
+                rawCommand = obj.optString("rawCommand", ""),
+                payloadJson = obj.optString("payloadJson", "{}"),
+                candidates = candidates,
+                requiresSelection = obj.optBoolean("requiresSelection", false),
+                source = obj.optString("source", "self_chat"),
+                createdAtMs = createdAt
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun clearPendingConfirmation() {
+        synchronized(lock) {
+            prefs.edit().remove("pending_agent_confirmation_json").apply()
+        }
+        notifyPendingConfirmationListeners(null)
     }
 
     fun getAllKnownRecipientJids(excludeSelfJid: String = ""): List<Pair<String, String>> {
@@ -1973,6 +2161,30 @@ class BotConfigStore(context: Context) {
 
     companion object {
         private val BD_ZONE: ZoneId = ZoneId.of("Asia/Dhaka")
+        private val confirmationListeners = java.util.concurrent.CopyOnWriteArraySet<PendingConfirmationListener>()
+
+        fun registerPendingConfirmationListener(listener: PendingConfirmationListener) {
+            confirmationListeners.add(listener)
+        }
+
+        fun unregisterPendingConfirmationListener(listener: PendingConfirmationListener) {
+            confirmationListeners.remove(listener)
+        }
+
+        fun notifyPendingConfirmationListeners(pending: PendingAgentConfirmation?) {
+            for (listener in confirmationListeners) {
+                try {
+                    listener.onPendingConfirmationChanged(pending)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        fun formatTokenShort(tokens: Long): String {
+            if (tokens <= 0L) return "0 টোকেন"
+            val thousands = (tokens / 1000L).coerceAtLeast(1L)
+            return "${String.format(Locale.US, "%,d", thousands)}K টোকেন (${String.format(Locale.US, "%,d", thousands)} হাজার)"
+        }
 
         fun formatBdTime(ms: Long): String {
             if (ms <= 0L) return "N/A"
