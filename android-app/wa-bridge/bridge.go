@@ -631,7 +631,7 @@ func extractTextAndMedia(raw *waE2E.Message) (text, matchedURL, mediaKind, react
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
 		extraURL := strings.TrimSpace(strings.Join([]string{
 			ext.GetMatchedText(),
-			ext.GetCanonicalURL(),
+			ext.GetCanonicalUrl(),
 			ext.GetTitle(),
 			ext.GetDescription(),
 		}, " "))
