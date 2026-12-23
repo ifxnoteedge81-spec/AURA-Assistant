@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export type TokenCallCategory = 'group' | 'dm' | 'command' | 'summary';
-export type TokenProviderName = 'gemini' | 'openrouter';
+export type TokenProviderName = 'gemini' | 'openrouter' | 'groq' | 'huggingface';
 
 export interface RecordedUsageEvent {
   provider: TokenProviderName;
@@ -96,6 +96,20 @@ export interface TokenTelemetrySnapshot {
     tokensToday: number;
     keyMeta: OpenRouterKeyTelemetry;
   };
+  groq?: {
+    configuredKeysCount: number;
+    discoveredModelsCount: number;
+    activeModel: string;
+    requestsToday: number;
+    tokensToday: number;
+  };
+  huggingFace?: {
+    configuredKeysCount: number;
+    discoveredModelsCount: number;
+    activeModel: string;
+    requestsToday: number;
+    tokensToday: number;
+  };
   lastCall: {
     at: string;
     provider: TokenProviderName;
@@ -116,6 +130,10 @@ interface PersistedTokenState {
   lifetimeTotalCalls: number;
   openRouterRequestsToday: number;
   openRouterTokensToday: number;
+  groqRequestsToday: number;
+  groqTokensToday: number;
+  hfRequestsToday: number;
+  hfTokensToday: number;
   perKeyToday: Record<string, { requests: number; tokens: number; exhausted: boolean; lastError: string | null }>;
   zeroTokenMedia: ZeroTokenMediaStats;
   categories: Record<
@@ -175,6 +193,10 @@ function createFreshDayState(date: string, lifetimeTotalTokens = 0, lifetimeTota
     lifetimeTotalCalls,
     openRouterRequestsToday: 0,
     openRouterTokensToday: 0,
+    groqRequestsToday: 0,
+    groqTokensToday: 0,
+    hfRequestsToday: 0,
+    hfTokensToday: 0,
     perKeyToday: {},
     zeroTokenMedia: emptyZeroTokenMedia(),
     categories: emptyCategories(),
@@ -218,6 +240,10 @@ export class TokenTelemetryTracker {
             base.todayTotalCalls = Number(parsed.todayTotalCalls || 0);
             base.openRouterRequestsToday = Number(parsed.openRouterRequestsToday || 0);
             base.openRouterTokensToday = Number(parsed.openRouterTokensToday || 0);
+            base.groqRequestsToday = Number(parsed.groqRequestsToday || 0);
+            base.groqTokensToday = Number(parsed.groqTokensToday || 0);
+            base.hfRequestsToday = Number(parsed.hfRequestsToday || 0);
+            base.hfTokensToday = Number(parsed.hfTokensToday || 0);
             base.perKeyToday = parsed.perKeyToday && typeof parsed.perKeyToday === 'object' ? parsed.perKeyToday : {};
             const cats = parsed.categories;
             if (cats) {
@@ -308,6 +334,12 @@ export class TokenTelemetryTracker {
     } else if (event.provider === 'openrouter') {
       this.state.openRouterRequestsToday += 1;
       this.state.openRouterTokensToday += total;
+    } else if (event.provider === 'groq') {
+      this.state.groqRequestsToday += 1;
+      this.state.groqTokensToday += total;
+    } else if (event.provider === 'huggingface') {
+      this.state.hfRequestsToday += 1;
+      this.state.hfTokensToday += total;
     }
 
     this.state.lastCall = {
@@ -417,6 +449,12 @@ export class TokenTelemetryTracker {
     openRouterConfiguredKeys: number;
     openRouterFreeModelsCount: number;
     openRouterActiveModel: string;
+    groqConfiguredKeys?: number;
+    groqModelsCount?: number;
+    groqActiveModel?: string;
+    hfConfiguredKeys?: number;
+    hfModelsCount?: number;
+    hfActiveModel?: string;
   }): TokenTelemetrySnapshot {
     this.rollDateIfNeeded();
 
@@ -546,6 +584,20 @@ export class TokenTelemetryTracker {
         requestsToday: this.state.openRouterRequestsToday,
         tokensToday: this.state.openRouterTokensToday,
         keyMeta: this.openRouterKeyMeta,
+      },
+      groq: {
+        configuredKeysCount: params.groqConfiguredKeys || 0,
+        discoveredModelsCount: params.groqModelsCount || 0,
+        activeModel: params.groqActiveModel || '',
+        requestsToday: this.state.groqRequestsToday,
+        tokensToday: this.state.groqTokensToday,
+      },
+      huggingFace: {
+        configuredKeysCount: params.hfConfiguredKeys || 0,
+        discoveredModelsCount: params.hfModelsCount || 0,
+        activeModel: params.hfActiveModel || '',
+        requestsToday: this.state.hfRequestsToday,
+        tokensToday: this.state.hfTokensToday,
       },
       lastCall: this.state.lastCall,
     };

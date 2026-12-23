@@ -44,15 +44,32 @@ import {
 import {
   redactSecretsInText,
   runZeroTokenSelfChatCopilot,
+  type GroupModActionType,
   type SelfChatPendingDraft,
   type SelfChatTurnItem,
 } from './server/selfChatCopilot.ts';
+import {
+  WhatsappRealtimeHub,
+  containsBadWord,
+  formatDhakaDateTime,
+  parseBanglaDurationMs,
+  parseDhakaScheduleTimestamp,
+  pickSmartMessageReaction,
+} from './server/whatsappRealtimeHub.ts';
 import {
   registerWebOutreachRoutes,
   type WebOutreachController,
 } from './server/webResearchOutreach.ts';
 import { GeminiKeyPool } from './server/geminiKeyPool.ts';
 import { OpenRouterReader } from './server/openRouterReader.ts';
+import {
+  createGroqAutoPool,
+  createHuggingFaceAutoPool,
+} from './server/openSourceAutoPool.ts';
+import {
+  HumanBurstDebouncer,
+  computeAdaptiveReplyDelayMs,
+} from './server/humanPacing.ts';
 import { TokenTelemetryTracker } from './server/tokenTelemetry.ts';
 import { buildZeroTokenMemorySummary } from './server/localMemorySummarizer.ts';
 import {
@@ -157,6 +174,7 @@ import {
 } from './server/harnessSuite104.ts';
 
 const harnessSuite = new HarnessSuite104();
+const realtimeHub = new WhatsappRealtimeHub();
 
 const PORT = Number(process.env.PORT || (process.env.SPACE_ID || process.env.SPACE_HOST ? 7860 : 3000));
 const PREFIX = '.';
@@ -203,12 +221,16 @@ interface BotConfig {
   strictLogicRules: string;
   assistantTone: AssistantTone;
   cooldownMs: number;
+  replyDelayMs: number;
   takeoverPauseMs: number;
   humanTypingEnabled: boolean;
+  humanAutoPacingEnabled: boolean;
+  burstDebounceEnabled: boolean;
   dailyReplyLimit: number;
   antilinkGroups: Record<string, boolean>;
   groupAiEnabled: boolean;
   groupAiMode: GroupAiMode;
+  dmReactionEnabled: boolean;
   groupReactionEnabled: boolean;
   groupCooldownMs: number;
   groupAiGroups: Record<string, boolean>;
@@ -285,6 +307,9 @@ interface SimulatorRequest {
 // ----------------------------------------------------------------------------
 const geminiPool = new GeminiKeyPool();
 const openRouterReader = new OpenRouterReader();
+const groqReader = createGroqAutoPool();
+const huggingFaceReader = createHuggingFaceAutoPool();
+const dmBurstDebouncer = new HumanBurstDebouncer<WAMessage>(4_800);
 const tokenTelemetry = new TokenTelemetryTracker('./bot-token-usage.json');
 
 const baileysLogger = pino({ level: 'silent' });
@@ -306,12 +331,16 @@ function defaultConfig(): BotConfig {
     strictLogicRules: DEFAULT_STRICT_LOGIC_RULES,
     assistantTone: 'witty_flirty',
     cooldownMs: 0,
+    replyDelayMs: 0,
     takeoverPauseMs: 30 * 60 * 1000,
     humanTypingEnabled: true,
+    humanAutoPacingEnabled: true,
+    burstDebounceEnabled: true,
     dailyReplyLimit: 120,
     antilinkGroups: { '120363041928374655@g.us': true },
     groupAiEnabled: false,
     groupAiMode: 'smart_blend',
+    dmReactionEnabled: true,
     groupReactionEnabled: true,
     groupCooldownMs: 6000,
     groupAiGroups: {},
@@ -516,12 +545,24 @@ function normalizeConfig(raw: Partial<BotConfig>): BotConfig {
       ? (raw.assistantTone as AssistantTone)
       : base.assistantTone,
     cooldownMs: typeof raw.cooldownMs === 'number' && raw.cooldownMs >= 0 ? raw.cooldownMs : base.cooldownMs,
+    replyDelayMs:
+      typeof raw.replyDelayMs === 'number' && Number.isFinite(raw.replyDelayMs)
+        ? Math.max(0, Math.min(120_000, Math.round(raw.replyDelayMs)))
+        : base.replyDelayMs,
     takeoverPauseMs:
       typeof raw.takeoverPauseMs === 'number' && raw.takeoverPauseMs >= 0
         ? raw.takeoverPauseMs
         : base.takeoverPauseMs,
     humanTypingEnabled:
       typeof raw.humanTypingEnabled === 'boolean' ? raw.humanTypingEnabled : base.humanTypingEnabled,
+    humanAutoPacingEnabled:
+      typeof raw.humanAutoPacingEnabled === 'boolean'
+        ? raw.humanAutoPacingEnabled
+        : base.humanAutoPacingEnabled,
+    burstDebounceEnabled:
+      typeof raw.burstDebounceEnabled === 'boolean'
+        ? raw.burstDebounceEnabled
+        : base.burstDebounceEnabled,
     dailyReplyLimit: Math.max(1, Math.min(5000, Math.round(rawDailyLimit))),
     antilinkGroups:
       raw.antilinkGroups && typeof raw.antilinkGroups === 'object'
@@ -534,6 +575,10 @@ function normalizeConfig(raw: Partial<BotConfig>): BotConfig {
       raw.groupAiMode === 'active_chat'
         ? raw.groupAiMode
         : base.groupAiMode,
+    dmReactionEnabled:
+      typeof raw.dmReactionEnabled === 'boolean'
+        ? raw.dmReactionEnabled
+        : base.dmReactionEnabled,
     groupReactionEnabled:
       typeof raw.groupReactionEnabled === 'boolean'
         ? raw.groupReactionEnabled
@@ -1389,6 +1434,252 @@ function getActiveTakeovers() {
   return active;
 }
 
+async function sendSafeReaction(
+  sock: WASocket,
+  targetJid: string,
+  msgKey: WAMessage['key'],
+  emoji: string,
+  statusJidList?: string[]
+): Promise<boolean> {
+  if (!emoji || !targetJid || !msgKey?.id) return false;
+  try {
+    const cleanStatusJids =
+      targetJid === 'status@broadcast' && Array.isArray(statusJidList)
+        ? [...new Set(statusJidList.map((j) => (j || '').trim()).filter(Boolean))]
+        : undefined;
+    const options =
+      cleanStatusJids && cleanStatusJids.length > 0 ? { statusJidList: cleanStatusJids } : undefined;
+    await sock.sendMessage(targetJid, { react: { text: emoji, key: msgKey } }, options);
+    return true;
+  } catch (err) {
+    pushLog(
+      'autoreply',
+      targetJid,
+      `Reaction (${emoji}) failed: ${(err as Error).message || String(err)}`,
+      'error'
+    );
+    return false;
+  }
+}
+
+async function waitReplyDelayIfConfigured(
+  sock: WASocket,
+  chatJid: string,
+  delayMs: number
+): Promise<boolean> {
+  const clamped = Math.max(0, Math.min(120_000, Math.round(delayMs || 0)));
+  if (clamped <= 0) return true;
+  if (botConfig.humanTypingEnabled) {
+    void sock.sendPresenceUpdate('composing', chatJid).catch(() => {});
+  }
+  const deadline = Date.now() + clamped;
+  while (Date.now() < deadline) {
+    if (isShuttingDown || currentSocket !== sock) return false;
+    if (Date.now() < (ownerTakeoverUntil.get(chatJid) || 0)) return false;
+    await sleep(Math.min(2000, deadline - Date.now()));
+  }
+  return !isShuttingDown && currentSocket === sock && Date.now() >= (ownerTakeoverUntil.get(chatJid) || 0);
+}
+
+function resolveGroupMemberTarget(
+  meta: { participants?: Array<{ id?: string; phoneNumber?: string; admin?: string | null }> },
+  groupJid: string,
+  targetPhoneOrName: string
+): { targetJid: string; label: string; isAdmin: boolean } {
+  const raw = (targetPhoneOrName || '').trim();
+  const qDigits = normalizePhoneForWa(raw);
+  const qSuffix = qDigits.length >= 7 ? qDigits.slice(-10) : '';
+  const qLower = raw.toLowerCase();
+
+  const cachedMembers = Object.values(knownGroupMembers[groupJid] || {});
+  const cachedMatch = cachedMembers.find(
+    (m) =>
+      (qSuffix && normalizePhoneForWa(m.phone || m.jid).slice(-10) === qSuffix) ||
+      (qLower.length >= 2 && m.name && m.name.toLowerCase().includes(qLower))
+  );
+
+  const participants = meta.participants || [];
+  const matchedParticipant = participants.find((p) => {
+    const pId = (p.id || '').toLowerCase();
+    const pPn = normalizePhoneForWa(p.phoneNumber || p.id);
+    const pSfx = pPn.length >= 7 ? pPn.slice(-10) : '';
+    if (qSuffix && pSfx && pSfx === qSuffix) return true;
+    if (
+      cachedMatch &&
+      (pId === (cachedMatch.jid || '').toLowerCase() ||
+        (cachedMatch.lid && pId === cachedMatch.lid.toLowerCase()))
+    ) {
+      return true;
+    }
+    if (qSuffix && extractDigits(p.id).slice(-10) === qSuffix) return true;
+    return false;
+  });
+
+  const targetJid =
+    matchedParticipant?.id ||
+    cachedMatch?.lid ||
+    cachedMatch?.jid ||
+    (qDigits ? `${qDigits}@s.whatsapp.net` : '');
+  const isAdmin =
+    matchedParticipant?.admin === 'admin' || matchedParticipant?.admin === 'superadmin';
+  const label = cachedMatch?.name || (qDigits ? `+${qDigits}` : raw);
+  return { targetJid, label, isAdmin };
+}
+
+async function executeGroupModerationAction(
+  sock: WASocket | null,
+  params: {
+    action: GroupModActionType;
+    groupJid: string;
+    groupName: string;
+    targetPhoneOrName?: string;
+    extraText?: string;
+  }
+): Promise<{ ok: boolean; message: string }> {
+  const { action, groupJid, groupName, targetPhoneOrName = '', extraText = '' } = params;
+
+  if (action === 'group_summary') {
+    return { ok: true, message: harnessSuite.getGroupSummary(groupJid).summaryText };
+  }
+  if (action === 'antilink_on') {
+    botConfig.antilinkGroups[groupJid] = true;
+    persistConfig(true);
+    return { ok: true, message: `🛡️ *${groupName}* গ্রুপে *Anti-Link ON* করা হয়েছে।` };
+  }
+  if (action === 'antilink_off') {
+    botConfig.antilinkGroups[groupJid] = false;
+    persistConfig(true);
+    return { ok: true, message: `🛑 *${groupName}* গ্রুপে *Anti-Link OFF* করা হয়েছে।` };
+  }
+  if (action === 'antisticker_on') {
+    realtimeHub.setAntiSticker(groupJid, true);
+    return { ok: true, message: `🛡️ *${groupName}* গ্রুপে *Anti-Sticker ON* করা হয়েছে।` };
+  }
+  if (action === 'antisticker_off') {
+    realtimeHub.setAntiSticker(groupJid, false);
+    return { ok: true, message: `🛑 *${groupName}* গ্রুপে *Anti-Sticker OFF* করা হয়েছে।` };
+  }
+  if (action === 'antibad_on') {
+    realtimeHub.setAntiBadWord(groupJid, true);
+    return { ok: true, message: `🛡️ *${groupName}* গ্রুপে *Anti-BadWord ON* করা হয়েছে (3 ওয়ার্নিংয়ে অটো-কিক)।` };
+  }
+  if (action === 'antibad_off') {
+    realtimeHub.setAntiBadWord(groupJid, false);
+    return { ok: true, message: `🛑 *${groupName}* গ্রুপে *Anti-BadWord OFF* করা হয়েছে।` };
+  }
+  if (action === 'groupai_on') {
+    botConfig.groupAiEnabled = true;
+    botConfig.groupAiGroups[groupJid] = true;
+    persistConfig(true);
+    return { ok: true, message: `🤖 *${groupName}* গ্রুপে *Group AI Clone ON* করা হয়েছে।` };
+  }
+  if (action === 'groupai_off') {
+    botConfig.groupAiGroups[groupJid] = false;
+    persistConfig(true);
+    return { ok: true, message: `🛑 *${groupName}* গ্রুপে *Group AI Clone OFF* করা হয়েছে।` };
+  }
+  if (action === 'group_rule') {
+    realtimeHub.setGroupCustomRule(groupJid, extraText || targetPhoneOrName);
+    return {
+      ok: true,
+      message: (extraText || targetPhoneOrName).trim()
+        ? `📜 *${groupName}* গ্রুপের কাস্টম রুল সেভ করা হয়েছে।`
+        : `🧹 *${groupName}* গ্রুপের কাস্টম রুল ক্লিয়ার করা হয়েছে।`,
+    };
+  }
+
+  if (!sock || botStatus !== 'connected') {
+    return { ok: false, message: '⚠️ WhatsApp কানেক্টেড নেই।' };
+  }
+
+  try {
+    const meta = await getCachedGroupMetadata(sock, groupJid);
+    const subject = meta.subject || groupName;
+
+    if (action === 'tagall' || action === 'hidetag') {
+      const mentions = (meta.participants || []).map((p) => p.id).filter(Boolean);
+      const body = extraText.trim() || 'সবাই একটু খেয়াল করুন!';
+      const outText =
+        action === 'tagall'
+          ? `📢 *${body}*\n\n${mentions.slice(0, 60).map((j) => `@${j.split('@')[0]}`).join(' ')}`
+          : body;
+      await sendTrackedMessage(sock, groupJid, { text: outText, mentions });
+      return { ok: true, message: `✅ *${subject}* গ্রুপে ${mentions.length} জনকে ${action === 'tagall' ? 'TagAll' : 'HideTag'} করা হয়েছে।` };
+    }
+
+    const botIsAdmin = isParticipantAdmin(
+      meta,
+      sock.user?.id,
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+
+    if (action === 'mute_lock') {
+      if (!botIsAdmin) return { ok: false, message: `⛔ বট "${subject}" গ্রুপে অ্যাডমিন নয়।` };
+      await sock.groupSettingUpdate(groupJid, 'announcement');
+      return { ok: true, message: `🔒 *${subject}* গ্রুপ লক (শুধু অ্যাডমিন) করা হয়েছে।` };
+    }
+    if (action === 'unmute_unlock') {
+      if (!botIsAdmin) return { ok: false, message: `⛔ বট "${subject}" গ্রুপে অ্যাডমিন নয়।` };
+      await sock.groupSettingUpdate(groupJid, 'not_announcement');
+      return { ok: true, message: `🔓 *${subject}* গ্রুপ আনলক (সবার জন্য) করা হয়েছে।` };
+    }
+
+    const resolved = resolveGroupMemberTarget(meta, groupJid, targetPhoneOrName);
+    if (!resolved.targetJid) {
+      return { ok: false, message: `⚠️ "${targetPhoneOrName}"-কে *${subject}* গ্রুপে পাওয়া যায়নি।` };
+    }
+
+    if (action === 'warn') {
+      const count = realtimeHub.incrementWarning(groupJid, resolved.targetJid);
+      if (count >= 3 && botIsAdmin && !resolved.isAdmin) {
+        await sock.groupParticipantsUpdate(groupJid, [resolved.targetJid], 'remove');
+        realtimeHub.resetWarning(groupJid, resolved.targetJid);
+        pushLog('antilink', subject, `Auto-kicked ${resolved.label} after 3/3 warnings`, 'blocked');
+        return { ok: true, message: `🚫 *${resolved.label}* ৩/৩ ওয়ার্নিং পূর্ণ করায় *${subject}* থেকে অটো-কিক করা হয়েছে!` };
+      }
+      return { ok: true, message: `⚠️ *${resolved.label}*-কে ওয়ার্নিং দেওয়া হয়েছে (*${count}/3*)।` };
+    }
+    if (action === 'resetwarn') {
+      realtimeHub.resetWarning(groupJid, resolved.targetJid);
+      return { ok: true, message: `✅ *${resolved.label}*-এর সব ওয়ার্নিং রিসেট করা হয়েছে।` };
+    }
+
+    if (!botIsAdmin) {
+      return { ok: false, message: `⛔ আপনার নাম্বার "${subject}" গ্রুপে অ্যাডমিন নয়।` };
+    }
+
+    if (action === 'add') {
+      const addDigits = normalizePhoneForWa(targetPhoneOrName);
+      if (!addDigits) return { ok: false, message: '⚠️ অ্যাড করতে সঠিক ফোন নাম্বার দিন।' };
+      await sock.groupParticipantsUpdate(groupJid, [`${addDigits}@s.whatsapp.net`], 'add');
+      pushLog('antilink', subject, `Added +${addDigits}`, 'success');
+      return { ok: true, message: `✅ *+${addDigits}*-কে *${subject}* গ্রুপে অ্যাড রিকোয়েস্ট পাঠানো হয়েছে।` };
+    }
+    if (action === 'kick') {
+      if (resolved.isAdmin) {
+        return { ok: false, message: '⛔ টার্গেট মেম্বার অ্যাডমিন—সরাসরি কিক করা যাবে না।' };
+      }
+      await sock.groupParticipantsUpdate(groupJid, [resolved.targetJid], 'remove');
+      pushLog('antilink', subject, `Kicked ${resolved.label}`, 'success');
+      return { ok: true, message: `✅ *${subject}* থেকে *${resolved.label}*-কে কিক করা হয়েছে।` };
+    }
+    if (action === 'promote') {
+      await sock.groupParticipantsUpdate(groupJid, [resolved.targetJid], 'promote');
+      pushLog('antilink', subject, `Promoted ${resolved.label}`, 'success');
+      return { ok: true, message: `👑 *${resolved.label}*-কে *${subject}* গ্রুপের অ্যাডমিন করা হয়েছে।` };
+    }
+    if (action === 'demote') {
+      await sock.groupParticipantsUpdate(groupJid, [resolved.targetJid], 'demote');
+      pushLog('antilink', subject, `Demoted ${resolved.label}`, 'success');
+      return { ok: true, message: `⬇️ *${resolved.label}*-কে অ্যাডমিন থেকে সাধারণ সদস্য করা হয়েছে।` };
+    }
+
+    return { ok: false, message: `⚠️ অজানা গ্রুপ অ্যাকশন: ${action}` };
+  } catch (err) {
+    return { ok: false, message: `⚠️ গ্রুপ অ্যাকশন ব্যর্থ: ${(err as Error).message}` };
+  }
+}
+
 async function executeZeroTokenSelfChatTurn(params: {
   incomingText: string;
   mediaInsight?: MediaInsight | null;
@@ -1544,6 +1835,177 @@ async function executeZeroTokenSelfChatTurn(params: {
     selfChatHistory,
     pendingDraft: pendingSelfChatDraft,
     outreach: outreachController || fallbackOutreach,
+    realtimeHub,
+    groupModerationAction: async (modParams) => executeGroupModerationAction(currentSocket, modParams),
+    getHarnessDigest: () => harnessSuite.buildExecutiveDigest(),
+    getHarnessSafeMode: () => harnessSuite.isSafeModeEnabled(),
+    setHarnessSafeMode: (enabled) => harnessSuite.setSafeMode(enabled),
+    setHarnessQuietHours: (enabled) => harnessSuite.setQuietHours(enabled),
+    getGroupSummary: (gJid) => harnessSuite.getGroupSummary(gJid).summaryText,
+    aiInvoke: async ({ systemInstruction, promptContent }) => {
+      if (geminiPool.hasKeys()) {
+        for (const modelSpec of [
+          { model: 'gemini-4-hydrogen', channel: 'primary' as const, think: true },
+          { model: 'gemini-3.1-flash-lite', channel: 'lite' as const, think: false },
+        ]) {
+          try {
+            const { value: response, keySlot } = await geminiPool.executeWithRotation(
+              (client) =>
+                withTimeout(
+                  client.models.generateContent({
+                    model: modelSpec.model,
+                    contents: promptContent,
+                    config: {
+                      ...(modelSpec.think ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+                      systemInstruction,
+                      temperature: 0.4,
+                    },
+                  }),
+                  9_000,
+                  `Self-Chat AI (${modelSpec.model})`
+                ),
+              (rot) => {
+                tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason);
+              },
+              { maxTotalMs: 11_000, channel: modelSpec.channel }
+            );
+            const rawText = response?.text?.trim() || '';
+            const um = response?.usageMetadata;
+            const totalTokens = Number(
+              um?.totalTokenCount || (um?.promptTokenCount || 0) + (um?.candidatesTokenCount || 0)
+            );
+            if (totalTokens > 0) {
+              tokenTelemetry.recordUsage({
+                provider: 'gemini',
+                model: modelSpec.model,
+                keySlot,
+                category: 'command',
+                promptTokens: Number(um?.promptTokenCount || 0),
+                completionTokens: Number(um?.candidatesTokenCount || 0),
+                totalTokens,
+              });
+            }
+            if (rawText) {
+              return { rawText, providerUsed: `${modelSpec.model}#${keySlot}`, tokensUsed: totalTokens };
+            }
+          } catch (err) {
+            pushLog(
+              'gemini',
+              'Self-Chat AI',
+              `${modelSpec.model} failed: ${(err as Error).message.slice(0, 90)}`,
+              'info'
+            );
+          }
+        }
+      }
+      if (groqReader.hasKeys()) {
+        try {
+          const grRes = await groqReader.generateRawCompletion({
+            systemPrompt: systemInstruction,
+            userPrompt: promptContent,
+            timeoutMs: 8_000,
+            maxTokens: 600,
+            temperature: 0.4,
+          });
+          const totalTokens = Number(grRes.usage?.totalTokens || 0);
+          if (totalTokens > 0) {
+            tokenTelemetry.recordUsage({
+              provider: 'groq',
+              model: grRes.modelUsed,
+              keySlot: grRes.keySlotUsed,
+              category: 'command',
+              promptTokens: Number(grRes.usage?.promptTokens || 0),
+              completionTokens: Number(grRes.usage?.completionTokens || 0),
+              totalTokens,
+            });
+          }
+          if (grRes.content?.trim()) {
+            return {
+              rawText: grRes.content.trim(),
+              providerUsed: `groq:${grRes.modelUsed}`,
+              tokensUsed: totalTokens,
+            };
+          }
+        } catch (err) {
+          pushLog('gemini', 'Self-Chat AI', `Groq failed: ${(err as Error).message.slice(0, 90)}`, 'info');
+        }
+      }
+      if (openRouterReader.hasKeys()) {
+        try {
+          const orRes = await openRouterReader.generateAgentStepPlan({
+            systemPrompt: systemInstruction,
+            transcript: promptContent,
+          });
+          const totalTokens = Number(orRes.usage?.totalTokens || 0);
+          if (totalTokens > 0) {
+            tokenTelemetry.recordUsage({
+              provider: 'openrouter',
+              model: orRes.modelUsed || 'openrouter-free',
+              keySlot: 1,
+              category: 'command',
+              promptTokens: Number(orRes.usage?.promptTokens || 0),
+              completionTokens: Number(orRes.usage?.completionTokens || 0),
+              totalTokens,
+            });
+          }
+          if (orRes.content?.trim()) {
+            return {
+              rawText: orRes.content.trim(),
+              providerUsed: `openrouter:${orRes.modelUsed || 'free'}`,
+              tokensUsed: totalTokens,
+            };
+          }
+        } catch (err) {
+          pushLog('gemini', 'Self-Chat AI', `OpenRouter failed: ${(err as Error).message.slice(0, 90)}`, 'info');
+        }
+      }
+      if (huggingFaceReader.hasKeys()) {
+        try {
+          const hfRes = await huggingFaceReader.generateRawCompletion({
+            systemPrompt: systemInstruction,
+            userPrompt: promptContent,
+            timeoutMs: 9_000,
+            maxTokens: 600,
+            temperature: 0.4,
+          });
+          const totalTokens = Number(hfRes.usage?.totalTokens || 0);
+          if (totalTokens > 0) {
+            tokenTelemetry.recordUsage({
+              provider: 'huggingface',
+              model: hfRes.modelUsed,
+              keySlot: hfRes.keySlotUsed,
+              category: 'command',
+              promptTokens: Number(hfRes.usage?.promptTokens || 0),
+              completionTokens: Number(hfRes.usage?.completionTokens || 0),
+              totalTokens,
+            });
+          }
+          if (hfRes.content?.trim()) {
+            return {
+              rawText: hfRes.content.trim(),
+              providerUsed: `hf:${hfRes.modelUsed}`,
+              tokensUsed: totalTokens,
+            };
+          }
+        } catch (err) {
+          pushLog('gemini', 'Self-Chat AI', `HuggingFace failed: ${(err as Error).message.slice(0, 90)}`, 'info');
+        }
+      }
+      if (!geminiPool.hasKeys() && !groqReader.hasKeys() && !openRouterReader.hasKeys() && !huggingFaceReader.hasKeys()) {
+        return {
+          rawText: '',
+          providerUsed: 'none',
+          tokensUsed: 0,
+          errorReason: 'কোনো AI API key (Gemini / Groq / OpenRouter / HuggingFace) সেট করা নেই।',
+        };
+      }
+      return {
+        rawText: '',
+        providerUsed: 'none',
+        tokensUsed: 0,
+        errorReason: 'সব AI প্রোভাইডার এই মুহূর্তে রেট-লিমিট বা টাইমআউটে আছে। একটু পরে আবার চেষ্টা করুন।',
+      };
+    },
     dispatchDirectDm: async ({ targets, messageText, originalInstruction }) => {
       let deliveredCount = 0;
       let draftCount = 0;
@@ -1856,6 +2318,7 @@ function pruneRuntimeCaches() {
   pruneExpiredRateLimits();
   clientBotManager.pruneCaches();
   harnessSuite.pruneCaches();
+  realtimeHub.pruneCaches();
 }
 
 function enqueuePrivateReply(chatJid: string, task: () => Promise<void>) {
@@ -2011,54 +2474,94 @@ function isParticipantAdmin(
 }
 
 async function askGemini(query: string): Promise<string> {
-  if (!geminiPool.hasKeys()) {
-    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
-  }
+  const sysPrompt =
+    'You are a helpful, concise, and intelligent WhatsApp AI assistant. Format responses cleanly for mobile reading using plain text or simple WhatsApp formatting (*bold*, _italic_, bullet points). Keep answers accurate and easy to read.';
 
-  const { value: response, keySlot } = await geminiPool.executeWithRotation(
-    (client) =>
-      withTimeout(
-        client.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: query,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            systemInstruction:
-              'You are a helpful, concise, and intelligent WhatsApp AI assistant. Format responses cleanly for mobile reading using plain text or simple WhatsApp formatting (*bold*, _italic_, bullet points). Keep answers accurate and easy to read.',
-          },
-        }),
-        8_000,
-        'Gemini .ai command'
-      ),
-    (rot) => {
-      tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason);
-      pushLog(
-        'gemini',
-        `Key #${rot.fromSlot}->#${rot.toSlot}`,
-        `Rotated Gemini key (${rot.fromSlot}/${rot.totalSlots} -> ${rot.toSlot}/${rot.totalSlots}): ${rot.reason.slice(0, 90)}`,
-        'info'
+  if (geminiPool.hasKeys()) {
+    try {
+      const { value: response, keySlot } = await geminiPool.executeWithRotation(
+        (client) =>
+          withTimeout(
+            client.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: query,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                systemInstruction: sysPrompt,
+              },
+            }),
+            8_000,
+            'Gemini .ai command'
+          ),
+        (rot) => {
+          tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason);
+          pushLog(
+            'gemini',
+            `Key #${rot.fromSlot}->#${rot.toSlot}`,
+            `Rotated Gemini key (${rot.fromSlot}/${rot.totalSlots} -> ${rot.toSlot}/${rot.totalSlots}): ${rot.reason.slice(0, 90)}`,
+            'info'
+          );
+        },
+        { maxTotalMs: 12_000 }
       );
-    },
-    { maxTotalMs: 12_000 }
-  );
 
-  const um = response?.usageMetadata;
-  if (um && (um.totalTokenCount || um.promptTokenCount || um.candidatesTokenCount)) {
-    tokenTelemetry.recordUsage({
-      provider: 'gemini',
-      model: 'gemini-4-hydrogen',
-      keySlot,
-      category: 'command',
-      promptTokens: Number(um.promptTokenCount || 0),
-      completionTokens: Number(um.candidatesTokenCount || 0),
-      totalTokens: Number(
-        um.totalTokenCount || (um.promptTokenCount || 0) + (um.candidatesTokenCount || 0)
-      ),
-    });
+      const um = response?.usageMetadata;
+      if (um && (um.totalTokenCount || um.promptTokenCount || um.candidatesTokenCount)) {
+        tokenTelemetry.recordUsage({
+          provider: 'gemini',
+          model: 'gemini-4-hydrogen',
+          keySlot,
+          category: 'command',
+          promptTokens: Number(um.promptTokenCount || 0),
+          completionTokens: Number(um.candidatesTokenCount || 0),
+          totalTokens: Number(
+            um.totalTokenCount || (um.promptTokenCount || 0) + (um.candidatesTokenCount || 0)
+          ),
+        });
+      }
+
+      const text = response?.text?.trim();
+      if (text) return text;
+    } catch {
+      // fall through to open-source failover pools
+    }
   }
 
-  const text = response?.text?.trim();
-  return text || 'I could not generate a response for that query. Please try rephrasing.';
+  if (groqReader.hasKeys()) {
+    try {
+      const res = await groqReader.generateRawCompletion({ systemPrompt: sysPrompt, userPrompt: query, maxTokens: 600 });
+      if (res.usage) {
+        tokenTelemetry.recordUsage({ provider: 'groq', model: res.modelUsed, keySlot: res.keySlotUsed, category: 'command', ...res.usage });
+      }
+      if (res.content) return res.content;
+    } catch {
+      // continue
+    }
+  }
+  if (openRouterReader.hasKeys()) {
+    try {
+      const res = await openRouterReader.generateAgentStepPlan({ systemPrompt: sysPrompt, transcript: query });
+      if (res.usage) {
+        tokenTelemetry.recordUsage({ provider: 'openrouter', model: res.modelUsed, keySlot: 1, category: 'command', ...res.usage });
+      }
+      if (res.content?.trim()) return res.content.trim();
+    } catch {
+      // continue
+    }
+  }
+  if (huggingFaceReader.hasKeys()) {
+    try {
+      const res = await huggingFaceReader.generateRawCompletion({ systemPrompt: sysPrompt, userPrompt: query, maxTokens: 600 });
+      if (res.usage) {
+        tokenTelemetry.recordUsage({ provider: 'huggingface', model: res.modelUsed, keySlot: res.keySlotUsed, category: 'command', ...res.usage });
+      }
+      if (res.content) return res.content;
+    } catch {
+      // fall through
+    }
+  }
+
+  throw new Error('No AI provider (Gemini / Groq / OpenRouter / HuggingFace) responded.');
 }
 
 async function sendTrackedMessage(
@@ -2466,7 +2969,7 @@ async function runExecutiveAssistantTurn(params: {
   detectedDistrict: string;
   noteCreated: InboxNoteRecord | null;
   usedFallback: boolean;
-  providerUsed: 'gemini' | 'openrouter' | 'offline_emotion';
+  providerUsed: 'gemini' | 'groq' | 'openrouter' | 'huggingface' | 'offline_emotion';
   keySlotUsed?: number;
   fallbackReason?: string;
 }> {
@@ -2474,18 +2977,19 @@ async function runExecutiveAssistantTurn(params: {
   const memory = await ensureChatMemoryHydrated(chatId, params.contactJid, params.contactName);
   const nowIso = new Date().toISOString();
 
+  const hasAnyAiKey =
+    geminiPool.hasKeys() || groqReader.hasKeys() || openRouterReader.hasKeys() || huggingFaceReader.hasKeys();
   let replyText = botConfig.autoreplyMessage || BENGALI_AUTOREPLY_TEXT;
   let detectedDistrict = memory?.detectedDistrict || 'Standard';
   let noteSummary = '';
   let noteUrgency: 'normal' | 'important' = 'normal';
   let noteCreated: InboxNoteRecord | null = null;
-  let usedFallback =
-    !botConfig.aiAssistantEnabled || (!geminiPool.hasKeys() && !openRouterReader.hasKeys());
-  let providerUsed: 'gemini' | 'openrouter' | 'offline_emotion' = 'gemini';
+  let usedFallback = !botConfig.aiAssistantEnabled || !hasAnyAiKey;
+  let providerUsed: 'gemini' | 'groq' | 'openrouter' | 'huggingface' | 'offline_emotion' = 'gemini';
   let keySlotUsed: number | undefined;
   let fallbackReason: string | undefined = !botConfig.aiAssistantEnabled
     ? 'AI Brain OFF'
-    : !geminiPool.hasKeys() && !openRouterReader.hasKeys()
+    : !hasAnyAiKey
       ? 'No API key'
       : undefined;
 
@@ -2504,7 +3008,9 @@ async function runExecutiveAssistantTurn(params: {
   try {
     const result = await generateExecutiveAssistantReply({
       keyPool: botConfig.aiAssistantEnabled ? geminiPool : null,
+      groqReader: botConfig.aiAssistantEnabled ? groqReader : null,
       openRouterReader: botConfig.aiAssistantEnabled ? openRouterReader : null,
+      huggingFaceReader: botConfig.aiAssistantEnabled ? huggingFaceReader : null,
       onKeyRotate: (rot) => {
         tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason);
         pushLog(
@@ -2529,7 +3035,10 @@ async function runExecutiveAssistantTurn(params: {
     usedFallback = Boolean(result.usedFallback);
     providerUsed = result.providerUsed || (usedFallback ? 'offline_emotion' : 'gemini');
     keySlotUsed = result.keySlotUsed;
-    if (result.tokenUsage && (providerUsed === 'gemini' || providerUsed === 'openrouter')) {
+    if (
+      result.tokenUsage &&
+      (providerUsed === 'gemini' || providerUsed === 'groq' || providerUsed === 'openrouter' || providerUsed === 'huggingface')
+    ) {
       tokenTelemetry.recordUsage({
         provider: providerUsed,
         model: result.tokenUsage.model,
@@ -2700,7 +3209,16 @@ async function runGroupCloneTurn(params: {
   const nowIso = new Date().toISOString();
   const speakerText = `[${params.senderName}]: ${params.incomingText}`;
   const incomingTurn: ChatTurn = { role: 'user', text: speakerText, timestamp: nowIso };
-  const groupDirective = botConfig.groupDirectives?.[params.groupJid];
+  const baseGroupDirective = botConfig.groupDirectives?.[params.groupJid];
+  const customRuleText = realtimeHub.getGroupCustomRule(params.groupJid);
+  const groupDirective: GroupDirectiveConfig | undefined = customRuleText
+    ? {
+        groupPrompt: [baseGroupDirective?.groupPrompt || '', `Owner Group Rule: ${customRuleText}`]
+          .filter(Boolean)
+          .join('\n'),
+        targets: baseGroupDirective?.targets || [],
+      }
+    : baseGroupDirective;
 
   if (params.observeOnly) {
     const nextTurns = [...(memory?.turns || []), incomingTurn].slice(-20);
@@ -2749,7 +3267,9 @@ async function runGroupCloneTurn(params: {
   try {
     result = await generateGroupCloneAction({
       keyPool: botConfig.aiAssistantEnabled ? geminiPool : null,
+      groqReader: botConfig.aiAssistantEnabled ? groqReader : null,
       openRouterReader: botConfig.aiAssistantEnabled ? openRouterReader : null,
+      huggingFaceReader: botConfig.aiAssistantEnabled ? huggingFaceReader : null,
       onKeyRotate: (rot) => {
         tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason);
         pushLog(
@@ -2792,7 +3312,13 @@ async function runGroupCloneTurn(params: {
     });
   }
 
-  if (result.tokenUsage && (result.providerUsed === 'gemini' || result.providerUsed === 'openrouter')) {
+  if (
+    result.tokenUsage &&
+    (result.providerUsed === 'gemini' ||
+      result.providerUsed === 'groq' ||
+      result.providerUsed === 'openrouter' ||
+      result.providerUsed === 'huggingface')
+  ) {
     tokenTelemetry.recordUsage({
       provider: result.providerUsed,
       model: result.tokenUsage.model,
@@ -3016,14 +3542,14 @@ async function processStoryBroadcast(sock: WASocket, msg: WAMessage) {
     storyReplyCooldowns.set(cooldownKey, Date.now());
 
     if (botConfig.storyAutoReactEnabled && insight.recommendedReaction) {
-      reactionSent = insight.recommendedReaction;
-      await sock
-        .sendMessage(
-          'status@broadcast',
-          { react: { text: reactionSent, key: msg.key } },
-          { statusJidList: [posterTargetJid] }
-        )
-        .catch(() => {});
+      const ok = await sendSafeReaction(
+        sock,
+        'status@broadcast',
+        msg.key,
+        insight.recommendedReaction,
+        [posterTargetJid, rawPosterJid]
+      );
+      reactionSent = ok ? insight.recommendedReaction : '';
     }
 
     if (botConfig.storyAutoReplyEnabled) {
@@ -3105,6 +3631,28 @@ async function processStoryBroadcast(sock: WASocket, msg: WAMessage) {
     replyMode,
   });
 
+  realtimeHub.recordRealtimeEvent({
+    dedupeKey: `story|${posterTargetJid}|${msgId || Date.now()}`,
+    sourceType: 'story',
+    chatJid: posterTargetJid,
+    sourceTitle: `${posterName} (Story)`,
+    senderName: posterName,
+    mediaKind: insight.kind,
+    contentText: insight.caption || insight.compactContextLine,
+    aiSummary: replySent || insight.banglaSceneLabel,
+    eventAtMs: Date.now(),
+  });
+  realtimeHub.recordMediaVaultItem({
+    sourceType: 'story',
+    chatJid: posterTargetJid,
+    senderName: posterName,
+    mediaKind: insight.kind,
+    summary: insight.banglaSceneLabel,
+    captionOrTranscript: insight.caption || insight.compactContextLine,
+    mimeType: '',
+    durationSec: 0,
+  });
+
   pushLog(
     'autoreply',
     `Story · ${posterName}`,
@@ -3119,7 +3667,36 @@ async function processStoryBroadcast(sock: WASocket, msg: WAMessage) {
 async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
   if (!msg.message) return;
   const remoteJid = msg.key.remoteJid;
-  if (!remoteJid || remoteJid.endsWith('@newsletter')) {
+  if (!remoteJid) {
+    return;
+  }
+
+  // Upgrade 2: Read-Only WhatsApp Channels (@newsletter) capture — NEVER reply or react!
+  if (remoteJid.endsWith('@newsletter')) {
+    const chUnwrapped = unwrapBaileysMessageContent(msg.message).unwrapped;
+    const chText = extractMessageText(msg.message);
+    const chKind = chUnwrapped?.imageMessage
+      ? 'image'
+      : chUnwrapped?.videoMessage
+        ? 'video'
+        : chUnwrapped?.audioMessage
+          ? 'audio'
+          : chUnwrapped?.documentMessage
+            ? 'document'
+            : chUnwrapped?.stickerMessage
+              ? 'sticker'
+              : 'text';
+    if (chText || chKind !== 'text') {
+      const chName = (msg.pushName && msg.pushName.trim()) || remoteJid.split('@')[0];
+      const rec = realtimeHub.recordChannelPost({
+        channelJid: remoteJid,
+        channelName: chName,
+        text: chText,
+        mediaKind: chKind,
+        msgId: msg.key.id || undefined,
+      });
+      pushLog('autoreply', `Channel · ${rec.name}`, `Read-only post (${chKind}): ${(chText || `[${chKind}]`).slice(0, 70)}`, 'info');
+    }
     return;
   }
 
@@ -3192,6 +3769,18 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         let mediaInsight: MediaInsight | null = null;
         if (hasSelfMedia) {
           mediaInsight = await readMediaMessageZeroToken(msg, sock);
+          if (mediaInsight?.isMedia) {
+            realtimeHub.recordMediaVaultItem({
+              sourceType: 'dm',
+              chatJid: remoteJid,
+              senderName: 'Owner (Self-Chat)',
+              mediaKind: mediaInsight.kind,
+              summary: mediaInsight.banglaSceneLabel,
+              captionOrTranscript: text || mediaInsight.caption || mediaInsight.compactContextLine,
+              mimeType: '',
+              durationSec: 0,
+            });
+          }
         }
         const effectiveText = text || mediaInsight?.caption || '';
         if (!effectiveText && !mediaInsight?.isMedia) return;
@@ -3367,6 +3956,43 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         }
       } catch (err) {
         pushLog('antilink', remoteJid, `Failed anti-link deletion: ${(err as Error).message}`, 'error');
+      }
+    }
+  }
+
+  // 1B. Group Anti-BadWord & Anti-Sticker Protection (3/3 Warning -> Auto-Kick)
+  if (isGroup && !msg.key.fromMe && !isOwnerPrefixCommand) {
+    const isStickerMsg = Boolean(unwrappedMsg?.stickerMessage);
+    const badWordHit = Boolean(text && realtimeHub.isAntiBadWordEnabled(remoteJid) && containsBadWord(text));
+    const stickerBlocked = Boolean(isStickerMsg && realtimeHub.isAntiStickerEnabled(remoteJid));
+    if (badWordHit || stickerBlocked) {
+      try {
+        const metadata = await getCachedGroupMetadata(sock, remoteJid);
+        const botIsAdmin = isParticipantAdmin(metadata, sock.user?.id, (sock.user as { lid?: string } | undefined)?.lid);
+        const senderIsAdmin = isParticipantAdmin(metadata, senderJid, senderAlt);
+        if (botIsAdmin && !senderIsAdmin) {
+          await sock.sendMessage(remoteJid, { delete: msg.key });
+          const senderTag = senderJid.split('@')[0];
+          const warns = realtimeHub.incrementWarning(remoteJid, senderJid);
+          if (warns >= 3) {
+            await sock.groupParticipantsUpdate(remoteJid, [senderJid], 'remove');
+            realtimeHub.resetWarning(remoteJid, senderJid);
+            await sendTrackedMessage(sock, remoteJid, {
+              text: `🚫 @${senderTag}-কে ৩/৩ ওয়ার্নিংয়ের কারণে (${badWordHit ? 'অশালীন ভাষা' : 'নিষিদ্ধ স্টিকার'}) গ্রুপ থেকে কিক করা হয়েছে।`,
+              mentions: [senderJid],
+            });
+            pushLog('antilink', senderTag, `Auto-kicked after 3/3 (${badWordHit ? 'badword' : 'sticker'})`, 'blocked');
+          } else {
+            await sendTrackedMessage(sock, remoteJid, {
+              text: `⚠️ @${senderTag}, এই গ্রুপে ${badWordHit ? 'অশালীন ভাষা' : 'স্টিকার'} নিষিদ্ধ! মেসেজ ডিলিট করা হয়েছে। (Warning: ${warns}/3)`,
+              mentions: [senderJid],
+            });
+            pushLog('antilink', senderTag, `Deleted ${badWordHit ? 'badword' : 'sticker'} (warn ${warns}/3)`, 'blocked');
+          }
+          return;
+        }
+      } catch (err) {
+        pushLog('antilink', remoteJid, `Moderation check failed: ${(err as Error).message}`, 'error');
       }
     }
   }
@@ -3594,6 +4220,124 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       return;
     }
 
+    if (command === 'delay') {
+      if (!isOwnerOrSelf(msg, sock)) {
+        await sendTrackedMessage(sock, remoteJid, { text: '⛔ Only the owner can configure reply delay.' }, { quoted: msg });
+        return;
+      }
+      const parsed = argsText.toLowerCase() === 'off' ? 0 : parseBanglaDurationMs(argsText);
+      if (parsed === null || parsed > 120_000) {
+        await sendTrackedMessage(
+          sock,
+          remoteJid,
+          { text: `⏱️ বর্তমান রিপ্লাই ডিলে: *${Math.round((botConfig.replyDelayMs || 0) / 1000)}s*\nব্যবহার: *.delay 3s* | *.delay 20s* | *.delay off*` },
+          { quoted: msg }
+        );
+        return;
+      }
+      botConfig = normalizeConfig({ ...botConfig, replyDelayMs: parsed, configUpdatedAt: new Date().toISOString() });
+      persistConfig(true);
+      await sendTrackedMessage(sock, remoteJid, { text: `⏱️ রিপ্লাই ডিলে টাইমার সেট: *${Math.round(parsed / 1000)} সেকেন্ড*।` }, { quoted: msg });
+      return;
+    }
+
+    if (command === 'dmreact') {
+      if (!isOwnerOrSelf(msg, sock)) {
+        await sendTrackedMessage(sock, remoteJid, { text: '⛔ Only the owner can toggle DM reactions.' }, { quoted: msg });
+        return;
+      }
+      const m = argsText.toLowerCase();
+      if (m === 'on' || m === 'off') {
+        botConfig = normalizeConfig({ ...botConfig, dmReactionEnabled: m === 'on', configUpdatedAt: new Date().toISOString() });
+        persistConfig(true);
+        await sendTrackedMessage(sock, remoteJid, { text: `${m === 'on' ? '❤️' : '🔕'} DM Auto-Reaction *${m.toUpperCase()}*!` }, { quoted: msg });
+      } else {
+        await sendTrackedMessage(sock, remoteJid, { text: `DM React: *${botConfig.dmReactionEnabled !== false ? 'ON' : 'OFF'}* (usage: .dmreact on|off)` }, { quoted: msg });
+      }
+      return;
+    }
+
+    if (command === 'pacing') {
+      if (!isOwnerOrSelf(msg, sock)) {
+        await sendTrackedMessage(sock, remoteJid, { text: '⛔ Only the owner can toggle auto human pacing.' }, { quoted: msg });
+        return;
+      }
+      const m = argsText.toLowerCase();
+      if (m === 'on' || m === 'off') {
+        botConfig = normalizeConfig({ ...botConfig, humanAutoPacingEnabled: m === 'on', ...(m === 'on' ? { replyDelayMs: 0 } : {}), configUpdatedAt: new Date().toISOString() });
+        persistConfig(true);
+        await sendTrackedMessage(sock, remoteJid, { text: `🧠 Auto Human Pacing *${m.toUpperCase()}*!` }, { quoted: msg });
+      } else {
+        await sendTrackedMessage(sock, remoteJid, { text: `Auto Human Pacing: *${botConfig.humanAutoPacingEnabled !== false ? 'ON' : 'OFF'}* (usage: .pacing on|off)` }, { quoted: msg });
+      }
+      return;
+    }
+
+    if (command === 'batch') {
+      if (!isOwnerOrSelf(msg, sock)) {
+        await sendTrackedMessage(sock, remoteJid, { text: '⛔ Only the owner can toggle burst message batching.' }, { quoted: msg });
+        return;
+      }
+      const m = argsText.toLowerCase();
+      if (m === 'on' || m === 'off') {
+        botConfig = normalizeConfig({ ...botConfig, burstDebounceEnabled: m === 'on', configUpdatedAt: new Date().toISOString() });
+        persistConfig(true);
+        await sendTrackedMessage(sock, remoteJid, { text: `📦 Burst Message Batching *${m.toUpperCase()}*!` }, { quoted: msg });
+      } else {
+        await sendTrackedMessage(sock, remoteJid, { text: `Burst Batching: *${botConfig.burstDebounceEnabled !== false ? 'ON' : 'OFF'}* (usage: .batch on|off)` }, { quoted: msg });
+      }
+      return;
+    }
+
+    const groupModCmdMap: Record<string, GroupModActionType> = {
+      kick: 'kick',
+      add: 'add',
+      promote: 'promote',
+      demote: 'demote',
+      warn: 'warn',
+      resetwarn: 'resetwarn',
+      mute: 'mute_lock',
+      lock: 'mute_lock',
+      unmute: 'unmute_unlock',
+      unlock: 'unmute_unlock',
+      tagall: 'tagall',
+      hidetag: 'hidetag',
+      summary: 'group_summary',
+    };
+    if (command in groupModCmdMap || command === 'antisticker' || command === 'antibad') {
+      if (!isGroup) {
+        await sendTrackedMessage(sock, remoteJid, { text: `⚠️ *.${command}* শুধুমাত্র গ্রুপে কাজ করে।` }, { quoted: msg });
+        return;
+      }
+      const metadata = await getCachedGroupMetadata(sock, remoteJid);
+      const canModerate = isParticipantAdmin(metadata, senderJid, senderAlt) || isOwnerOrSelf(msg, sock);
+      if (!canModerate) {
+        await sendTrackedMessage(sock, remoteJid, { text: '⛔ শুধুমাত্র গ্রুপ অ্যাডমিন বা বট ওনার এই কমান্ড ব্যবহার করতে পারবেন।' }, { quoted: msg });
+        return;
+      }
+      let modAction: GroupModActionType;
+      if (command === 'antisticker') {
+        const sub = argsText.toLowerCase();
+        modAction = sub === 'off' ? 'antisticker_off' : 'antisticker_on';
+      } else if (command === 'antibad') {
+        const sub = argsText.toLowerCase();
+        modAction = sub === 'off' ? 'antibad_off' : 'antibad_on';
+      } else {
+        modAction = groupModCmdMap[command];
+      }
+      const quotedParticipant = (unwrappedMsg?.extendedTextMessage?.contextInfo as { participant?: string } | undefined)?.participant || '';
+      const targetArg = argsText || quotedParticipant;
+      const modRes = await executeGroupModerationAction(sock, {
+        action: modAction,
+        groupJid: remoteJid,
+        groupName: metadata.subject || remoteJid,
+        targetPhoneOrName: targetArg,
+        extraText: argsText,
+      });
+      await sendTrackedMessage(sock, remoteJid, { text: modRes.message }, { quoted: msg });
+      return;
+    }
+
     if (command === 'ping') {
       await sendTrackedMessage(sock, remoteJid, { text: '🏓 Pong! Bot is online and active.' }, { quoted: msg });
     }
@@ -3790,10 +4534,10 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
             ? mediaInsight.recommendedReaction
             : '';
 
+        let actualGroupReact = '';
         if (reactionEmoji) {
-          await sock
-            .sendMessage(remoteJid, { react: { text: reactionEmoji, key: msg.key } })
-            .catch(() => {});
+          const ok = await sendSafeReaction(sock, remoteJid, msg.key, reactionEmoji);
+          actualGroupReact = ok ? reactionEmoji : '';
         }
 
         let replyText = '';
@@ -3824,6 +4568,28 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           repliedWithZeroTokens: Boolean(replyText),
         });
 
+        realtimeHub.recordRealtimeEvent({
+          dedupeKey: `grp|${remoteJid}|${msg.key.id || Date.now()}`,
+          sourceType: 'group',
+          chatJid: remoteJid,
+          sourceTitle: groupName,
+          senderName,
+          mediaKind: mediaInsight.kind,
+          contentText: mediaInsight.caption || mediaInsight.compactContextLine,
+          aiSummary: replyText || mediaInsight.banglaSceneLabel,
+          eventAtMs: Date.now(),
+        });
+        realtimeHub.recordMediaVaultItem({
+          sourceType: 'group',
+          chatJid: remoteJid,
+          senderName: `${groupName} · ${senderName}`,
+          mediaKind: mediaInsight.kind,
+          summary: mediaInsight.banglaSceneLabel,
+          captionOrTranscript: mediaInsight.caption || mediaInsight.compactContextLine,
+          mimeType: '',
+          durationSec: 0,
+        });
+
         recordMediaStoryFeedItem({
           source: 'group',
           senderName: `${groupName} · ${senderName}`,
@@ -3832,7 +4598,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           sentiment: mediaInsight.sentiment,
           banglaSceneLabel: mediaInsight.banglaSceneLabel,
           compactContextLine: mediaInsight.compactContextLine,
-          reactionSent: reactionEmoji,
+          reactionSent: actualGroupReact,
           replySent: replyText,
           replyMode: replyText ? 'zero_token' : 'read_only',
         });
@@ -3842,6 +4608,8 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
             void sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
           }
           try {
+            const stillOk = await waitReplyDelayIfConfigured(sock, remoteJid, botConfig.replyDelayMs || 0);
+            if (!stillOk) return;
             if (cooldownWindowMs > 0) {
               autoReplyCooldowns.set(cooldownBucketKey, Date.now());
             }
@@ -3911,6 +4679,30 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         });
       }
 
+      realtimeHub.recordRealtimeEvent({
+        dedupeKey: `grp|${remoteJid}|${msg.key.id || Date.now()}`,
+        sourceType: 'group',
+        chatJid: remoteJid,
+        sourceTitle: groupName,
+        senderName,
+        mediaKind: mediaInsight?.kind || 'text',
+        contentText: effectiveIncomingText,
+        aiSummary: decision.replyText || decision.reason || '',
+        eventAtMs: Date.now(),
+      });
+      if (mediaInsight?.isMedia) {
+        realtimeHub.recordMediaVaultItem({
+          sourceType: 'group',
+          chatJid: remoteJid,
+          senderName: `${groupName} · ${senderName}`,
+          mediaKind: mediaInsight.kind,
+          summary: mediaInsight.banglaSceneLabel,
+          captionOrTranscript: mediaInsight.caption || mediaInsight.compactContextLine,
+          mimeType: '',
+          durationSec: 0,
+        });
+      }
+
       // Send WhatsApp Emoji Reaction if selected
       if (
         (decision.action === 'react' || decision.action === 'reply_and_react') &&
@@ -3918,9 +4710,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         decision.reactionEmoji &&
         mediaInsight?.kind !== 'reaction'
       ) {
-        await sock
-          .sendMessage(remoteJid, { react: { text: decision.reactionEmoji, key: msg.key } })
-          .catch(() => {});
+        await sendSafeReaction(sock, remoteJid, msg.key, decision.reactionEmoji);
       }
 
       // Send Group Clone Reply if selected (always text-only SMS)
@@ -3929,6 +4719,15 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           void sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
         }
         try {
+          const adaptiveGrpDelay = computeAdaptiveReplyDelayMs({
+            incomingText: effectiveIncomingText,
+            replyText: decision.replyText,
+            elapsedGenerationMs: Date.now() - startedAt,
+            manualReplyDelayMs: botConfig.replyDelayMs || 0,
+            autoPacingEnabled: botConfig.humanAutoPacingEnabled !== false,
+          });
+          const stillOk = await waitReplyDelayIfConfigured(sock, remoteJid, adaptiveGrpDelay);
+          if (!stillOk) return;
           if (cooldownWindowMs > 0) {
             autoReplyCooldowns.set(cooldownBucketKey, Date.now());
           }
@@ -4041,33 +4840,38 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       return;
     }
 
-    // Instant zero-delay enqueue: start AI/Zero-Token Media generation immediately on message arrival
-    enqueuePrivateReply(remoteJid, async () => {
+    const executeDmWorker = async (
+      activeMsg: WAMessage,
+      activeText: string,
+      activeContactName: string,
+      burstCount = 1
+    ) => {
       if (!botConfig.autoreply || currentSocket !== sock) return;
 
       let mediaInsight: MediaInsight | null = null;
-      if (hasNonTextMedia && botConfig.mediaIntelligenceEnabled) {
-        mediaInsight = await readMediaMessageZeroToken(msg, sock);
+      const msgHasMedia = activeMsg === msg && hasNonTextMedia;
+      if (msgHasMedia && botConfig.mediaIntelligenceEnabled) {
+        mediaInsight = await readMediaMessageZeroToken(activeMsg, sock);
         if (mediaInsight.kind === 'reaction' && (!mediaInsight.reactionTargetFromMe || !mediaInsight.reactionEmojiReceived)) {
           return;
         }
       }
 
-      const effectiveIncomingText = mediaInsight?.isMedia ? mediaInsight.compactContextLine : text;
+      const effectiveIncomingText = mediaInsight?.isMedia ? mediaInsight.compactContextLine : activeText;
       if (!effectiveIncomingText) return;
 
       const latestPausedUntil = ownerTakeoverUntil.get(remoteJid) || 0;
       if (Date.now() < latestPausedUntil) {
-        recordPassiveIncomingTurn(remoteJid, contactName, effectiveIncomingText, false);
+        recordPassiveIncomingTurn(remoteJid, activeContactName, effectiveIncomingText, false);
         return;
       }
 
       const daily = getDailyReplyStats();
       if (daily.count >= daily.limit) {
-        recordPassiveIncomingTurn(remoteJid, contactName, effectiveIncomingText, false);
+        recordPassiveIncomingTurn(remoteJid, activeContactName, effectiveIncomingText, false);
         pushLog(
           'autoreply',
-          contactName,
+          activeContactName,
           `Daily safety cap (${daily.limit} replies/day) reached; auto-reply skipped (saved passively).`,
           'blocked'
         );
@@ -4080,39 +4884,51 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
 
       // Fire read receipt & typing indicator in parallel so they add 0ms to reply latency
       if (botConfig.humanTypingEnabled) {
-        void sock.readMessages([msg.key]).catch(() => {});
+        void sock.readMessages([activeMsg.key]).catch(() => {});
         void sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
       }
 
       try {
         // Pure Zero-Token DM Media Path
         if (mediaInsight?.isMedia && shouldUsePureZeroTokenMediaReply(mediaInsight, false)) {
+          const mediaStartAt = Date.now();
           const generated = generateZeroTokenMediaReply({
             insight: mediaInsight,
             context: 'dm',
-            senderName: contactName,
+            senderName: activeContactName,
             tone: botConfig.assistantTone,
             ownerName: botConfig.ownerName,
             previousReplies: getPreviousAssistantRepliesForChat(remoteJid),
           });
           const reactionEmoji =
-            mediaInsight.kind !== 'reaction' && generated.reactionEmoji ? generated.reactionEmoji : '';
+            botConfig.dmReactionEnabled !== false && mediaInsight.kind !== 'reaction' && generated.reactionEmoji
+              ? generated.reactionEmoji
+              : '';
+          let actualReact = '';
           if (reactionEmoji) {
-            await sock
-              .sendMessage(remoteJid, { react: { text: reactionEmoji, key: msg.key } })
-              .catch(() => {});
+            const ok = await sendSafeReaction(sock, remoteJid, activeMsg.key, reactionEmoji);
+            actualReact = ok ? reactionEmoji : '';
           }
+          const adaptiveMediaDelay = computeAdaptiveReplyDelayMs({
+            incomingText: effectiveIncomingText,
+            replyText: generated.replyText,
+            elapsedGenerationMs: Date.now() - mediaStartAt,
+            manualReplyDelayMs: botConfig.replyDelayMs || 0,
+            autoPacingEnabled: botConfig.humanAutoPacingEnabled !== false,
+          });
+          const stillOk = await waitReplyDelayIfConfigured(sock, remoteJid, adaptiveMediaDelay);
+          if (!stillOk) return;
           await sendTrackedMessage(
             sock,
             remoteJid,
             { text: generated.replyText },
-            mediaInsight.kind !== 'reaction' ? { quoted: msg } : undefined
+            mediaInsight.kind !== 'reaction' ? { quoted: activeMsg } : undefined
           );
           dailyReplyCount += 1;
 
           await recordZeroTokenMediaExchange({
             chatJid: remoteJid,
-            displayName: contactName,
+            displayName: activeContactName,
             isGroup: false,
             incomingSummary: mediaInsight.compactContextLine,
             replyText: generated.replyText,
@@ -4124,22 +4940,44 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
             repliedWithZeroTokens: true,
           });
 
+          realtimeHub.recordRealtimeEvent({
+            dedupeKey: `dm|${remoteJid}|${activeMsg.key.id || Date.now()}`,
+            sourceType: 'dm',
+            chatJid: remoteJid,
+            sourceTitle: activeContactName,
+            senderName: activeContactName,
+            mediaKind: mediaInsight.kind,
+            contentText: mediaInsight.caption || mediaInsight.compactContextLine,
+            aiSummary: generated.replyText,
+            eventAtMs: Date.now(),
+          });
+          realtimeHub.recordMediaVaultItem({
+            sourceType: 'dm',
+            chatJid: remoteJid,
+            senderName: activeContactName,
+            mediaKind: mediaInsight.kind,
+            summary: mediaInsight.banglaSceneLabel,
+            captionOrTranscript: mediaInsight.caption || mediaInsight.compactContextLine,
+            mimeType: '',
+            durationSec: 0,
+          });
+
           recordMediaStoryFeedItem({
             source: 'dm',
-            senderName: contactName,
+            senderName: activeContactName,
             senderJid: remoteJid,
             kind: mediaInsight.kind,
             sentiment: mediaInsight.sentiment,
             banglaSceneLabel: mediaInsight.banglaSceneLabel,
             compactContextLine: mediaInsight.compactContextLine,
-            reactionSent: reactionEmoji,
+            reactionSent: actualReact,
             replySent: generated.replyText,
             replyMode: 'zero_token',
           });
 
           pushLog(
             'autoreply',
-            contactName,
+            activeContactName,
             `0-Token Media DM (${mediaInsight.banglaSceneLabel}) -> Text SMS`,
             'success'
           );
@@ -4157,21 +4995,21 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         // Zero-Token Polite Hold/Wait Policy Path
         if (dmContactPolicy?.mode === 'hold_wait') {
           const holdReply = generateZeroTokenHoldReply({
-            contactName,
+            contactName: activeContactName,
             note: dmContactPolicy.note,
             previousAssistantReplies: getPreviousAssistantRepliesForChat(remoteJid),
             ownerName: botConfig.ownerName,
           });
-          await sendTrackedMessage(sock, remoteJid, { text: holdReply }, { quoted: msg });
+          await sendTrackedMessage(sock, remoteJid, { text: holdReply }, { quoted: activeMsg });
           dailyReplyCount += 1;
           await recordZeroTokenMediaExchange({
             chatJid: remoteJid,
-            displayName: contactName,
+            displayName: activeContactName,
             isGroup: false,
             incomingSummary: effectiveIncomingText,
             replyText: holdReply,
           });
-          pushLog('autoreply', contactName, 'Contact Policy (Hold/Wait): 0-Token polite hold sent.', 'info');
+          pushLog('autoreply', activeContactName, 'Contact Policy (Hold/Wait): 0-Token polite hold sent.', 'info');
           return;
         }
 
@@ -4185,57 +5023,118 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           fallbackReason,
         } = await runExecutiveAssistantTurn({
           contactJid: remoteJid,
-          contactName,
+          contactName: activeContactName,
           incomingText: effectiveIncomingText,
           contactPolicy: dmContactPolicy ? { mode: dmContactPolicy.mode, note: dmContactPolicy.note } : undefined,
         });
 
         if (Date.now() < (ownerTakeoverUntil.get(remoteJid) || 0)) return;
 
-        if (mediaInsight?.isMedia) {
-          const reactEmoji = mediaInsight.kind !== 'reaction' ? mediaInsight.recommendedReaction : '';
-          if (reactEmoji) {
-            await sock
-              .sendMessage(remoteJid, { react: { text: reactEmoji, key: msg.key } })
-              .catch(() => {});
+        realtimeHub.recordRealtimeEvent({
+          dedupeKey: `dm|${remoteJid}|${activeMsg.key.id || Date.now()}`,
+          sourceType: 'dm',
+          chatJid: remoteJid,
+          sourceTitle: activeContactName,
+          senderName: activeContactName,
+          mediaKind: mediaInsight?.kind || 'text',
+          contentText: effectiveIncomingText,
+          aiSummary: replyText,
+          eventAtMs: Date.now(),
+        });
+
+        let dmReactSent = '';
+        if (botConfig.dmReactionEnabled !== false && mediaInsight?.kind !== 'reaction') {
+          const desiredReact = mediaInsight?.isMedia
+            ? mediaInsight.recommendedReaction
+            : pickSmartMessageReaction(effectiveIncomingText, 'text');
+          if (desiredReact) {
+            const ok = await sendSafeReaction(sock, remoteJid, activeMsg.key, desiredReact);
+            dmReactSent = ok ? desiredReact : '';
           }
+        }
+
+        if (mediaInsight?.isMedia) {
+          realtimeHub.recordMediaVaultItem({
+            sourceType: 'dm',
+            chatJid: remoteJid,
+            senderName: activeContactName,
+            mediaKind: mediaInsight.kind,
+            summary: mediaInsight.banglaSceneLabel,
+            captionOrTranscript: mediaInsight.caption || mediaInsight.compactContextLine,
+            mimeType: '',
+            durationSec: 0,
+          });
           recordMediaStoryFeedItem({
             source: 'dm',
-            senderName: contactName,
+            senderName: activeContactName,
             senderJid: remoteJid,
             kind: mediaInsight.kind,
             sentiment: mediaInsight.sentiment,
             banglaSceneLabel: mediaInsight.banglaSceneLabel,
             compactContextLine: mediaInsight.compactContextLine,
-            reactionSent: reactEmoji,
+            reactionSent: dmReactSent,
             replySent: replyText,
             replyMode: usedFallback ? 'zero_token' : 'hybrid_text_ai',
           });
         }
 
-        const shouldQuote = Math.random() < 0.45 && mediaInsight?.kind !== 'reaction';
+        const adaptiveDmDelay = computeAdaptiveReplyDelayMs({
+          incomingText: effectiveIncomingText,
+          replyText,
+          elapsedGenerationMs: Date.now() - startedAt,
+          manualReplyDelayMs: botConfig.replyDelayMs || 0,
+          autoPacingEnabled: botConfig.humanAutoPacingEnabled !== false,
+        });
+        const stillOk = await waitReplyDelayIfConfigured(sock, remoteJid, adaptiveDmDelay);
+        if (!stillOk) return;
+
+        const shouldQuote = (burstCount > 1 || Math.random() < 0.45) && mediaInsight?.kind !== 'reaction';
         await sendTrackedMessage(
           sock,
           remoteJid,
           { text: replyText },
-          shouldQuote ? { quoted: msg } : undefined
+          shouldQuote ? { quoted: activeMsg } : undefined
         );
 
         const elapsedMs = Date.now() - startedAt;
         dailyReplyCount += 1;
+        const burstTag = burstCount > 1 ? ` · Batched ${burstCount} SMS` : '';
         const summaryLabel =
-          providerUsed === 'openrouter'
-            ? `OpenRouter Failover (${detectedDistrict} · ${elapsedMs}ms)`
-            : usedFallback || providerUsed === 'offline_emotion'
-              ? `Offline Emotion Engine (${fallbackReason || 'Static/Offline'} · ${elapsedMs}ms)`
-              : `Gemini Key #${keySlotUsed || 1} (${detectedDistrict} · ${elapsedMs}ms)`;
-        pushLog('autoreply', contactName, summaryLabel, usedFallback ? 'info' : 'success');
+          providerUsed === 'groq'
+            ? `Groq Auto Failover (${detectedDistrict}${burstTag} · ${elapsedMs}ms)`
+            : providerUsed === 'openrouter'
+              ? `OpenRouter Failover (${detectedDistrict}${burstTag} · ${elapsedMs}ms)`
+              : providerUsed === 'huggingface'
+                ? `HuggingFace Auto Failover (${detectedDistrict}${burstTag} · ${elapsedMs}ms)`
+                : usedFallback || providerUsed === 'offline_emotion'
+                  ? `Offline Emotion Engine (${fallbackReason || 'Static/Offline'}${burstTag} · ${elapsedMs}ms)`
+                  : `Gemini Key #${keySlotUsed || 1} (${detectedDistrict}${burstTag} · ${elapsedMs}ms)`;
+        pushLog('autoreply', activeContactName, summaryLabel, usedFallback ? 'info' : 'success');
       } finally {
         if (botConfig.humanTypingEnabled) {
           void sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
         }
       }
-    });
+    };
+
+    // Human Burst Debouncer: batches rapid consecutive texts ("হাই" -> "কেমন" -> "আছো") into ONE AI call & reply
+    if (botConfig.burstDebounceEnabled !== false && !hasNonTextMedia && text) {
+      dmBurstDebouncer.enqueue({
+        chatJid: remoteJid,
+        text,
+        msg,
+        contactName,
+        onFlush: (batch) => {
+          enqueuePrivateReply(remoteJid, async () => {
+            await executeDmWorker(batch.latestMsg, batch.combinedText, batch.contactName, batch.messageCount);
+          });
+        },
+      });
+    } else {
+      enqueuePrivateReply(remoteJid, async () => {
+        await executeDmWorker(msg, text, contactName, 1);
+      });
+    }
     return;
   }
 
@@ -4253,9 +5152,31 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       const groupName = meta?.subject || extractDigits(remoteJid) || 'WhatsApp Group';
       const senderName = msg.pushName || senderDigits || 'Member';
       recordPassiveIncomingTurn(remoteJid, groupName, text, true, senderName);
+      realtimeHub.recordRealtimeEvent({
+        dedupeKey: `pgrp|${remoteJid}|${msg.key.id || Date.now()}`,
+        sourceType: 'group',
+        chatJid: remoteJid,
+        sourceTitle: groupName,
+        senderName,
+        mediaKind: 'text',
+        contentText: text,
+        aiSummary: '',
+        eventAtMs: Date.now(),
+      });
     } else if (remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid')) {
       const contactName = msg.pushName || senderDigits || 'Contact';
       recordPassiveIncomingTurn(remoteJid, contactName, text, false);
+      realtimeHub.recordRealtimeEvent({
+        dedupeKey: `pdm|${remoteJid}|${msg.key.id || Date.now()}`,
+        sourceType: 'dm',
+        chatJid: remoteJid,
+        sourceTitle: contactName,
+        senderName: contactName,
+        mediaKind: 'text',
+        contentText: text,
+        aiSummary: '',
+        eventAtMs: Date.now(),
+      });
     }
   }
 }
@@ -5455,6 +6376,54 @@ async function bootstrap() {
     pushLog,
   });
 
+  app.get('/api/realtime-hub/status', requireOwnerAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ...realtimeHub.getStatusSnapshot(),
+      replyDelayMs: botConfig.replyDelayMs || 0,
+      dmReactionEnabled: botConfig.dmReactionEnabled !== false,
+    });
+  });
+
+  app.post('/api/realtime-hub/schedules', requireOwnerAuth, (req, res) => {
+    const body = (req.body || {}) as {
+      targetJid?: string;
+      targetName?: string;
+      messageText?: string;
+      timeText?: string;
+      scheduledAtMs?: number;
+      recurrence?: 'once' | 'daily';
+    };
+    const msgText = String(body.messageText || '').trim();
+    const rawTarget = String(body.targetJid || '').trim();
+    if (!rawTarget || !msgText) {
+      res.status(400).json({ error: 'targetJid and messageText are required.' });
+      return;
+    }
+    const targetJid = rawTarget.includes('@') ? rawTarget : `${normalizePhoneForWa(rawTarget)}@s.whatsapp.net`;
+    const parsedTime: { tsMs: number; recurrence: 'once' | 'daily' } | null =
+      typeof body.scheduledAtMs === 'number' && Number.isFinite(body.scheduledAtMs)
+        ? { tsMs: body.scheduledAtMs, recurrence: body.recurrence === 'daily' ? 'daily' : 'once' }
+        : parseDhakaScheduleTimestamp(String(body.timeText || ''));
+    if (!parsedTime) {
+      res.status(400).json({ error: 'Provide scheduledAtMs or a valid Dhaka timeText.' });
+      return;
+    }
+    const item = realtimeHub.createScheduledMessage({
+      targetJid,
+      targetName: String(body.targetName || targetJid.split('@')[0]),
+      messageText: msgText,
+      scheduledAtMs: parsedTime.tsMs,
+      recurrence: parsedTime.recurrence,
+    });
+    res.json({ ok: true, schedule: item, formattedDhaka: formatDhakaDateTime(item.scheduledAtMs) });
+  });
+
+  app.delete('/api/realtime-hub/schedules/:id', requireOwnerAuth, (req, res) => {
+    const cancelled = realtimeHub.cancelScheduledMessage(String(req.params.id || ''));
+    res.json({ ok: true, cancelled });
+  });
+
   const telegramBotController = new TelegramBotController({
     geminiPool,
     openRouterReader,
@@ -5657,6 +6626,8 @@ async function bootstrap() {
       },
       geminiKeysCount: geminiStats.configuredKeysCount,
       openRouterKeysCount: openRouterStats.configuredKeysCount,
+      groqKeysCount: groqReader.getConfiguredKeysCount(),
+      huggingFaceKeysCount: huggingFaceReader.getConfiguredKeysCount(),
       firestore: getFirestoreAdminDiagnostics(),
       envItems: [
         {
@@ -5670,6 +6641,14 @@ async function bootstrap() {
           category: 'AI Brain',
           configured: geminiStats.configuredKeysCount > 0,
           detail: `${geminiStats.configuredKeysCount} key slot(s) active`,
+        },
+        {
+          key: 'GROQ_API_KEY',
+          category: 'AI Brain',
+          configured: groqReader.hasKeys(),
+          detail: groqReader.hasKeys()
+            ? `${groqReader.getConfiguredKeysCount()} key(s) · ${groqReader.getStats().discoveredModelsCount} auto open-source model(s)`
+            : 'Optional (Groq open-source LPU — add GROQ_API_KEY in Render Secrets)',
         },
         {
           key: 'OPENROUTER_API_KEY',
@@ -5731,9 +6710,11 @@ async function bootstrap() {
         },
         {
           key: 'HF_TOKEN',
-          category: 'Image Gen',
-          configured: isSet('HF_TOKEN'),
-          detail: isSet('HF_TOKEN') ? 'FLUX.1-schnell active' : 'Optional (Pollinations fallback active)',
+          category: 'AI Brain & Image Gen',
+          configured: huggingFaceReader.hasKeys() || isSet('HF_TOKEN'),
+          detail: huggingFaceReader.hasKeys()
+            ? `${huggingFaceReader.getConfiguredKeysCount()} token(s) · ${huggingFaceReader.getStats().discoveredModelsCount} auto LLM(s) + FLUX.1-schnell`
+            : 'Optional (add HF_TOKEN in Render Secrets for auto LLM router + FLUX)',
         },
         {
           key: 'ENABLE_SELF_PING',
@@ -5745,12 +6726,27 @@ async function bootstrap() {
     });
   });
 
+  app.post('/api/ai/test-providers', requireOwnerAuth, async (_req, res) => {
+    const [groqHealth, hfHealth] = await Promise.all([
+      groqReader.testHealth(),
+      huggingFaceReader.testHealth(),
+    ]);
+    res.json({
+      gemini: geminiPool.getStats(),
+      openRouter: openRouterReader.getStats(),
+      groq: groqHealth,
+      huggingFace: hfHealth,
+    });
+  });
+
   app.get('/api/bot/status', (_req, res) => {
     const sessionExists = fs.existsSync(path.join(AUTH_DIR, 'creds.json'));
     const { mode: firestoreAdminMode } = getAdminFirestore();
     const dailyStats = getDailyReplyStats();
     const geminiStats = geminiPool.getStats();
     const openRouterStats = openRouterReader.getStats();
+    const groqStats = groqReader.getStats();
+    const huggingFaceStats = huggingFaceReader.getStats();
     void tokenTelemetry.maybeRefreshOpenRouterKeyMeta(openRouterReader.getPrimaryKey());
     const tokenTelemetrySnapshot = tokenTelemetry.getSnapshot({
       whatsappUsedToday: dailyStats.count,
@@ -5761,6 +6757,12 @@ async function bootstrap() {
       openRouterFreeModelsCount: openRouterStats.dynamicPool?.discoveredFreeModelsCount || 0,
       openRouterActiveModel:
         openRouterStats.dynamicPool?.activeFreeModel || openRouterStats.primaryModel,
+      groqConfiguredKeys: groqStats.configuredKeysCount,
+      groqModelsCount: groqStats.discoveredModelsCount,
+      groqActiveModel: groqStats.activeModel,
+      hfConfiguredKeys: huggingFaceStats.configuredKeysCount,
+      hfModelsCount: huggingFaceStats.discoveredModelsCount,
+      hfActiveModel: huggingFaceStats.activeModel,
     });
 
     res.json({
@@ -5772,8 +6774,12 @@ async function bootstrap() {
       lastError: lastBotError,
       geminiConfigured: geminiPool.hasKeys(),
       geminiKeyPool: geminiStats,
+      groqConfigured: groqReader.hasKeys(),
+      groqStats,
       openRouterConfigured: openRouterReader.hasKeys(),
       openRouterStats,
+      huggingFaceConfigured: huggingFaceReader.hasKeys(),
+      huggingFaceStats,
       tokenTelemetry: tokenTelemetrySnapshot,
       postgres: getPostgresStatus(),
       firestoreAdminMode,
@@ -6522,7 +7528,9 @@ async function bootstrap() {
         const mem = await ensureChatMemoryHydrated(chatId, resolvedGroupJid, resolvedGroupName);
         const crafted = await generateDirectCommandText({
           keyPool: botConfig.aiAssistantEnabled ? geminiPool : null,
+          groqReader: botConfig.aiAssistantEnabled ? groqReader : null,
           openRouterReader: botConfig.aiAssistantEnabled ? openRouterReader : null,
+          huggingFaceReader: botConfig.aiAssistantEnabled ? huggingFaceReader : null,
           onKeyRotate: (rot) => tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason),
           settings: botConfig,
           actionType: 'group_mention',
@@ -6534,7 +7542,13 @@ async function bootstrap() {
           useAiCraft,
         });
 
-        if (crafted.tokenUsage && (crafted.providerUsed === 'gemini' || crafted.providerUsed === 'openrouter')) {
+        if (
+          crafted.tokenUsage &&
+          (crafted.providerUsed === 'gemini' ||
+            crafted.providerUsed === 'groq' ||
+            crafted.providerUsed === 'openrouter' ||
+            crafted.providerUsed === 'huggingface')
+        ) {
           tokenTelemetry.recordUsage({
             provider: crafted.providerUsed,
             model: crafted.tokenUsage.model,
@@ -6679,7 +7693,9 @@ async function bootstrap() {
       const mem = await ensureChatMemoryHydrated(chatId, resolvedJid, resolvedName);
       const crafted = await generateDirectCommandText({
         keyPool: botConfig.aiAssistantEnabled ? geminiPool : null,
+        groqReader: botConfig.aiAssistantEnabled ? groqReader : null,
         openRouterReader: botConfig.aiAssistantEnabled ? openRouterReader : null,
+        huggingFaceReader: botConfig.aiAssistantEnabled ? huggingFaceReader : null,
         onKeyRotate: (rot) => tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason),
         settings: botConfig,
         actionType: 'dm_knock',
@@ -6689,7 +7705,13 @@ async function bootstrap() {
         useAiCraft,
       });
 
-      if (crafted.tokenUsage && (crafted.providerUsed === 'gemini' || crafted.providerUsed === 'openrouter')) {
+      if (
+        crafted.tokenUsage &&
+        (crafted.providerUsed === 'gemini' ||
+          crafted.providerUsed === 'groq' ||
+          crafted.providerUsed === 'openrouter' ||
+          crafted.providerUsed === 'huggingface')
+      ) {
         tokenTelemetry.recordUsage({
           provider: crafted.providerUsed,
           model: crafted.tokenUsage.model,
@@ -7435,11 +8457,15 @@ async function bootstrap() {
             contactPolicy: simPolicy ? { mode: simPolicy.mode, note: simPolicy.note } : undefined,
           });
           const simSummary =
-            providerUsed === 'openrouter'
-              ? `OpenRouter Failover (${detectedDistrict})`
-              : usedFallback || providerUsed === 'offline_emotion'
-                ? `Offline Emotion Engine (${fallbackReason || 'Fallback'})`
-                : `Replied (Gemini Key #${keySlotUsed || 1} · ${detectedDistrict})`;
+            providerUsed === 'groq'
+              ? `Groq Auto Failover (${detectedDistrict})`
+              : providerUsed === 'openrouter'
+                ? `OpenRouter Failover (${detectedDistrict})`
+                : providerUsed === 'huggingface'
+                  ? `HuggingFace Auto Failover (${detectedDistrict})`
+                  : usedFallback || providerUsed === 'offline_emotion'
+                    ? `Offline Emotion Engine (${fallbackReason || 'Fallback'})`
+                    : `Replied (Gemini Key #${keySlotUsed || 1} · ${detectedDistrict})`;
           pushLog('autoreply', 'Simulator DM', simSummary, usedFallback ? 'info' : 'success');
           res.json({
             deleted: false,
@@ -7604,13 +8630,31 @@ async function bootstrap() {
       botStatus,
       connectedUser: currentSocket?.user?.id || null,
       geminiKeyPool: geminiPool.getStats(),
+      groq: groqReader.getStats(),
       openRouter: openRouterReader.getStats(),
+      huggingFace: huggingFaceReader.getStats(),
+      humanPacing: {
+        autoPacingEnabled: botConfig.humanAutoPacingEnabled !== false,
+        burstDebounceEnabled: botConfig.burstDebounceEnabled !== false,
+        pendingBurstsCount: dmBurstDebouncer.size(),
+      },
       postgres: getPostgresStatus(),
       firestore: getFirestoreAdminDiagnostics(),
       clientBots: clientBotManager.getSummaryCounts(),
       watchdog: selfHealingWatchdog ? selfHealingWatchdog.getStatus() : null,
       mobileOffload: mobileOffloadQueue.getStatusSnapshot(),
       harnesses: harnessSuite.getCompactHealthSummary(),
+      realtimeHub: (() => {
+        const st = realtimeHub.getStatusSnapshot();
+        return {
+          channelsCount: st.channelsCount,
+          realtimeFeedCount: st.realtimeFeedCount,
+          mediaVaultCount: st.mediaVaultCount,
+          pendingSchedulesCount: st.pendingSchedulesCount,
+          antiBadWordGroupsCount: st.antiBadWordGroupsCount,
+          antiStickerGroupsCount: st.antiStickerGroupsCount,
+        };
+      })(),
       selfPing: {
         enabled: selfPingEnabled,
         intervalMs: SELF_PING_INTERVAL_MS,
@@ -7649,6 +8693,45 @@ async function bootstrap() {
 
   const cleanupTimer = setInterval(pruneRuntimeCaches, 10 * 60 * 1000);
   cleanupTimer.unref?.();
+
+  let isDispatchingSchedules = false;
+  const scheduleDispatcherTimer = setInterval(() => {
+    if (isDispatchingSchedules || isShuttingDown || !currentSocket || botStatus !== 'connected') return;
+    const due = realtimeHub.getDueScheduledMessages();
+    if (due.length === 0) return;
+    isDispatchingSchedules = true;
+    void (async () => {
+      try {
+        for (const item of due.slice(0, 5)) {
+          if (isShuttingDown || !currentSocket || botStatus !== 'connected') break;
+          try {
+            await sendTrackedMessage(
+              currentSocket,
+              item.targetJid,
+              { text: item.messageText },
+              { bypassHarnessApproval: true }
+            );
+            realtimeHub.markScheduledSent(item.id, true);
+            dailyReplyCount += 1;
+            pushLog(
+              'autoreply',
+              `Schedule · ${item.targetName}`,
+              `Sent scheduled WA message (#${item.id}): ${item.messageText.slice(0, 60)}`,
+              'success'
+            );
+          } catch (err) {
+            const errMsg = (err as Error).message || 'send failed';
+            realtimeHub.markScheduledSent(item.id, false, errMsg);
+            pushLog('autoreply', `Schedule · ${item.targetName}`, `Failed (#${item.id}): ${errMsg}`, 'error');
+          }
+          await sleep(1200);
+        }
+      } finally {
+        isDispatchingSchedules = false;
+      }
+    })();
+  }, 15_000);
+  scheduleDispatcherTimer.unref?.();
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[WaNexus] Control Plane & Bot Studio running on http://0.0.0.0:${PORT}`);
@@ -7722,6 +8805,8 @@ async function bootstrap() {
     autonomousAgentEngine?.stopScheduler();
     selfHealingWatchdog?.stop();
     clearInterval(cleanupTimer);
+    clearInterval(scheduleDispatcherTimer);
+    dmBurstDebouncer.clearAll();
 
     if (currentSocket) {
       try {
@@ -7734,6 +8819,7 @@ async function bootstrap() {
 
     clientBotManager.shutdown();
     harnessSuite.persistNow();
+    realtimeHub.persistNow();
     void pgClosePool();
     httpServer.close(() => process.exit(0));
     const forceExit = setTimeout(() => process.exit(0), 3000);

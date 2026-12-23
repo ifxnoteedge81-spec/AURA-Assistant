@@ -135,6 +135,7 @@ export class SelfHealingWatchdog {
         './bot-agent-schedules.json',
         './bot-offload-queue.json',
         './bot-harness-state.json',
+        './bot-realtime-hub.json',
       ]);
       for (const fix of jsonFixes) {
         actionsTaken.push(fix);

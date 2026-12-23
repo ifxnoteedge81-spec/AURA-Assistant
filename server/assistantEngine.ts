@@ -1,6 +1,7 @@
 import { ThinkingLevel, Type, type GoogleGenAI } from '@google/genai';
 import type { GeminiKeyPool, KeyRotationEvent } from './geminiKeyPool.ts';
 import type { OpenRouterReader } from './openRouterReader.ts';
+import type { OpenSourceAutoPool } from './openSourceAutoPool.ts';
 
 export type AssistantTone =
   | 'witty_flirty'
@@ -699,7 +700,7 @@ export interface AssistantGenerationResult {
   noteSummary: string;
   noteUrgency: 'normal' | 'important';
   usedFallback?: boolean;
-  providerUsed?: 'gemini' | 'openrouter' | 'offline_emotion';
+  providerUsed?: 'gemini' | 'groq' | 'openrouter' | 'huggingface' | 'offline_emotion';
   keySlotUsed?: number;
   tokenUsage?: TokenUsageInfo;
 }
@@ -877,6 +878,8 @@ export async function generateExecutiveAssistantReply(params: {
   ai?: GoogleGenAI | null;
   keyPool?: GeminiKeyPool | null;
   openRouterReader?: OpenRouterReader | null;
+  groqReader?: OpenSourceAutoPool | null;
+  huggingFaceReader?: OpenSourceAutoPool | null;
   onKeyRotate?: (event: KeyRotationEvent) => void;
   settings: AssistantConfigFields;
   memory: ChatMemoryRecord | null;
@@ -890,6 +893,8 @@ export async function generateExecutiveAssistantReply(params: {
     ai = null,
     keyPool = null,
     openRouterReader = null,
+    groqReader = null,
+    huggingFaceReader = null,
     onKeyRotate,
     settings,
     memory,
@@ -908,9 +913,11 @@ export async function generateExecutiveAssistantReply(params: {
 
   const timeLapse = buildTimeLapseContext(existingTurns);
   const canUseGemini = Boolean(keyPool?.hasKeys() || ai);
+  const canUseGroq = Boolean(groqReader?.hasKeys());
   const canUseOpenRouter = Boolean(openRouterReader?.hasKeys());
+  const canUseHuggingFace = Boolean(huggingFaceReader?.hasKeys());
 
-  if (!settings.aiAssistantEnabled || (!canUseGemini && !canUseOpenRouter)) {
+  if (!settings.aiAssistantEnabled || (!canUseGemini && !canUseGroq && !canUseOpenRouter && !canUseHuggingFace)) {
     return {
       replyText: pickSmartOfflineEmotionalReply({
         incomingText,
@@ -1014,7 +1021,7 @@ export async function generateExecutiveAssistantReply(params: {
   };
 
   let rawOutputText = '';
-  let providerUsed: 'gemini' | 'openrouter' | 'offline_emotion' = 'gemini';
+  let providerUsed: 'gemini' | 'groq' | 'openrouter' | 'huggingface' | 'offline_emotion' = 'gemini';
   let keySlotUsed: number | undefined;
   let primaryFailed = false;
   let tokenUsage: TokenUsageInfo | undefined;
@@ -1090,8 +1097,26 @@ export async function generateExecutiveAssistantReply(params: {
     providerUsed = 'offline_emotion';
   }
 
-  // Secondary AI Fail-Safe: If all 5 Gemini keys fail/exhaust, fall back to OpenRouter
-  if (primaryFailed && canUseOpenRouter && openRouterReader) {
+  // Secondary AI Fail-Safe Chain: Groq (ultra-fast open-source) -> OpenRouter (free auto) -> Hugging Face (router auto)
+  if ((primaryFailed || !rawOutputText.trim()) && canUseGroq && groqReader) {
+    try {
+      const detailed = await groqReader.generateFallbackReplyDetailed({
+        systemInstruction,
+        promptContent,
+      });
+      if (detailed.content?.trim()) {
+        rawOutputText = detailed.content;
+        providerUsed = 'groq';
+        if (detailed.usage) {
+          tokenUsage = { ...detailed.usage, model: detailed.modelUsed };
+        }
+      }
+    } catch {
+      rawOutputText = '';
+    }
+  }
+
+  if ((primaryFailed || !rawOutputText.trim()) && !rawOutputText.trim() && canUseOpenRouter && openRouterReader) {
     try {
       const detailed = await openRouterReader.generateFallbackReplyDetailed({
         systemInstruction,
@@ -1111,11 +1136,33 @@ export async function generateExecutiveAssistantReply(params: {
     }
   }
 
+  if ((primaryFailed || !rawOutputText.trim()) && !rawOutputText.trim() && canUseHuggingFace && huggingFaceReader) {
+    try {
+      const detailed = await huggingFaceReader.generateFallbackReplyDetailed({
+        systemInstruction,
+        promptContent,
+      });
+      if (detailed.content?.trim()) {
+        rawOutputText = detailed.content;
+        providerUsed = 'huggingface';
+        if (detailed.usage) {
+          tokenUsage = { ...detailed.usage, model: detailed.modelUsed };
+        }
+      }
+    } catch {
+      rawOutputText = '';
+      providerUsed = 'offline_emotion';
+    }
+  }
+
   let parsed: Partial<AssistantGenerationResult> = {};
   try {
     parsed = JSON.parse(extractJsonObject(rawOutputText || '{}')) as Partial<AssistantGenerationResult>;
   } catch {
-    if (providerUsed === 'openrouter' && rawOutputText.trim()) {
+    if (
+      (providerUsed === 'openrouter' || providerUsed === 'groq' || providerUsed === 'huggingface') &&
+      rawOutputText.trim()
+    ) {
       parsed = { replyText: rawOutputText.trim(), detectedDistrict: memory?.detectedDistrict || 'Standard' };
     }
   }
@@ -1159,7 +1206,7 @@ export interface GroupCloneResult {
   matchedTargetName?: string;
   mentionTarget?: boolean;
   usedFallback?: boolean;
-  providerUsed?: 'gemini' | 'openrouter' | 'offline_emotion';
+  providerUsed?: 'gemini' | 'groq' | 'openrouter' | 'huggingface' | 'offline_emotion';
   keySlotUsed?: number;
   tokenUsage?: TokenUsageInfo;
 }
@@ -1426,6 +1473,8 @@ export async function generateGroupCloneAction(params: {
   ai?: GoogleGenAI | null;
   keyPool?: GeminiKeyPool | null;
   openRouterReader?: OpenRouterReader | null;
+  groqReader?: OpenSourceAutoPool | null;
+  huggingFaceReader?: OpenSourceAutoPool | null;
   onKeyRotate?: (event: KeyRotationEvent) => void;
   settings: AssistantConfigFields;
   memory: ChatMemoryRecord | null;
@@ -1444,6 +1493,8 @@ export async function generateGroupCloneAction(params: {
     ai = null,
     keyPool = null,
     openRouterReader = null,
+    groqReader = null,
+    huggingFaceReader = null,
     onKeyRotate,
     settings,
     memory,
@@ -1469,7 +1520,9 @@ export async function generateGroupCloneAction(params: {
   const reactionEnabled = settings.groupReactionEnabled !== false;
   const timeLapse = buildTimeLapseContext(existingTurns);
   const canUseGemini = Boolean(keyPool?.hasKeys() || ai);
+  const canUseGroq = Boolean(groqReader?.hasKeys());
   const canUseOpenRouter = Boolean(openRouterReader?.hasKeys());
+  const canUseHuggingFace = Boolean(huggingFaceReader?.hasKeys());
 
   const { matchedTarget, otherTargets } = findMatchingGroupTarget(
     groupDirective,
@@ -1647,7 +1700,7 @@ export async function generateGroupCloneAction(params: {
   };
 
   let rawOutputText = '';
-  let providerUsed: 'gemini' | 'openrouter' | 'offline_emotion' = 'gemini';
+  let providerUsed: 'gemini' | 'groq' | 'openrouter' | 'huggingface' | 'offline_emotion' = 'gemini';
   let keySlotUsed: number | undefined;
   let primaryFailed = false;
   let tokenUsage: TokenUsageInfo | undefined;
@@ -1721,7 +1774,25 @@ export async function generateGroupCloneAction(params: {
     primaryFailed = true;
   }
 
-  if (primaryFailed && canUseOpenRouter && openRouterReader) {
+  if ((primaryFailed || !rawOutputText.trim()) && canUseGroq && groqReader) {
+    try {
+      const detailed = await groqReader.generateGroupFallbackReplyDetailed({
+        systemInstruction,
+        promptContent,
+      });
+      if (detailed.content?.trim()) {
+        rawOutputText = detailed.content;
+        providerUsed = 'groq';
+        if (detailed.usage) {
+          tokenUsage = { ...detailed.usage, model: detailed.modelUsed };
+        }
+      }
+    } catch {
+      rawOutputText = '';
+    }
+  }
+
+  if ((primaryFailed || !rawOutputText.trim()) && !rawOutputText.trim() && canUseOpenRouter && openRouterReader) {
     try {
       const detailed = await openRouterReader.generateGroupFallbackReplyDetailed({
         systemInstruction,
@@ -1734,6 +1805,25 @@ export async function generateGroupCloneAction(params: {
           ...detailed.usage,
           model: detailed.modelUsed,
         };
+      }
+    } catch {
+      rawOutputText = '';
+      providerUsed = 'offline_emotion';
+    }
+  }
+
+  if ((primaryFailed || !rawOutputText.trim()) && !rawOutputText.trim() && canUseHuggingFace && huggingFaceReader) {
+    try {
+      const detailed = await huggingFaceReader.generateGroupFallbackReplyDetailed({
+        systemInstruction,
+        promptContent,
+      });
+      if (detailed.content?.trim()) {
+        rawOutputText = detailed.content;
+        providerUsed = 'huggingface';
+        if (detailed.usage) {
+          tokenUsage = { ...detailed.usage, model: detailed.modelUsed };
+        }
       }
     } catch {
       rawOutputText = '';
@@ -1825,7 +1915,7 @@ function prevSetHas(previousReplies: string[], candidate: string): boolean {
 
 export interface DirectCommandGenerationResult {
   messageText: string;
-  providerUsed: 'gemini' | 'openrouter' | 'offline_emotion';
+  providerUsed: 'gemini' | 'groq' | 'openrouter' | 'huggingface' | 'offline_emotion';
   keySlotUsed?: number;
   tokenUsage?: TokenUsageInfo;
 }
@@ -1875,6 +1965,8 @@ function ensureMentionTagsIncluded(text: string, mentionTags: string[]): string 
 export async function generateDirectCommandText(params: {
   keyPool?: GeminiKeyPool | null;
   openRouterReader?: OpenRouterReader | null;
+  groqReader?: OpenSourceAutoPool | null;
+  huggingFaceReader?: OpenSourceAutoPool | null;
   onKeyRotate?: (event: KeyRotationEvent) => void;
   settings: AssistantConfigFields;
   actionType: 'dm_knock' | 'group_mention';
@@ -1888,6 +1980,8 @@ export async function generateDirectCommandText(params: {
   const {
     keyPool = null,
     openRouterReader = null,
+    groqReader = null,
+    huggingFaceReader = null,
     onKeyRotate,
     settings,
     actionType,
@@ -1914,9 +2008,11 @@ export async function generateDirectCommandText(params: {
   }
 
   const canUseGemini = Boolean(keyPool && keyPool.hasKeys());
+  const canUseGroq = Boolean(groqReader && groqReader.hasKeys());
   const canUseOpenRouter = Boolean(openRouterReader && openRouterReader.hasKeys());
+  const canUseHuggingFace = Boolean(huggingFaceReader && huggingFaceReader.hasKeys());
 
-  if (!canUseGemini && !canUseOpenRouter) {
+  if (!canUseGemini && !canUseGroq && !canUseOpenRouter && !canUseHuggingFace) {
     return {
       messageText: buildOfflineDirectCommandMessage({
         actionType,
@@ -2020,6 +2116,29 @@ export async function generateDirectCommandText(params: {
     }
   }
 
+  if (canUseGroq && groqReader) {
+    try {
+      const detailed = await groqReader.generateFallbackReplyDetailed({
+        systemInstruction: `${systemInstruction}\nReturn JSON {"messageText":"..."}.`,
+        promptContent,
+      });
+      const parsed = JSON.parse(extractJsonObject(detailed.content || '{}')) as {
+        messageText?: string;
+        replyText?: string;
+      };
+      const crafted = (parsed.messageText || parsed.replyText || '').trim();
+      if (crafted) {
+        return {
+          messageText: ensureMentionTagsIncluded(crafted, mentionTags),
+          providerUsed: 'groq',
+          tokenUsage: detailed.usage ? { ...detailed.usage, model: detailed.modelUsed } : undefined,
+        };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
   if (canUseOpenRouter && openRouterReader) {
     try {
       const detailed = await openRouterReader.generateFallbackReplyDetailed({
@@ -2035,6 +2154,29 @@ export async function generateDirectCommandText(params: {
         return {
           messageText: ensureMentionTagsIncluded(crafted, mentionTags),
           providerUsed: 'openrouter',
+          tokenUsage: detailed.usage ? { ...detailed.usage, model: detailed.modelUsed } : undefined,
+        };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  if (canUseHuggingFace && huggingFaceReader) {
+    try {
+      const detailed = await huggingFaceReader.generateFallbackReplyDetailed({
+        systemInstruction: `${systemInstruction}\nReturn JSON {"messageText":"..."}.`,
+        promptContent,
+      });
+      const parsed = JSON.parse(extractJsonObject(detailed.content || '{}')) as {
+        messageText?: string;
+        replyText?: string;
+      };
+      const crafted = (parsed.messageText || parsed.replyText || '').trim();
+      if (crafted) {
+        return {
+          messageText: ensureMentionTagsIncluded(crafted, mentionTags),
+          providerUsed: 'huggingface',
           tokenUsage: detailed.usage ? { ...detailed.usage, model: detailed.modelUsed } : undefined,
         };
       }
