@@ -151,6 +151,12 @@ import {
   ChromeBrowserAgent,
   registerChromeRoutes,
 } from './server/chromeBrowserAgent.ts';
+import {
+  HarnessSuite104,
+  registerHarnessRoutes,
+} from './server/harnessSuite104.ts';
+
+const harnessSuite = new HarnessSuite104();
 
 const PORT = Number(process.env.PORT || (process.env.SPACE_ID || process.env.SPACE_HOST ? 7860 : 3000));
 const PREFIX = '.';
@@ -1849,6 +1855,7 @@ function pruneRuntimeCaches() {
   }
   pruneExpiredRateLimits();
   clientBotManager.pruneCaches();
+  harnessSuite.pruneCaches();
 }
 
 function enqueuePrivateReply(chatJid: string, task: () => Promise<void>) {
@@ -2058,18 +2065,61 @@ async function sendTrackedMessage(
   sock: WASocket,
   jid: string,
   content: { text: string; mentions?: string[] },
-  options?: { quoted?: WAMessage }
+  options?: { quoted?: WAMessage; bypassHarnessApproval?: boolean }
 ) {
-  const sent = await sock.sendMessage(jid, content, options);
-  const sentId = sent?.key?.id;
-  if (sentId) {
-    botSentMessageIds.add(sentId);
-    if (botSentMessageIds.size > 500) {
-      const first = botSentMessageIds.values().next().value;
-      if (first) botSentMessageIds.delete(first);
-    }
+  const botDigits = extractDigits(sock.user?.id);
+  const botLidDigits = extractDigits((sock.user as { lid?: string } | undefined)?.lid);
+  const targetDigits = extractDigits(jid);
+  const isSelfChat =
+    !isJidGroup(jid) &&
+    Boolean(targetDigits) &&
+    ((Boolean(botDigits) && targetDigits === botDigits) ||
+      (Boolean(botLidDigits) && targetDigits === botLidDigits) ||
+      (Boolean(currentPairingPhone) && targetDigits === extractDigits(currentPairingPhone)));
+
+  const daily = getDailyReplyStats();
+  const audit = harnessSuite.polishAndAuditOutboundReply({
+    jid,
+    rawText: content.text,
+    isSelfChat,
+    dailyCount: daily.count,
+    dailyLimit: daily.limit,
+  });
+
+  if (audit.requiresOwnerApproval && !options?.bypassHarnessApproval && !isSelfChat) {
+    const apr = harnessSuite.enqueueApproval(
+      jid,
+      extractDigits(jid) || jid,
+      audit.text,
+      audit.approvalReason || 'High-stakes reply held for owner approval.'
+    );
+    pushLog(
+      'system',
+      'Harness #089/#101 Guard',
+      `Held outbound reply (${apr.id}) for owner approval: ${apr.reason}`,
+      'blocked'
+    );
+    return undefined;
   }
-  return sent;
+
+  const finalContent = { ...content, text: audit.text };
+  try {
+    const sent = await sock.sendMessage(jid, finalContent, options);
+    const sentId = sent?.key?.id;
+    if (sentId) {
+      botSentMessageIds.add(sentId);
+      if (botSentMessageIds.size > 500) {
+        const first = botSentMessageIds.values().next().value;
+        if (first) botSentMessageIds.delete(first);
+      }
+    }
+    return sent;
+  } catch (err) {
+    if (!isSelfChat) {
+      harnessSuite.enqueueDeadLetter(jid, audit.text, (err as Error).message || 'sendMessage failed');
+    }
+    throw err;
+  }
 }
 
 async function ensureChatMemoryHydrated(
@@ -3203,6 +3253,98 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
     }
   }
 
+  // 0. 104-Harness Inbound Guard & NLP Pre-Inspection (skips self-chat, own echoes, & prefix commands)
+  const isOwnerPrefixCommand = text.startsWith(PREFIX);
+  let inboundAudit: ReturnType<HarnessSuite104['inspectInboundMessage']> | null = null;
+  if (!isSelfChatTarget && !msg.key.fromMe && !isOwnerPrefixCommand) {
+    const mediaKind = unwrappedMsg?.stickerMessage
+      ? 'sticker'
+      : unwrappedMsg?.audioMessage
+        ? 'audio'
+        : unwrappedMsg?.videoMessage
+          ? 'video'
+          : unwrappedMsg?.imageMessage
+            ? 'image'
+            : unwrappedMsg?.documentMessage
+              ? 'document'
+              : unwrappedMsg?.contactMessage
+                ? 'vcard'
+                : unwrappedMsg?.locationMessage
+                  ? 'location'
+                  : 'text';
+    const contextInfo = (unwrappedMsg?.extendedTextMessage?.contextInfo ||
+      unwrappedMsg?.imageMessage?.contextInfo ||
+      unwrappedMsg?.videoMessage?.contextInfo) as { forwardingScore?: number; quotedMessage?: Record<string, unknown> } | undefined;
+    inboundAudit = harnessSuite.inspectInboundMessage({
+      msgId: msg.key.id || '',
+      chatJid: remoteJid,
+      senderJid,
+      senderName: msg.pushName || extractDigits(senderJid) || 'Contact',
+      text,
+      isGroup,
+      isSelfChat: false,
+      isFromMe: false,
+      mediaKind,
+      mediaDurationSec: Number(unwrappedMsg?.audioMessage?.seconds || unwrappedMsg?.videoMessage?.seconds || 0),
+      mediaBytes: Number(unwrappedMsg?.audioMessage?.fileLength || 0),
+      forwardingScore: Number(contextInfo?.forwardingScore || 0),
+      timestampSec: Number(msg.messageTimestamp || 0),
+      vcard: unwrappedMsg?.contactMessage?.vcard || undefined,
+      location: unwrappedMsg?.locationMessage
+        ? {
+            lat: Number(unwrappedMsg.locationMessage.degreesLatitude || 0),
+            lng: Number(unwrappedMsg.locationMessage.degreesLongitude || 0),
+            name: unwrappedMsg.locationMessage.name || undefined,
+          }
+        : null,
+    });
+
+    if (!inboundAudit.allowed) {
+      return;
+    }
+
+    if (inboundAudit.phishingRisk.isSuspicious) {
+      pushLog(
+        'antilink',
+        extractDigits(senderJid) || remoteJid,
+        `Phishing Guard (#081) score=${inboundAudit.phishingRisk.score} (${inboundAudit.phishingRisk.reasons.join(', ')})`,
+        'blocked'
+      );
+    }
+    if (inboundAudit.promptInjectionDetected) {
+      pushLog(
+        'system',
+        extractDigits(senderJid) || remoteJid,
+        'Prompt Injection Guard (#066) flagged adversarial attempt.',
+        'blocked'
+      );
+    }
+    if (inboundAudit.stickerFloodTriggered && isGroup) {
+      try {
+        const metadata = await getCachedGroupMetadata(sock, remoteJid);
+        const botIsAdmin = isParticipantAdmin(metadata, sock.user?.id, (sock.user as { lid?: string } | undefined)?.lid);
+        const senderIsAdmin = isParticipantAdmin(metadata, senderJid, senderAlt);
+        if (botIsAdmin && !senderIsAdmin) {
+          await sock.sendMessage(remoteJid, { delete: msg.key });
+          const strikes = harnessSuite.addGroupStrike(remoteJid, senderJid);
+          pushLog(
+            'antilink',
+            extractDigits(senderJid) || senderJid,
+            `Sticker Flood (#024) deleted in ${metadata.subject || remoteJid} (strike ${strikes})`,
+            'blocked'
+          );
+          return;
+        }
+      } catch (err) {
+        pushLog('antilink', remoteJid, `Sticker flood check failed: ${(err as Error).message}`, 'error');
+      }
+    }
+    if (inboundAudit.isOptedOut && !isGroup) {
+      pushLog('autoreply', extractDigits(senderJid) || remoteJid, 'Contact Opt-Out (#069): auto-reply suppressed.', 'info');
+      return;
+    }
+  }
+
   // 1. Group Anti-Link Protection
   if (isGroup && botConfig.antilinkGroups[remoteJid] === true && text) {
     const isAntiLinkCommand = text.toLowerCase().startsWith(`${PREFIX}antilink`);
@@ -3215,8 +3357,9 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         if (botIsAdmin && !senderIsAdmin) {
           await sock.sendMessage(remoteJid, { delete: msg.key });
           const senderTag = senderJid.split('@')[0];
+          const strikes = harnessSuite.addGroupStrike(remoteJid, senderJid);
           await sendTrackedMessage(sock, remoteJid, {
-            text: `🚫 *Anti-Link Protection*\n@${senderTag}, links are not allowed in this group. Your message has been deleted.`,
+            text: `🚫 *Anti-Link Protection*\n@${senderTag}, links are not allowed in this group. Your message has been deleted. (Strike: ${strikes})`,
             mentions: [senderJid],
           });
           pushLog('antilink', senderTag, `Deleted link in ${metadata.subject || remoteJid}`, 'blocked');
@@ -3535,6 +3678,11 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         'Contact Policy (Off/Mute): skipped Group AI reaction & reply [0 Tokens].',
         'blocked'
       );
+      return;
+    }
+
+    if (harnessSuite.isSafeModeEnabled()) {
+      pushLog('system', `${extractDigits(remoteJid)} · ${senderName}`, 'Safe-Mode (#096) ON: skipped Group AI reply.', 'info');
       return;
     }
 
@@ -3858,6 +4006,28 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
     if (dmContactPolicy?.mode === 'mute_ai') {
       if (text) recordPassiveIncomingTurn(remoteJid, contactName, text, false);
       pushLog('autoreply', contactName, 'Contact Policy (Mute): skipped auto-reply [0 Tokens].', 'blocked');
+      return;
+    }
+
+    if (harnessSuite.isSafeModeEnabled() || inboundAudit?.safeModeActive) {
+      if (text) recordPassiveIncomingTurn(remoteJid, contactName, text, false);
+      pushLog('system', contactName, 'Safe-Mode (#096) ON: message logged passively, auto-reply paused.', 'info');
+      return;
+    }
+
+    if (inboundAudit?.quietHoursActive && inboundAudit.quietHoursReplyText) {
+      const qLast = autoReplyCooldowns.get(remoteJid) || 0;
+      if (Date.now() - qLast > 6 * 60 * 60 * 1000) {
+        autoReplyCooldowns.set(remoteJid, Date.now());
+        await sendTrackedMessage(sock, remoteJid, { text: inboundAudit.quietHoursReplyText }, { quoted: msg });
+      }
+      if (text) recordPassiveIncomingTurn(remoteJid, contactName, text, false);
+      return;
+    }
+
+    if (inboundAudit?.mediaSafetyBlocked || inboundAudit?.promptInjectionDetected) {
+      if (text) recordPassiveIncomingTurn(remoteJid, contactName, inboundAudit.normalizedText || text, false);
+      pushLog('system', contactName, 'Security Guard (#022/#066): blocked unsafe/injection prompt from AI.', 'blocked');
       return;
     }
 
@@ -4261,7 +4431,10 @@ async function startBaileysConnection(phoneNumber?: string): Promise<{ pairingCo
         botStatus = 'disconnected';
         lastBotError = 'Session logged out or expired. Clear session and pair again.';
         fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        pushLog('pairing', 'WhatsApp', 'Session logged out; credentials cleared.', 'error');
+        void adminDeleteDocument('bot_sessions', 'primary');
+        void adminDeleteDocument('bot_sessions', 'keys_backup');
+        void pgDeleteSessionBackup();
+        pushLog('pairing', 'WhatsApp', 'Session logged out; local + cloud/PG backups cleared.', 'error');
         return;
       }
 
@@ -4270,6 +4443,30 @@ async function startBaileysConnection(phoneNumber?: string): Promise<{ pairingCo
         lastBotError = 'Session replaced by another WhatsApp Web login.';
         pushLog('pairing', 'WhatsApp', 'Connection replaced by another client.', 'error');
         return;
+      }
+
+      // Baileys 515 (restartRequired) happens normally right after pairing — reconnect immediately without counting as a failure
+      if (statusCode === DisconnectReason.restartRequired) {
+        botStatus = 'connecting';
+        pushLog('pairing', 'Baileys', 'Stream restart required (515) — reconnecting immediately.', 'info');
+        cancelReconnectTimer();
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (!manualDisconnect && !isShuttingDown) {
+            startBaileysConnection(currentPairingPhone || undefined).catch((err) => {
+              lastBotError = (err as Error).message;
+              botStatus = 'disconnected';
+            });
+          }
+        }, 500);
+        return;
+      }
+
+      const encClass = harnessSuite.classifyEncryptionError(
+        `${statusCode || ''} ${errObj?.message || ''}`
+      );
+      if (encClass.category === 'bad_mac_signal_drift') {
+        pushLog('system', 'Harness #088', `${encClass.category}: ${encClass.recoveryHint}`, 'info');
       }
 
       reconnectAttempts += 1;
@@ -4377,6 +4574,17 @@ async function startBaileysConnection(phoneNumber?: string): Promise<{ pairingCo
   sock.ev.on('group-participants.update', async (ev) => {
     if (currentSocket !== sock || isShuttingDown || !ev?.id) return;
     groupMetadataCache.delete(ev.id);
+    if (ev.action === 'add' && Array.isArray(ev.participants)) {
+      const raid = harnessSuite.recordGroupJoinEvent(ev.id, ev.participants.length);
+      if (raid.isRaid) {
+        pushLog(
+          'antilink',
+          extractDigits(ev.id) || ev.id,
+          `Anti-Raid Guard (#085): ${raid.recentJoins} joins within 60s detected!`,
+          'blocked'
+        );
+      }
+    }
     if (Array.isArray(ev.participants)) {
       for (const p of ev.participants as Array<
         GroupParticipant & { lid?: string; phoneNumber?: string; notify?: string; name?: string }
@@ -4396,6 +4604,61 @@ async function startBaileysConnection(phoneNumber?: string): Promise<{ pairingCo
           name: (p.notify || p.name || '').trim(),
           isAdmin: p.admin === 'admin' || p.admin === 'superadmin',
         });
+      }
+    }
+  });
+
+  // #055 Incoming Call Auto-Handler
+  sock.ev.on('call', async (calls) => {
+    if (currentSocket !== sock || isShuttingDown || !Array.isArray(calls)) return;
+    for (const c of calls) {
+      if (c.status !== 'offer' || !c.from) continue;
+      const decision = harnessSuite.recordIncomingCall(c.from, Boolean(c.isVideo));
+      pushLog(
+        'system',
+        extractDigits(c.from) || c.from,
+        `Incoming ${c.isVideo ? 'video' : 'voice'} call (#055): ${decision.shouldAutoReply ? 'auto-reply queued' : 'logged only'}.`,
+        'info'
+      );
+      if (decision.shouldAutoReply && !isJidGroup(c.from)) {
+        try {
+          await sendTrackedMessage(sock, c.from, { text: decision.replyText }, { bypassHarnessApproval: true });
+        } catch {
+          // ignore send errors on call busy notice
+        }
+      }
+    }
+  });
+
+  // #051 Edited Message Diff Handler + #052 Revoked Message Cleaner
+  sock.ev.on('messages.update', (updates) => {
+    if (currentSocket !== sock || isShuttingDown || !Array.isArray(updates)) return;
+    for (const upd of updates) {
+      const msgId = upd.key?.id;
+      const chatJid = upd.key?.remoteJid;
+      if (!msgId || !chatJid) continue;
+      const editedText =
+        upd.update?.message?.editedMessage?.message?.conversation ||
+        upd.update?.message?.editedMessage?.message?.extendedTextMessage?.text ||
+        '';
+      if (editedText) {
+        harnessSuite.recordEditedMessage(msgId, chatJid, editedText);
+      }
+      const protoType = upd.update?.message?.protocolMessage?.type;
+      if (protoType === 0 || upd.update?.messageStubType === 1) {
+        harnessSuite.recordRevokedMessage(msgId, chatJid);
+      }
+    }
+  });
+
+  // #054 Reaction Event Interpreter
+  sock.ev.on('messages.reaction', (reactions) => {
+    if (currentSocket !== sock || isShuttingDown || !Array.isArray(reactions)) return;
+    for (const r of reactions) {
+      const emoji = r.reaction?.text || '';
+      const chatJid = r.key?.remoteJid || '';
+      if (emoji && chatJid) {
+        pushLog('autoreply', extractDigits(chatJid) || chatJid, `Reaction received (#054): ${emoji}`, 'info');
       }
     }
   });
@@ -5183,6 +5446,14 @@ async function bootstrap() {
   selfHealingWatchdog.start();
 
   registerAutonomousAgentRoutes(app, autonomousAgentEngine, () => selfHealingWatchdog);
+  registerHarnessRoutes(app, harnessSuite, {
+    sendText: async (jid: string, text: string) => {
+      if (!currentSocket || botStatus !== 'connected') return false;
+      await sendTrackedMessage(currentSocket, jid, { text }, { bypassHarnessApproval: true });
+      return true;
+    },
+    pushLog,
+  });
 
   const telegramBotController = new TelegramBotController({
     geminiPool,
@@ -7339,6 +7610,7 @@ async function bootstrap() {
       clientBots: clientBotManager.getSummaryCounts(),
       watchdog: selfHealingWatchdog ? selfHealingWatchdog.getStatus() : null,
       mobileOffload: mobileOffloadQueue.getStatusSnapshot(),
+      harnesses: harnessSuite.getCompactHealthSummary(),
       selfPing: {
         enabled: selfPingEnabled,
         intervalMs: SELF_PING_INTERVAL_MS,
@@ -7380,6 +7652,18 @@ async function bootstrap() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[WaNexus] Control Plane & Bot Studio running on http://0.0.0.0:${PORT}`);
+
+    // #104 Automated Boot Smoke & Integrity Audit
+    const bootAudit = harnessSuite.runSmokeIntegrityCheck();
+    console.log(
+      `[HarnessSuite104] Boot audit: ${bootAudit.ok ? 'OK' : 'ISSUES'} (${bootAudit.uniqueIds}/${bootAudit.total} harnesses, ${bootAudit.phasesCovered} phases, gaps=${bootAudit.missingNumbers.length})`
+    );
+    pushLog(
+      'system',
+      'Harness #104 Boot Audit',
+      `Verified ${bootAudit.uniqueIds}/${bootAudit.total} harnesses (${bootAudit.phasesCovered} phases, gaps=${bootAudit.missingNumbers.length}).`,
+      bootAudit.ok ? 'success' : 'error'
+    );
 
     // Start 4-minute Forever Keep-Alive Self-Ping so Render / Cloud instance stays awake 24/7
     if (selfPingEnabled) {
@@ -7449,6 +7733,7 @@ async function bootstrap() {
     }
 
     clientBotManager.shutdown();
+    harnessSuite.persistNow();
     void pgClosePool();
     httpServer.close(() => process.exit(0));
     const forceExit = setTimeout(() => process.exit(0), 3000);

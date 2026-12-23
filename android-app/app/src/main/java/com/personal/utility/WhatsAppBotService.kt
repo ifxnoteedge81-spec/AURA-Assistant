@@ -214,6 +214,9 @@ class WhatsAppBotService : Service() {
     override fun onCreate() {
         super.onCreate()
         store = BotConfigStore(this)
+        HarnessSuite104.init(this)
+        val bootAudit = HarnessSuite104.runSmokeIntegrityCheck()
+        appendLog("Harness #104 Boot Audit: ${if (bootAudit.ok) "OK" else "ISSUES"} (${bootAudit.uniqueIds}/${bootAudit.total}, ${bootAudit.phasesCovered} phases, gaps=${bootAudit.missingNumbers.size})")
         audioKeepAlive = KeepAliveAudioEngine(this)
         try {
             Wabridge.setMediaCacheDir(File(filesDir, "wa_voice_cache").absolutePath)
@@ -1410,6 +1413,43 @@ class WhatsAppBotService : Service() {
         val strictAdmin = if (isGroup) store.isStrictAdminForGroup(chatJid, settings) else false
         val skipAdminMod = senderIsAdmin && !strictAdmin
 
+        // 2b. 104-Harness Inbound Guard & Pre-Inspection (non-self, non-channel, non-story)
+        val inboundHarness = if (!isFromMe && !rawText.trim().startsWith(".")) {
+            HarnessSuite104.inspectInbound(
+                msgId = msgId,
+                chatJid = chatJid,
+                senderJid = rawSenderJid,
+                senderName = senderName,
+                text = rawText,
+                isGroup = isGroup,
+                isSelfChat = false,
+                isFromMe = false,
+                mediaKind = mediaKind,
+                timestampMs = receivedAtMs
+            )
+        } else null
+        if (inboundHarness != null) {
+            if (!inboundHarness.allowed) return
+            if (inboundHarness.phishingSuspicious) {
+                appendLog("Phishing Guard (#081) in ${if (isGroup) groupName else senderName}: score=${inboundHarness.phishingScore} (${inboundHarness.phishingReasons.joinToString(",")})")
+            }
+            if (inboundHarness.promptInjectionDetected) {
+                appendLog("Prompt Injection Guard (#066) blocked suspicious prompt from $senderName.")
+            }
+            if (inboundHarness.stickerFloodTriggered && isGroup && !skipAdminMod && botIsAdmin) {
+                try {
+                    Wabridge.deleteMessage(chatJid, rawSenderJid, msgId)
+                    val warnCnt = store.incrementGroupWarning(chatJid, senderWarnKey)
+                    appendLog("Sticker Flood (#024) deleted from $senderName in $groupName (warn $warnCnt)")
+                    return
+                } catch (_: Exception) {}
+            }
+            if (!isGroup && inboundHarness.isOptedOut) {
+                appendLog("Opt-Out (#069): auto-reply suppressed for $senderName.")
+                return
+            }
+        }
+
         // 3. Group Anti-Link Protection (delete / warn / kick)
         if (isGroup && linkInspectText.isNotBlank() && !rawText.trim().startsWith(".")) {
             val linkMode = store.getGroupAntilinkMode(chatJid, settings)
@@ -1655,6 +1695,11 @@ class WhatsAppBotService : Service() {
                 archiveIncomingIfNeeded("$senderName: $effectiveText")
                 return
             }
+            if (HarnessSuite104.isSafeModeEnabled()) {
+                archiveIncomingIfNeeded("$senderName: $effectiveText")
+                appendLog("Safe-Mode (#096) ON: Group AI reply paused for $groupName.")
+                return
+            }
             val focusRule = store.getGroupFocusRule(chatJid)
             val senderMatchesFocus = if (focusRule != null) {
                 val tk = focusRule.targetKey.lowercase()
@@ -1765,6 +1810,25 @@ class WhatsAppBotService : Service() {
         // 6. Private DM AI-Only Auto-Reply (Bot reads & archives; only real AI API may send reply)
         if (!settings.autoReplyEnabled) {
             archiveIncomingIfNeeded(effectiveText)
+            return
+        }
+        if (HarnessSuite104.isSafeModeEnabled()) {
+            archiveIncomingIfNeeded(effectiveText)
+            appendLog("Safe-Mode (#096) ON: DM auto-reply paused for $senderName.")
+            return
+        }
+        if (inboundHarness?.quietHoursActive == true && inboundHarness.quietHoursReplyText.isNotBlank()) {
+            val qLast = dmCooldowns["__quiet__$memoryJid"] ?: 0L
+            if (System.currentTimeMillis() - qLast > 6 * 60 * 60_000L) {
+                dmCooldowns["__quiet__$memoryJid"] = System.currentTimeMillis()
+                sendHumanizedText(chatJid, rawSenderJid, msgId, inboundHarness.quietHoursReplyText, msgId, rawSenderJid, rawText, settings, markReadFirst = false, useHumanDelay = false)
+            }
+            archiveIncomingIfNeeded(effectiveText)
+            return
+        }
+        if (inboundHarness?.mediaSafetyBlocked == true || inboundHarness?.promptInjectionDetected == true) {
+            archiveIncomingIfNeeded(inboundHarness.normalizedText.ifBlank { effectiveText })
+            appendLog("Security Guard (#022/#066): skipped AI reply for unsafe/injection DM from $senderName.")
             return
         }
 
@@ -2675,7 +2739,22 @@ class WhatsAppBotService : Service() {
         markReadFirst: Boolean = true,
         useHumanDelay: Boolean = true
     ) {
-        val cleanMessages = messages.map { it.trim() }.filter { it.isNotBlank() }
+        val isSelfTarget = !chatJid.endsWith("@g.us") && !useHumanDelay && !markReadFirst
+        val cleanMessages = messages.mapNotNull { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isBlank()) return@mapNotNull null
+            val qc = HarnessSuite104.polishOutboundReply(
+                rawText = trimmed,
+                isSelfChat = isSelfTarget,
+                dailyCount = store.getDailyReplyCount(),
+                dailyLimit = settings.dailyLimit
+            )
+            if (qc.fakePromiseFlagged && !isSelfTarget) {
+                appendLog("Fake-Promise Guard (#089) flagged outbound draft for $chatJid (score=${qc.qualityScore})")
+                return@mapNotNull null
+            }
+            qc.text.takeIf { it.isNotBlank() }
+        }
         if (cleanMessages.isEmpty()) return
 
         val applyDelay = useHumanDelay && settings.humanTypingEnabled
@@ -2721,7 +2800,10 @@ class WhatsAppBotService : Service() {
                 Wabridge.sendText(chatJid, bubble, qId, qSender, qTxt, "")
             }
         } catch (e: Exception) {
-            appendLog("Send failed: ${e.message}")
+            cleanMessages.forEach { msgTxt ->
+                HarnessSuite104.enqueueDeadLetter(chatJid, msgTxt, e.message ?: "sendText failed")
+            }
+            appendLog("Send failed (saved to DLQ #092): ${e.message}")
         } finally {
             if (applyDelay) {
                 try { Wabridge.sendPresence(chatJid, false) } catch (_: Exception) {}

@@ -1308,6 +1308,38 @@ object SelfChatCopilot {
             }
         }
 
+        // Instant 104-Harness Control & Audit Shortcuts (zero-token, local)
+        when {
+            Regex("""^(?:harness|harnesses|হারনেস|104\s*audit|audit\s*104)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                context?.let { HarnessSuite104.init(it) }
+                return HarnessSuite104.buildExecutiveDigest()
+            }
+            Regex("""^(?:digest|ডাইজেস্ট|daily\s*digest)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                context?.let { HarnessSuite104.init(it) }
+                return HarnessSuite104.buildExecutiveDigest()
+            }
+            Regex("""^(?:safe\s*mode|safemode|সেফ\s*মোড)\s*(?:on|enable|অন|চালু)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                context?.let { HarnessSuite104.init(it) }
+                HarnessSuite104.setSafeMode(true)
+                return "🛑 *Safe-Mode (#096) ON!* এখন সব অটো-রিপ্লাই পজ থাকবে; নীরব রিডিং ও সেলফ-চ্যাট কমান্ড সচল থাকবে।"
+            }
+            Regex("""^(?:safe\s*mode|safemode|সেফ\s*মোড)\s*(?:off|disable|অফ|বন্ধ)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                context?.let { HarnessSuite104.init(it) }
+                HarnessSuite104.setSafeMode(false)
+                return "✅ *Safe-Mode (#096) OFF!* অটো-রিপ্লাই ও AI ইঞ্জিন আবার সচল হয়েছে।"
+            }
+            Regex("""^(?:quiet\s*hours|quiethours|কোয়ায়েট\s*আওয়ার্স)\s*(?:on|enable|অন|চালু)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                context?.let { HarnessSuite104.init(it) }
+                HarnessSuite104.setQuietHours(true)
+                return "🌙 *Quiet Hours (#102) ON!* (ঢাকা সময় 01:00–07:00 অটো বিশ্রাম মোড)।"
+            }
+            Regex("""^(?:quiet\s*hours|quiethours|কোয়ায়েট\s*আওয়ার্স)\s*(?:off|disable|অফ|বন্ধ)$""", RegexOption.IGNORE_CASE).matches(lower) -> {
+                context?.let { HarnessSuite104.init(it) }
+                HarnessSuite104.setQuietHours(false)
+                return "☀️ *Quiet Hours (#102) OFF!*"
+            }
+        }
+
         // Strict dot-prefixed explicit Bot shortcuts (only when owner intentionally starts with '.')
         if (hasDotPrefix && Regex("""^(?:antilink|antisticker|antibad|kick|add|mute|unmute|lock|unlock|grouprule)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
             runBotOfflineRulesSection(cleanText, lower, store, groupSummaries, groups, contextChatJid, contextGroupName, onSettingsChanged)?.let { return it }
