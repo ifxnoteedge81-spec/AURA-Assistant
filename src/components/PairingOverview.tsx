@@ -1,16 +1,24 @@
 import { useEffect, useState } from 'react';
 import {
+  Activity,
+  Brain,
   Check,
+  CheckCircle2,
   Copy,
+  Database,
   KeyRound,
   LogOut,
+  Mic,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Sparkles,
   Trash2,
+  XCircle,
 } from 'lucide-react';
-import type { BotStatusResponse } from '../types';
+import { authFetch } from '../lib/api';
+import type { AiProvidersTestResponse, BotConfig, BotStatusResponse } from '../types';
 
 interface PairingOverviewProps {
   botState: BotStatusResponse;
@@ -19,6 +27,7 @@ interface PairingOverviewProps {
   onDisconnect: () => Promise<void>;
   onResetSession: () => Promise<void>;
   onToggleAutoreply: (enabled: boolean) => Promise<void>;
+  onUpdateConfig: (patch: Partial<BotConfig>) => Promise<void>;
   onNavigate: (section: 'simulator' | 'rules' | 'source') => void;
 }
 
@@ -29,20 +38,31 @@ export function PairingOverview({
   onDisconnect,
   onResetSession,
   onToggleAutoreply,
+  onUpdateConfig,
   onNavigate,
 }: PairingOverviewProps) {
   const [phoneInput, setPhoneInput] = useState(botState.pairingPhone || '');
   const [isPairing, setIsPairing] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [testingProviders, setTestingProviders] = useState(false);
+  const [providerTestResult, setProviderTestResult] = useState<AiProvidersTestResponse | null>(null);
+  const [providerTestError, setProviderTestError] = useState<string | null>(null);
+  const [busySwitch, setBusySwitch] = useState<string | null>(null);
 
   useEffect(() => {
     if (!phoneInput && botState.pairingPhone) {
       setPhoneInput(botState.pairingPhone);
     }
-  }, [botState.pairingPhone]);
+  }, [botState.pairingPhone, phoneInput]);
 
   const activeGroupCount = Object.values(botState.config.antilinkGroups).filter(Boolean).length;
+  const activeProvidersCount = [
+    botState.geminiConfigured,
+    Boolean(botState.groqConfigured),
+    Boolean(botState.openRouterConfigured),
+    Boolean(botState.huggingFaceConfigured),
+  ].filter(Boolean).length;
 
   async function handlePairSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -64,12 +84,48 @@ export function PairingOverview({
     setTimeout(() => setCopiedCode(false), 1800);
   }
 
+  async function handleTestProvidersLive() {
+    setTestingProviders(true);
+    setProviderTestError(null);
+    try {
+      const res = await authFetch('/api/ai/test-providers', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Provider live test failed.');
+      }
+      setProviderTestResult(data as AiProvidersTestResponse);
+      await onRefresh();
+    } catch (err) {
+      setProviderTestError((err as Error).message || 'Could not test AI providers.');
+    } finally {
+      setTestingProviders(false);
+    }
+  }
+
+  async function handleQuickToggle(key: string, patch: Partial<BotConfig>) {
+    setBusySwitch(key);
+    setPairError(null);
+    try {
+      await onUpdateConfig(patch);
+    } catch (err) {
+      setPairError((err as Error).message || 'Could not update setting.');
+    } finally {
+      setBusySwitch(null);
+    }
+  }
+
   const statusMeta = {
     disconnected: { label: 'Disconnected', tone: 'text-slate-700' },
     connecting: { label: 'Connecting to WhatsApp', tone: 'text-amber-700' },
     awaiting_pairing: { label: 'Awaiting 8-Digit Pairing', tone: 'text-amber-700' },
     connected: { label: 'Connected & Online', tone: 'text-emerald-700' },
   }[botState.status];
+
+  const botGuardOn = botState.config.botGuardEnabled !== false;
+  const silentModOn = botState.config.botModerationReplyEnabled === false;
+  const staticReplyOn = botState.config.botStaticFallbackEnabled !== false;
+  const aiBrainOn = botState.config.aiAssistantEnabled;
+  const callReplyOn = botState.config.callAutoReplyEnabled !== false;
 
   return (
     <div className="space-y-8">
@@ -86,28 +142,43 @@ export function PairingOverview({
         </div>
 
         <div className="p-5">
-          <div className="text-xs font-medium text-slate-500">Dual-AI Engine</div>
+          <div className="text-xs font-medium text-slate-500">4-Provider Multi-AI Pool</div>
           <div className="mt-1.5 text-lg font-semibold text-slate-900">
-            {botState.geminiConfigured && botState.openRouterConfigured
-              ? 'Ready (Dual-AI)'
-              : botState.geminiConfigured || botState.openRouterConfigured
-                ? 'Ready'
-                : 'API Key Missing'}
+            {activeProvidersCount > 0 ? `${activeProvidersCount}/4 Providers Active` : 'API Key Missing'}
           </div>
           <div className="mt-1 text-xs text-slate-500 font-mono truncate">
-            {botState.openRouterConfigured
-              ? 'Gemini 5-Key + OpenRouter Reader'
-              : '.ai · .gemini (gemini-4-hydrogen)'}
+            {[
+              botState.geminiConfigured ? 'Gemini' : null,
+              botState.groqConfigured ? 'Groq' : null,
+              botState.openRouterConfigured ? 'OpenRouter' : null,
+              botState.huggingFaceConfigured ? 'HuggingFace' : null,
+            ]
+              .filter(Boolean)
+              .join(' · ') || 'Configure Render Secrets'}
           </div>
         </div>
 
         <div className="p-5">
-          <div className="text-xs font-medium text-slate-500">Group Anti-Link</div>
-          <div className="mt-1.5 text-lg font-semibold text-slate-900 tabular-nums">
-            {activeGroupCount} {activeGroupCount === 1 ? 'Group' : 'Groups'} Protected
+          <div className="text-xs font-medium text-slate-500">Bot Guard Machine</div>
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <span className={`text-lg font-semibold tabular-nums ${botGuardOn ? 'text-emerald-700' : 'text-slate-600'}`}>
+              {botGuardOn ? `${activeGroupCount} Groups` : 'Guard OFF'}
+            </span>
+            <button
+              type="button"
+              disabled={busySwitch === 'botGuard'}
+              onClick={() => void handleQuickToggle('botGuard', { botGuardEnabled: !botGuardOn })}
+              className={`px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                botGuardOn
+                  ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {botGuardOn ? 'Guard ON' : 'Guard OFF'}
+            </button>
           </div>
           <div className="mt-1 text-xs text-slate-500 font-mono">
-            .antilink delete on
+            {silentModOn ? 'Silent Delete (No Chat Warning)' : 'Anti-Link / Sticker / BadWord'}
           </div>
         </div>
 
@@ -137,10 +208,125 @@ export function PairingOverview({
             </button>
           </div>
           <div className="mt-1 text-xs text-slate-500 font-mono">
-            .autoreply on / off
+            {aiBrainOn ? 'AI Brain ON' : 'AI OFF'} ·{' '}
+            {botState.config.dmCooldownAuto !== false
+              ? 'Cooldown: Auto (1s-120s)'
+              : `Cooldown: ${Math.round((botState.config.cooldownMs || 0) / 1000)}s`}{' '}
+            · {staticReplyOn ? 'Bot Reply ON' : 'Bot Reply OFF'}
           </div>
         </div>
       </div>
+
+      {/* Independent Bot Machine vs Auto-Reply Quick Control Bar */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-600" />
+              Separate Machine Controls: Bot Guard vs Auto-Reply vs AI Brain
+            </h2>
+            <p className="text-xs text-slate-600 mt-0.5">
+              অ্যান্টি-লিঙ্ক, অ্যান্টি-স্টিকার ও গ্রুপ গার্ড চালু রেখেই চাইলে সব বট রিপ্লাই আলাদা করে বন্ধ রাখতে পারবেন—কোনো ফিচার মুছে যাবে না।
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('rules')}
+            className="text-xs font-medium text-emerald-700 hover:text-emerald-800 cursor-pointer"
+          >
+            Open Full Rules &rarr;
+          </button>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+          <div className="p-3 rounded-lg border border-slate-200 bg-slate-50 flex flex-col justify-between gap-2.5">
+            <div>
+              <div className="font-semibold text-slate-900">1. Bot Guard Machine</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Anti-Link, Sticker &amp; BadWord delete</div>
+            </div>
+            <button
+              type="button"
+              disabled={busySwitch === 'g'}
+              onClick={() => void handleQuickToggle('g', { botGuardEnabled: !botGuardOn })}
+              className={`w-full py-1.5 rounded-md font-semibold border cursor-pointer ${
+                botGuardOn ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-700 border-slate-300'
+              }`}
+            >
+              {botGuardOn ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          <div className="p-3 rounded-lg border border-slate-200 bg-slate-50 flex flex-col justify-between gap-2.5">
+            <div>
+              <div className="font-semibold text-slate-900">2. Guard Chat Warning</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {silentModOn ? 'Silent Delete (No Reply)' : 'Posts warning after delete'}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busySwitch === 'mr'}
+              onClick={() => void handleQuickToggle('mr', { botModerationReplyEnabled: silentModOn })}
+              className={`w-full py-1.5 rounded-md font-semibold border cursor-pointer ${
+                !silentModOn ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-amber-600 text-white border-amber-600'
+              }`}
+            >
+              {!silentModOn ? 'Warning ON' : 'Silent Delete'}
+            </button>
+          </div>
+
+          <div className="p-3 rounded-lg border border-slate-200 bg-slate-50 flex flex-col justify-between gap-2.5">
+            <div>
+              <div className="font-semibold text-slate-900">3. Static/Offline Bot Reply</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Template reply when AI is OFF/down</div>
+            </div>
+            <button
+              type="button"
+              disabled={busySwitch === 'sr'}
+              onClick={() => void handleQuickToggle('sr', { botStaticFallbackEnabled: !staticReplyOn })}
+              className={`w-full py-1.5 rounded-md font-semibold border cursor-pointer ${
+                staticReplyOn ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-700 border-slate-300'
+              }`}
+            >
+              {staticReplyOn ? 'ON' : 'OFF (Silent)'}
+            </button>
+          </div>
+
+          <div className="p-3 rounded-lg border border-slate-200 bg-slate-50 flex flex-col justify-between gap-2.5">
+            <div>
+              <div className="font-semibold text-slate-900">4. AI Smart Brain</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Gemini / Groq / OpenRouter / HF</div>
+            </div>
+            <button
+              type="button"
+              disabled={busySwitch === 'ai'}
+              onClick={() => void handleQuickToggle('ai', { aiAssistantEnabled: !aiBrainOn })}
+              className={`w-full py-1.5 rounded-md font-semibold border cursor-pointer ${
+                aiBrainOn ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-700 border-slate-300'
+              }`}
+            >
+              {aiBrainOn ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          <div className="p-3 rounded-lg border border-slate-200 bg-slate-50 flex flex-col justify-between gap-2.5">
+            <div>
+              <div className="font-semibold text-slate-900">5. Call Auto-Reply</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Busy SMS on incoming WA call</div>
+            </div>
+            <button
+              type="button"
+              disabled={busySwitch === 'cr'}
+              onClick={() => void handleQuickToggle('cr', { callAutoReplyEnabled: !callReplyOn })}
+              className={`w-full py-1.5 rounded-md font-semibold border cursor-pointer ${
+                callReplyOn ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-700 border-slate-300'
+              }`}
+            >
+              {callReplyOn ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+      </section>
 
       {/* Main Split: Pairing Code Workbench + Capabilities Overview */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
@@ -256,78 +442,95 @@ export function PairingOverview({
           </div>
         </section>
 
-        {/* Feature Summary & Quick Actions */}
+        {/* Feature Summary & Latest Runtime Upgrades */}
         <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
-              Core Bot Modules
+              Upgraded Runtime Stack
             </h2>
             <p className="mt-1 text-sm text-slate-600">
-              Prefix <span className="font-mono font-semibold text-slate-900">.</span> triggers commands across groups and private chats.
+              Live modules active across Baileys, Cognitive Memory, Voice Whisper &amp; Storage.
             </p>
 
-            <div className="mt-5 divide-y divide-slate-200">
-              <div className="py-3.5 flex items-start justify-between gap-4">
-                <div>
-                  <div className="text-sm font-medium text-slate-900 flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-emerald-600 shrink-0" />
-                    Gemini AI Chat
+            <div className="mt-4 divide-y divide-slate-200 text-xs">
+              <div className="py-3 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Mic className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-medium text-slate-900">Groq Whisper Voice Notes</div>
+                    <div className="text-slate-500">
+                      {botState.antiBanGuards?.whisperVoice.available
+                        ? `Active (${botState.antiBanGuards.whisperVoice.model}) · ${botState.antiBanGuards.whisperVoice.transcriptionsCount} transcribed`
+                        : 'Add GROQ_API_KEY in Render Secrets'}
+                    </div>
                   </div>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    <span className="font-mono text-slate-800">.ai &lt;query&gt;</span> or <span className="font-mono text-slate-800">.gemini &lt;query&gt;</span> via <span className="font-mono">@google/genai</span>.
-                  </p>
+                </div>
+                <span className={`font-mono font-semibold ${botState.antiBanGuards?.whisperVoice.available ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  {botState.antiBanGuards?.whisperVoice.available ? 'READY' : 'OFF'}
+                </span>
+              </div>
+
+              <div className="py-3 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Brain className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-medium text-slate-900">4-Layer Cognitive &amp; Style Brain</div>
+                    <div className="text-slate-500">
+                      {botState.cognitiveMemory
+                        ? `${botState.cognitiveMemory.activeFacts} facts · ${botState.cognitiveMemory.openEpisodes} open episodes`
+                        : 'Episodic + Bi-Temporal Facts'}{' '}
+                      {botState.adaptiveLearning ? `· ${botState.adaptiveLearning.avgConfidence}% conf` : ''}
+                    </div>
+                  </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => onNavigate('simulator')}
-                  className="text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  Test AI
+                  Simulate
                 </button>
               </div>
 
-              <div className="py-3.5 flex items-start justify-between gap-4">
-                <div>
-                  <div className="text-sm font-medium text-slate-900 flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                    Group Anti-Link Shield
+              <div className="py-3 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-medium text-slate-900">Anti-Ban Pacing &amp; Rate Guards</div>
+                    <div className="text-slate-500">
+                      {botState.antiBanGuards
+                        ? `${botState.antiBanGuards.rateLimiter.globalCount60s}/${botState.antiBanGuards.rateLimiter.globalMax60s} min · ${botState.antiBanGuards.similarityGuard.variationsApplied} deduped`
+                        : 'Gaussian Jitter + Similarity Guard'}
+                    </div>
                   </div>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    <span className="font-mono text-slate-800">.antilink delete on</span> instantly deletes links when bot is group admin.
-                  </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => onNavigate('rules')}
-                  className="text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  Configure
+                  Rules
                 </button>
               </div>
 
-              <div className="py-3.5 flex items-start justify-between gap-4">
-                <div>
-                  <div className="text-sm font-medium text-slate-900">
-                    Bengali Private Inbox Assistant
+              <div className="py-3 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Database className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-medium text-slate-900">PostgreSQL + Firestore Sync</div>
+                    <div className="text-slate-500">
+                      PG: {botState.postgres?.connected ? 'Connected' : botState.postgres?.configured ? 'Configured' : 'Local JSON'} · FS: {botState.firestoreAdminMode || 'client'}
+                    </div>
                   </div>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    <span className="font-mono text-slate-800">.autoreply on</span> replies politely in Bengali to private DMs only.
-                  </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('rules')}
-                  className="text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  Inspect
-                </button>
+                <span className="font-mono text-slate-700">{botState.memoryCount ?? 0} chats</span>
               </div>
             </div>
           </div>
 
-          <div className="mt-5 pt-5 border-t border-slate-200 flex items-center justify-between gap-3">
+          <div className="mt-5 pt-4 border-t border-slate-200 flex items-center justify-between gap-3">
             <span className="text-xs text-slate-500">
-              Ready for Render Web Service deployment
+              Render Persistent Cloud Stack
             </span>
             <button
               type="button"
@@ -340,30 +543,91 @@ export function PairingOverview({
         </section>
       </div>
 
-      {/* Live AI Token & Remaining Capacity Monitor (100% Real API Telemetry) */}
+      {/* Live 4-Provider AI Pool, Health Verification & Token Monitor */}
       {botState.tokenTelemetry && (
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">
-                Live AI Token &amp; Remaining Messages Monitor
+              <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-emerald-600" />
+                Live 4-Provider AI Pool &amp; Groq / Hugging Face Verification
               </h2>
               <p className="text-xs text-slate-500">
-                Real measured API tokens (<span className="font-mono">@google/genai</span> + OpenRouter) for{' '}
-                <span className="font-mono">{botState.tokenTelemetry.date}</span> (BD Time) — zero dummy estimates.
+                Real measured tokens &amp; live connection checks across Gemini, Groq LPU, OpenRouter &amp; Hugging Face ({botState.tokenTelemetry.date}).
               </p>
             </div>
-            {botState.tokenTelemetry.lastCall ? (
-              <div className="text-xs font-mono text-slate-600 tabular-nums">
-                Last call: {botState.tokenTelemetry.lastCall.provider} ({botState.tokenTelemetry.lastCall.category}) ·{' '}
-                {botState.tokenTelemetry.lastCall.totalTokens.toLocaleString()} tok
-              </div>
-            ) : (
-              <div className="text-xs font-mono text-slate-500">
-                Awaiting first AI call today
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-3">
+              {botState.tokenTelemetry.lastCall && (
+                <div className="text-xs font-mono text-slate-600 tabular-nums">
+                  Last: {botState.tokenTelemetry.lastCall.provider} ({botState.tokenTelemetry.lastCall.totalTokens.toLocaleString()} tok)
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleTestProvidersLive()}
+                disabled={testingProviders}
+                className="px-3.5 py-2 text-xs font-semibold bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 disabled:opacity-60 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Activity className={`w-3.5 h-3.5 ${testingProviders ? 'animate-pulse' : ''}`} />
+                {testingProviders ? 'Testing 4 Providers...' : 'Test Groq, HF, Gemini & OpenRouter Live'}
+              </button>
+            </div>
           </div>
+
+          {providerTestError && (
+            <div className="px-6 py-3 bg-red-50 border-b border-red-200 text-xs text-red-700">
+              {providerTestError}
+            </div>
+          )}
+
+          {providerTestResult && (
+            <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-800">
+                  Live Provider Verification Results ({new Date(providerTestResult.testedAt).toLocaleTimeString()})
+                </span>
+                <span className="text-[11px] text-slate-500 font-mono">Real API /chat/completions ping</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                {[
+                  providerTestResult.gemini,
+                  providerTestResult.groq,
+                  providerTestResult.openRouter,
+                  providerTestResult.huggingFace,
+                ].map((item) => (
+                  <div
+                    key={item.providerId}
+                    className={`p-3 rounded-lg border ${
+                      item.ok
+                        ? 'bg-emerald-50/60 border-emerald-200'
+                        : item.configuredKeysCount > 0
+                          ? 'bg-red-50 border-red-200'
+                          : 'bg-white border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">{item.displayName}</span>
+                      {item.ok ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      ) : (
+                        <XCircle className={`w-4 h-4 shrink-0 ${item.configuredKeysCount > 0 ? 'text-red-600' : 'text-slate-400'}`} />
+                      )}
+                    </div>
+                    <div className="mt-1 font-mono text-[11px] text-slate-700 truncate">
+                      {item.ok
+                        ? `LIVE OK · ${item.latencyMs}ms · ${item.testedModel}`
+                        : item.error || 'Not configured'}
+                    </div>
+                    {typeof item.discoveredModelsCount === 'number' && item.discoveredModelsCount > 0 && (
+                      <div className="mt-0.5 text-[11px] text-slate-500 font-mono">
+                        {item.discoveredModelsCount} auto models discovered
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 border-b border-slate-200">
             <div className="p-5">
@@ -421,10 +685,11 @@ export function PairingOverview({
             </div>
           </div>
 
-          <div className="px-6 py-4 bg-slate-50/60 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start text-xs">
-            <div className="lg:col-span-7 space-y-2">
-              <div className="font-medium text-slate-700">
-                Gemini Key Slots ({botState.tokenTelemetry.geminiPool.remainingTokensToday.toLocaleString()} est. tokens /{' '}
+          {/* 4 Providers Detailed Status */}
+          <div className="px-6 py-4 bg-slate-50/60 space-y-4 text-xs">
+            <div>
+              <div className="font-medium text-slate-700 mb-2">
+                1. Gemini Key Slots ({botState.tokenTelemetry.geminiPool.remainingTokensToday.toLocaleString()} est. tokens /{' '}
                 {botState.tokenTelemetry.geminiPool.remainingRpdToday.toLocaleString()} RPD left)
               </div>
               {botState.tokenTelemetry.geminiPool.slots.length === 0 ? (
@@ -464,17 +729,52 @@ export function PairingOverview({
               )}
             </div>
 
-            <div className="lg:col-span-5 space-y-2">
-              <div className="font-medium text-slate-700">OpenRouter Failover Reserve</div>
-              <div className="p-3 bg-white border border-slate-200 rounded-lg space-y-1 font-mono text-[11px] text-slate-600 tabular-nums">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {/* Groq Pool Card */}
+              <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-1.5 font-mono text-[11px] text-slate-600 tabular-nums">
+                <div className="flex items-center justify-between font-sans text-xs font-semibold text-slate-900">
+                  <span>2. Groq (Open-Source LPU + Whisper)</span>
+                  <span className={botState.groqConfigured ? 'text-emerald-700' : 'text-amber-700'}>
+                    {botState.groqConfigured ? `${botState.groqStats?.configuredKeysCount ?? 1} Key` : 'Not Set'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>Active Model</span>
+                  <span className="text-slate-900 truncate max-w-[165px]">
+                    {botState.tokenTelemetry.groq?.activeModel || botState.groqStats?.activeModel || '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>Discovered / Today</span>
+                  <span className="text-slate-900">
+                    {botState.tokenTelemetry.groq?.discoveredModelsCount ?? botState.groqStats?.discoveredModelsCount ?? 0} models ·{' '}
+                    {botState.tokenTelemetry.groq?.requestsToday ?? 0} req (
+                    {(botState.tokenTelemetry.groq?.tokensToday ?? 0).toLocaleString()} tok)
+                  </span>
+                </div>
+                {botState.groqStats?.lastError && (
+                  <div className="text-red-600 truncate" title={botState.groqStats.lastError}>
+                    Err: {botState.groqStats.lastError}
+                  </div>
+                )}
+              </div>
+
+              {/* OpenRouter Pool Card */}
+              <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-1.5 font-mono text-[11px] text-slate-600 tabular-nums">
+                <div className="flex items-center justify-between font-sans text-xs font-semibold text-slate-900">
+                  <span>3. OpenRouter Free Reserve</span>
+                  <span className={botState.openRouterConfigured ? 'text-emerald-700' : 'text-amber-700'}>
+                    {botState.openRouterConfigured ? `${botState.tokenTelemetry.openRouter.configuredKeysCount} Key` : 'Not Set'}
+                  </span>
+                </div>
                 <div className="flex justify-between gap-2">
                   <span>Active Free Model</span>
-                  <span className="text-slate-900 truncate max-w-[200px]">
+                  <span className="text-slate-900 truncate max-w-[165px]">
                     {botState.tokenTelemetry.openRouter.activeFreeModel}
                   </span>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <span>Pool / Usage Today</span>
+                  <span>Pool / Today</span>
                   <span className="text-slate-900">
                     {botState.tokenTelemetry.openRouter.discoveredFreeModelsCount} models ·{' '}
                     {botState.tokenTelemetry.openRouter.requestsToday} req (
@@ -483,10 +783,39 @@ export function PairingOverview({
                 </div>
                 {botState.tokenTelemetry.openRouter.keyMeta.limitRemaining !== null && (
                   <div className="flex justify-between gap-2">
-                    <span>OpenRouter Limit Remaining</span>
+                    <span>Limit Remaining</span>
                     <span className="text-emerald-700">
                       ${botState.tokenTelemetry.openRouter.keyMeta.limitRemaining.toFixed(4)}
                     </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Hugging Face Pool Card */}
+              <div className="p-3.5 bg-white border border-slate-200 rounded-lg space-y-1.5 font-mono text-[11px] text-slate-600 tabular-nums">
+                <div className="flex items-center justify-between font-sans text-xs font-semibold text-slate-900">
+                  <span>4. Hugging Face (Router + FLUX)</span>
+                  <span className={botState.huggingFaceConfigured ? 'text-emerald-700' : 'text-amber-700'}>
+                    {botState.huggingFaceConfigured ? `${botState.huggingFaceStats?.configuredKeysCount ?? 1} Token` : 'Not Set'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>Active Model</span>
+                  <span className="text-slate-900 truncate max-w-[165px]">
+                    {botState.tokenTelemetry.huggingFace?.activeModel || botState.huggingFaceStats?.activeModel || '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>Discovered / Today</span>
+                  <span className="text-slate-900">
+                    {botState.tokenTelemetry.huggingFace?.discoveredModelsCount ?? botState.huggingFaceStats?.discoveredModelsCount ?? 0} models ·{' '}
+                    {botState.tokenTelemetry.huggingFace?.requestsToday ?? 0} req (
+                    {(botState.tokenTelemetry.huggingFace?.tokensToday ?? 0).toLocaleString()} tok)
+                  </span>
+                </div>
+                {botState.huggingFaceStats?.lastError && (
+                  <div className="text-red-600 truncate" title={botState.huggingFaceStats.lastError}>
+                    Err: {botState.huggingFaceStats.lastError}
                   </div>
                 )}
               </div>

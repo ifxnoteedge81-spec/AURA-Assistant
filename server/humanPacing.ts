@@ -72,9 +72,143 @@ export function computeBurstDebounceWindowMs(text: string, messageCountInBurst =
   return 1_250;
 }
 
+export type ConversationDepthMode =
+  | 'short_snappy'
+  | 'casual_chat'
+  | 'banter_roast'
+  | 'logical_debate'
+  | 'deep_support';
+
+export interface ConversationPacingDecision {
+  mode: ConversationDepthMode;
+  recommendedCooldownMs: number;
+  recommendedReplyDelayMs: number;
+  promptGuidance: string;
+  reason: string;
+}
+
+/**
+ * Analyzes incoming conversation depth & cadence to compute a human-like
+ * smart auto-cooldown (always clamped 1,000ms .. 120,000ms = 1s .. 2m)
+ * AND matching typing delay + reply depth prompt guidance.
+ */
+export function computeSmartConversationPacing(params: {
+  incomingText: string;
+  isGroup?: boolean;
+  isDirectlyAddressed?: boolean;
+  recentBotRepliesInWindow?: number;
+  isLongEngage?: boolean;
+  jitterRatio?: number;
+}): ConversationPacingDecision {
+  const clean = String(params.incomingText || '').trim();
+  const lower = clean.toLowerCase();
+  const len = clean.length;
+  const wordCount = clean ? clean.split(/\s+/).filter(Boolean).length : 0;
+  const isGroup = Boolean(params.isGroup);
+  const isDirectlyAddressed = Boolean(params.isDirectlyAddressed);
+  const burstLevel = Math.max(0, Math.min(10, Math.round(params.recentBotRepliesInWindow || 0)));
+  const jitter =
+    typeof params.jitterRatio === 'number' ? Math.max(0, Math.min(1, params.jitterRatio)) : sampleGaussianJitter();
+
+  const hasLogicalCues =
+    /(?:কারণ|যুক্তি|প্রমাণ|কেন\s+(?:বল|হলো|হবে|করেছ)|কিভাবে|ব্যাখ্যা|ভুল\s*বল|আসলে\s+কি|ঠিক\s+না|সত্যি\s+কি|তর্ক|হিসাব|সমস্যা|প্রশ্ন|but\s|because|why\s|how\s|actually|logic|proof|explain|wrong|disagree|think\s+about)/iu.test(
+      lower
+    );
+  const hasRoastOrBanterCues =
+    /(?:হাহা+|হিহি|রোস্ট|পচ|মজা|জোক|বাপরে|অস্থির|মামা|দোস্ত|পাগল|ফাজিল|চালাক|ওরে\s*বাবা|haha+|hehe+|lol+|lmao|rofl|bro+|roast|😂|🤣|😜|😏|💀|🔥)/iu.test(
+      lower
+    );
+  const hasSupportOrEmotionalCues =
+    /(?:মন\s*খারাপ|কষ্ট|টেনশন|ভালো\s*নাই|ভালো\s*নেই|বিরক্ত|রাগ|অভিমান|সাহায্য|দরকার|জরুরি|sad|upset|stressed|worried|help\s*me|urgent|sorry|miss\s+you)/iu.test(
+      lower
+    );
+
+  let mode: ConversationDepthMode = 'casual_chat';
+  let minCoolSec = 4;
+  let maxCoolSec = 14;
+  let minDelaySec = 1.5;
+  let maxDelaySec = 4.5;
+  let promptGuidance =
+    'CONVERSATION DEPTH (CASUAL): Reply naturally in 1–2 warm, expressive WhatsApp lines matching their exact language & tone.';
+  let reason = 'casual_flow';
+
+  if (isShortGreetingOrAck(clean) || (wordCount <= 4 && len <= 24 && !hasLogicalCues)) {
+    mode = 'short_snappy';
+    minCoolSec = 1;
+    maxCoolSec = isGroup ? 6 : 4;
+    minDelaySec = 1;
+    maxDelaySec = 2.4;
+    promptGuidance =
+      'CONVERSATION DEPTH (SHORT & SNAPPY): They sent a brief SMS. Keep your reply super short, crisp, and human (1 short sentence or 3–10 words), never write a paragraph.';
+    reason = 'short_sms';
+  } else if (hasLogicalCues || len >= 105 || wordCount >= 18) {
+    mode = 'logical_debate';
+    minCoolSec = isGroup ? 16 : 12;
+    maxCoolSec = isGroup ? 75 : 48;
+    minDelaySec = 3.5;
+    maxDelaySec = 11;
+    promptGuidance =
+      'CONVERSATION DEPTH (LOGICAL & THOUGHTFUL): They are debating, reasoning, or asking a detailed question. Give a sharp, intelligent, logically reasoned human reply (2–4 concise sentences)—defend your point or counter weak logic smoothly without sounding robotic.';
+    reason = 'logical_or_detailed';
+  } else if (hasSupportOrEmotionalCues) {
+    mode = 'deep_support';
+    minCoolSec = 6;
+    maxCoolSec = 22;
+    minDelaySec = 2.5;
+    maxDelaySec = 7.5;
+    promptGuidance =
+      'CONVERSATION DEPTH (EMPATHETIC SUPPORT): They sound emotional, stressed, or urgent. Respond with genuine human warmth, attentive care, and reassuring clarity.';
+    reason = 'emotional_support';
+  } else if (hasRoastOrBanterCues) {
+    mode = 'banter_roast';
+    minCoolSec = isGroup ? 4 : 2;
+    maxCoolSec = isGroup ? 18 : 10;
+    minDelaySec = 1.4;
+    maxDelaySec = 4.2;
+    promptGuidance =
+      'CONVERSATION DEPTH (BANTER & FRIENDLY ROAST): Match their playful, joking energy! Tease or roast sharply yet affectionately like a close witty friend—zero stiff formality.';
+    reason = 'banter_or_roast';
+  }
+
+  // Group cadence / anti-spam stretching: scales up smoothly toward 120s (2 minutes) under rapid chatter
+  if (isGroup && !isDirectlyAddressed && burstLevel > 0) {
+    const stretchFactor = 1 + Math.min(2.2, burstLevel * 0.42);
+    minCoolSec = Math.min(90, Math.round(minCoolSec * stretchFactor));
+    maxCoolSec = Math.min(120, Math.round(maxCoolSec * stretchFactor));
+  } else if (!isGroup && burstLevel >= 3) {
+    const stretchFactor = 1 + Math.min(1.8, (burstLevel - 2) * 0.35);
+    minCoolSec = Math.min(60, Math.round(minCoolSec * stretchFactor));
+    maxCoolSec = Math.min(120, Math.round(maxCoolSec * stretchFactor));
+  }
+
+  if (isGroup && isDirectlyAddressed) {
+    minCoolSec = Math.max(1, Math.min(minCoolSec, 2));
+    maxCoolSec = Math.max(minCoolSec + 2, Math.min(maxCoolSec, 8));
+    minDelaySec = Math.max(1, Math.min(minDelaySec, 1.5));
+    maxDelaySec = Math.max(2, Math.min(maxDelaySec, 4.5));
+  }
+
+  if (params.isLongEngage && !isGroup) {
+    minCoolSec = 1;
+    maxCoolSec = Math.min(maxCoolSec, 9);
+  }
+
+  const coolSec = Math.max(1, Math.min(120, Math.round(minCoolSec + jitter * Math.max(1, maxCoolSec - minCoolSec))));
+  const delaySec = Math.max(1, Math.min(20, Number((minDelaySec + jitter * Math.max(0.5, maxDelaySec - minDelaySec)).toFixed(1))));
+
+  return {
+    mode,
+    recommendedCooldownMs: coolSec * 1_000,
+    recommendedReplyDelayMs: Math.round(delaySec * 1_000),
+    promptGuidance,
+    reason: `${reason}|cool=${coolSec}s|delay=${delaySec}s`,
+  };
+}
+
 /**
  * Computes human-like typing delay BEFORE sending the final reply.
  * - If manualReplyDelayMs > 0 (owner explicitly set a timer), honors that exact delay.
+ * - Else if autoCooldownActive & recommendedAutoDelayMs > 0, applies Smart Auto (1s..20s) minus AI latency.
  * - Else if autoPacingEnabled is true, scales naturally by reply length & elapsed AI time.
  */
 export function computeAdaptiveReplyDelayMs(params: {
@@ -83,10 +217,18 @@ export function computeAdaptiveReplyDelayMs(params: {
   elapsedGenerationMs: number;
   manualReplyDelayMs: number;
   autoPacingEnabled: boolean;
+  autoCooldownActive?: boolean;
+  recommendedAutoDelayMs?: number;
   jitterRatio?: number;
 }): number {
   const manual = Math.max(0, Math.min(120_000, Math.round(params.manualReplyDelayMs || 0)));
   if (manual > 0) return manual;
+
+  if (params.autoCooldownActive && typeof params.recommendedAutoDelayMs === 'number' && params.recommendedAutoDelayMs > 0) {
+    const remainingAuto = params.recommendedAutoDelayMs - Math.max(0, Math.round(params.elapsedGenerationMs || 0));
+    return Math.max(700, Math.min(25_000, remainingAuto));
+  }
+
   if (!params.autoPacingEnabled) return 0;
 
   const replyLen = String(params.replyText || '').trim().length;

@@ -80,6 +80,8 @@ export interface SelfChatDirectoryContact {
   jid: string;
   phone: string;
   name: string;
+  lid?: string;
+  saved?: boolean;
 }
 
 export interface SelfChatKnownGroup {
@@ -99,12 +101,18 @@ export interface SelfChatRecentLog {
 export interface ExtendedSelfChatConfig extends AssistantConfigFields {
   replyDelayMs?: number;
   dmReactionEnabled?: boolean;
+  dmCooldownAuto?: boolean;
+  groupCooldownAuto?: boolean;
   humanAutoPacingEnabled?: boolean;
   burstDebounceEnabled?: boolean;
   styleLearningEnabled?: boolean;
   smartEscalationEnabled?: boolean;
   conditionalVisionEnabled?: boolean;
   cognitiveReflectionEnabled?: boolean;
+  botGuardEnabled?: boolean;
+  botModerationReplyEnabled?: boolean;
+  botStaticFallbackEnabled?: boolean;
+  callAutoReplyEnabled?: boolean;
 }
 
 export interface SelfChatCopilotContext {
@@ -178,6 +186,28 @@ export interface SelfChatCopilotContext {
     providerUsed: string;
     stepsCount: number;
   }>;
+  scanDirectoryNow?: () => Promise<{
+    contactsCount: number;
+    groupsCount: number;
+    lidMappingsCount: number;
+  }>;
+  saveAndStartContact?: (params: {
+    phoneOrQuery: string;
+    name?: string;
+    startLongChat?: boolean;
+    initialMessage?: string;
+    note?: string;
+  }) => Promise<{
+    ok: boolean;
+    name: string;
+    phone: string;
+    jid: string;
+    lid?: string;
+    verifiedOnWa: boolean;
+    sentInitial: boolean;
+    startedLongChat: boolean;
+    message: string;
+  }>;
   aiInvoke?: (params: {
     systemInstruction: string;
     promptContent: string;
@@ -222,33 +252,70 @@ function isGenericLabel(name: string | undefined | null): boolean {
 
 function extractTargetsFromText(
   text: string,
-  directoryContacts: SelfChatDirectoryContact[]
-): Array<{ jid: string; phone: string; name: string }> {
+  directoryContacts: SelfChatDirectoryContact[],
+  knownGroups: SelfChatKnownGroup[] = []
+): Array<{ jid: string; phone: string; name: string; lid?: string }> {
   const seen = new Set<string>();
-  const targets: Array<{ jid: string; phone: string; name: string }> = [];
+  const targets: Array<{ jid: string; phone: string; name: string; lid?: string }> = [];
   const ascii = banglaDigitsToAscii(text);
+  const lower = text.toLowerCase();
 
-  const phoneRegex = /(?:\+?88)?01[3-9]\d{8}|\b8801[3-9]\d{8}\b|\b\d{10,15}\b/g;
-  for (const match of ascii.matchAll(phoneRegex)) {
-    const pn = normalizePhoneForWa(match[0]);
-    if (pn.length < 7) continue;
-    const key = pn.slice(-10);
+  const findDirectoryMatch = (pnDigits: string, rawToken = ''): SelfChatDirectoryContact | undefined => {
+    const pnKey = pnDigits.slice(-10);
+    const tokLower = rawToken.toLowerCase();
+    return directoryContacts.find((c) => {
+      const cPhone = normalizePhoneForWa(c.phone || c.jid);
+      const cLid = (c.lid || '').toLowerCase();
+      const cLidDigits = cLid.split('@')[0].split(':')[0];
+      return (
+        (pnKey.length >= 7 && cPhone.slice(-10) === pnKey) ||
+        (tokLower && (c.jid.toLowerCase() === tokLower || cLid === tokLower || (cLidDigits && cLidDigits === pnDigits)))
+      );
+    });
+  };
+
+  // Match explicit @lid / @s.whatsapp.net JIDs
+  const jidRegex = /\b\d{6,20}@(?:lid|s\.whatsapp\.net)\b/gi;
+  for (const m of ascii.matchAll(jidRegex)) {
+    const rawJid = m[0].toLowerCase();
+    const digits = rawJid.split('@')[0];
+    const existing = findDirectoryMatch(digits, rawJid);
+    const pn = existing ? normalizePhoneForWa(existing.phone || existing.jid) : rawJid.endsWith('@s.whatsapp.net') ? normalizePhoneForWa(digits) : '';
+    const key = pn ? pn.slice(-10) : rawJid;
     if (seen.has(key)) continue;
     seen.add(key);
-    const existing = directoryContacts.find((c) => normalizePhoneForWa(c.phone || c.jid).slice(-10) === key);
     targets.push({
-      jid: existing?.jid || `${pn}@s.whatsapp.net`,
+      jid: existing?.jid || rawJid,
       phone: pn,
-      name: existing?.name && !isGenericLabel(existing.name) ? existing.name : `+${pn}`,
+      lid: existing?.lid || (rawJid.endsWith('@lid') ? rawJid : undefined),
+      name: existing?.name && !isGenericLabel(existing.name) ? existing.name : pn ? `+${pn}` : rawJid,
     });
   }
 
-  const lower = text.toLowerCase();
+  const phoneRegex = /(?:\+?88)?01[3-9]\d{8}|\b8801[3-9]\d{8}\b|\b\d{10,16}\b/g;
+  for (const match of ascii.matchAll(phoneRegex)) {
+    const rawDigits = match[0].replace(/\D/g, '');
+    const pn = normalizePhoneForWa(rawDigits);
+    if (pn.length < 7) continue;
+    const existing = findDirectoryMatch(rawDigits) || findDirectoryMatch(pn);
+    const resolvedPn = existing ? normalizePhoneForWa(existing.phone || existing.jid) || pn : pn;
+    const key = resolvedPn.slice(-10);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({
+      jid: existing?.jid || `${resolvedPn}@s.whatsapp.net`,
+      phone: resolvedPn,
+      lid: existing?.lid,
+      name: existing?.name && !isGenericLabel(existing.name) ? existing.name : `+${resolvedPn}`,
+    });
+  }
+
   const sortedContacts = [...directoryContacts]
     .filter((c) => c.name && !isGenericLabel(c.name) && c.name.trim().length >= 2)
     .sort((a, b) => b.name.length - a.name.length);
   for (const contact of sortedContacts) {
-    if (lower.includes(contact.name.trim().toLowerCase())) {
+    const cName = contact.name.trim().toLowerCase();
+    if (lower.includes(cName)) {
       const pn = normalizePhoneForWa(contact.phone || contact.jid);
       const key = pn ? pn.slice(-10) : contact.jid.toLowerCase();
       if (seen.has(key)) continue;
@@ -256,16 +323,40 @@ function extractTargetsFromText(
       targets.push({
         jid: contact.jid || `${pn}@s.whatsapp.net`,
         phone: pn,
+        lid: contact.lid,
         name: contact.name,
       });
     }
   }
+
+  // Fallback: check known group members if directory missed someone
+  if (targets.length === 0 && knownGroups.length > 0) {
+    for (const grp of knownGroups) {
+      for (const m of grp.members || []) {
+        const mName = (m.name || '').trim().toLowerCase();
+        const mPhone = normalizePhoneForWa(m.phone || m.jid);
+        if ((mName.length >= 2 && lower.includes(mName)) || (mPhone.length >= 8 && ascii.includes(mPhone.slice(-8)))) {
+          const key = mPhone ? mPhone.slice(-10) : m.jid.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          targets.push({
+            jid: m.jid || `${mPhone}@s.whatsapp.net`,
+            phone: mPhone,
+            name: m.name && !isGenericLabel(m.name) ? m.name : `+${mPhone}`,
+          });
+        }
+      }
+    }
+  }
+
   return targets.slice(0, 15);
 }
 
 function findMatchedGroup(text: string, knownGroups: SelfChatKnownGroup[]): SelfChatKnownGroup | undefined {
   const lower = (text || '').trim().toLowerCase();
   if (!lower) return undefined;
+  const byJid = knownGroups.find((g) => g.jid && lower.includes(g.jid.toLowerCase()));
+  if (byJid) return byJid;
   const sorted = [...knownGroups].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
   return (
     sorted.find((g) => g.name && g.name.trim().length >= 2 && lower.includes(g.name.toLowerCase())) ||
@@ -326,6 +417,8 @@ function buildCompactStatusReply(ctx: SelfChatCopilotContext): SelfChatCopilotRe
   const delaySec = Math.round((cfg.replyDelayMs || 0) / 1000);
   const coolSec = Math.round((cfg.cooldownMs || 0) / 1000);
   const grpCoolSec = Math.round((cfg.groupCooldownMs || 6000) / 1000);
+  const dmCoolLabel = cfg.dmCooldownAuto ? 'AUTO (1–120s)' : `${coolSec}s`;
+  const grpCoolLabel = cfg.groupCooldownAuto ? 'AUTO (1–120s)' : `${grpCoolSec}s`;
   const safeMode = ctx.getHarnessSafeMode ? ctx.getHarnessSafeMode() : false;
 
   return {
@@ -336,7 +429,8 @@ function buildCompactStatusReply(ctx: SelfChatCopilotContext): SelfChatCopilotRe
       `• রিপ্লাই ডিলে টাইমার: *${delaySec}s* | অটো হিউম্যান স্পিড: *${cfg.humanAutoPacingEnabled !== false ? 'ON' : 'OFF'}* | বার্স্ট ব্যাচিং: *${cfg.burstDebounceEnabled !== false ? 'ON' : 'OFF'}*`,
       `• স্টাইল লার্নিং: *${cfg.styleLearningEnabled !== false ? 'ON' : 'OFF'}* | স্মার্ট এসকেলেশন: *${cfg.smartEscalationEnabled !== false ? 'ON' : 'OFF'}*`,
       `• কগনিটিভ রিফ্লেকশন: *${cfg.cognitiveReflectionEnabled !== false ? 'ON' : 'OFF'}* | কন্ডিশনাল ভিশন: *${cfg.conditionalVisionEnabled !== false ? 'ON' : 'OFF'}*`,
-      `• কুলডাউন: DM *${coolSec}s* · গ্রুপ *${grpCoolSec}s*`,
+      `• কুলডাউন: DM *${dmCoolLabel}* · গ্রুপ *${grpCoolLabel}*`,
+      `• ডিরেক্টরি: কন্টাক্ট *${ctx.directoryContacts.length}টি* · গ্রুপ *${ctx.knownGroups.length}টি*`,
       `• রিঅ্যাক্ট: DM *${cfg.dmReactionEnabled !== false ? 'ON' : 'OFF'}* · Group *${cfg.groupReactionEnabled !== false ? 'ON' : 'OFF'}* · Story *${cfg.storyAutoReactEnabled !== false ? 'ON' : 'OFF'}*`,
       `• গ্রুপ AI: *${cfg.groupAiEnabled ? 'ON' : 'OFF'}* (${cfg.groupAiMode || 'smart_blend'}) | টোন: *${cfg.assistantTone}*`,
       `• আজকের রিপ্লাই: *${ctx.dailyStats.count}/${ctx.dailyStats.limit}* | টেকওভার পজ: *${ctx.activeTakeovers.length}টি*`,
@@ -428,14 +522,28 @@ async function applySettingsPatchFromAiOrShortcut(
     cfgPatch.replyDelayMs = clamped;
     changed.push(`রিপ্লাই ডিলে টাইমার → *${Math.round(clamped / 1000)} সেকেন্ড*`);
   }
+  if (typeof patch.dmCooldownAuto === 'boolean') {
+    cfgPatch.dmCooldownAuto = patch.dmCooldownAuto;
+    changed.push(`DM কুলডাউন মোড → *${patch.dmCooldownAuto ? 'Auto (Smart 1–120s)' : 'Manual Numeric'}*`);
+  }
+  if (typeof patch.groupCooldownAuto === 'boolean') {
+    cfgPatch.groupCooldownAuto = patch.groupCooldownAuto;
+    changed.push(`গ্রুপ কুলডাউন মোড → *${patch.groupCooldownAuto ? 'Auto (Smart 1–120s)' : 'Manual Numeric'}*`);
+  }
   if (typeof patch.cooldownMs === 'number' && Number.isFinite(patch.cooldownMs)) {
     const clamped = Math.max(0, Math.min(3_600_000, Math.round(patch.cooldownMs)));
     cfgPatch.cooldownMs = clamped;
+    if (typeof patch.dmCooldownAuto !== 'boolean') {
+      cfgPatch.dmCooldownAuto = false;
+    }
     changed.push(`DM কুলডাউন → *${Math.round(clamped / 1000)} সেকেন্ড*`);
   }
   if (typeof patch.groupCooldownMs === 'number' && Number.isFinite(patch.groupCooldownMs)) {
     const clamped = Math.max(0, Math.min(3_600_000, Math.round(patch.groupCooldownMs)));
     cfgPatch.groupCooldownMs = clamped;
+    if (typeof patch.groupCooldownAuto !== 'boolean') {
+      cfgPatch.groupCooldownAuto = false;
+    }
     changed.push(`গ্রুপ কুলডাউন → *${Math.round(clamped / 1000)} সেকেন্ড*`);
   }
   if (typeof patch.dailyReplyLimit === 'number' && Number.isFinite(patch.dailyReplyLimit)) {
@@ -564,6 +672,8 @@ interface AiPlannedResponse {
     | 'list_schedules'
     | 'cancel_schedule'
     | 'contact_policy'
+    | 'save_contact'
+    | 'scan_directory'
     | 'clear_takeovers'
     | 'run_self_heal';
   needsConfirmation?: boolean;
@@ -582,6 +692,10 @@ interface AiPlannedResponse {
   contactPolicyTarget?: string;
   contactPolicyMode?: ContactPolicyMode;
   contactPolicyNote?: string;
+  savePhone?: string;
+  saveName?: string;
+  startLongChat?: boolean;
+  initialMessage?: string;
 }
 
 export async function runZeroTokenSelfChatCopilot(
@@ -762,11 +876,122 @@ export async function runZeroTokenSelfChatCopilot(
     [/^(?:ভিশন|ইমেজ\s*ভিশন|vision|image\s*vision)\s*(?:অফ|বন্ধ|off|disable)$/iu, { conditionalVisionEnabled: false }, '🙈 *Conditional Gemini Vision OFF!* সব ছবি এখন সম্পূর্ণ ০-টোকেন লোকাল মোডে পড়া হবে।'],
     [/^(?:রিফ্লেকশন|কগনিটিভ\s*রিফ্লেকশন|reflection)\s*(?:অন|চালু|on|enable)$/iu, { cognitiveReflectionEnabled: true }, '🧬 *Cognitive Reflection ON!* ব্যাকগ্রাউন্ডে গুরুত্বপূর্ণ ঘটনা ও পরিবর্তিত তথ্য (শহর/কাজ/টাকা) মনে রাখব।'],
     [/^(?:রিফ্লেকশন|কগনিটিভ\s*রিফ্লেকশন|reflection)\s*(?:অফ|বন্ধ|off|disable)$/iu, { cognitiveReflectionEnabled: false }, '🛑 *Cognitive Reflection OFF* করা হয়েছে।'],
+    [/^(?:বট\s*গার্ড|গার্ড\s*মেশিন|মডারেশন\s*গার্ড|bot\s*guard|botguard)\s*(?:অন|চালু|on|enable)$/iu, { botGuardEnabled: true }, '🛡️ *Bot Guard Machine ON!* গ্রুপে অ্যান্টি-লিঙ্ক, অ্যান্টি-স্টিকার ও বাজে শব্দ ডিলিট সচল হয়েছে।'],
+    [/^(?:বট\s*গার্ড|গার্ড\s*মেশিন|মডারেশন\s*গার্ড|bot\s*guard|botguard)\s*(?:অফ|বন্ধ|off|disable)$/iu, { botGuardEnabled: false }, '🛑 *Bot Guard Machine OFF* করা হয়েছে।'],
+    [/^(?:মডারেশন\s*রিপ্লাই|গার্ড\s*রিপ্লাই|সতর্কতা\s*রিপ্লাই|mod\s*reply|modreply)\s*(?:অন|চালু|on|enable)$/iu, { botModerationReplyEnabled: true }, '📢 *Group Guard Warning Reply ON!* লিঙ্ক/স্টিকার ডিলিট করে গ্রুপে সতর্কবার্তা দেবে।'],
+    [/^(?:মডারেশন\s*রিপ্লাই|গার্ড\s*রিপ্লাই|সতর্কতা\s*রিপ্লাই|mod\s*reply|modreply)\s*(?:অফ|বন্ধ|off|disable)$/iu, { botModerationReplyEnabled: false }, '🤫 *Silent Delete Mode ON (Guard Reply OFF)!* বট চুপচাপ লিঙ্ক/স্টিকার/বাজে শব্দ ডিলিট করবে, গ্রুপে কোনো রিপ্লাই দেবে না।'],
+    [/^(?:সাইলেন্ট\s*ডিলিট|silent\s*delete)\s*(?:অন|চালু|on|enable)$/iu, { botModerationReplyEnabled: false }, '🤫 *Silent Delete Mode ON (Guard Reply OFF)!* বট চুপচাপ লিঙ্ক/স্টিকার/বাজে শব্দ ডিলিট করবে, গ্রুপে কোনো রিপ্লাই দেবে না।'],
+    [/^(?:সাইলেন্ট\s*ডিলিট|silent\s*delete)\s*(?:অফ|বন্ধ|off|disable)$/iu, { botModerationReplyEnabled: true }, '📢 *Silent Delete Mode OFF!* এখন লিঙ্ক/স্টিকার ডিলিট করে গ্রুপে সতর্কবার্তা দেবে।'],
+    [/^(?:বট\s*রিপ্লাই|স্ট্যাটিক\s*রিপ্লাই|টেমপ্লেট\s*রিপ্লাই|static\s*reply|bot\s*reply|botreply|staticreply)\s*(?:অন|চালু|on|enable)$/iu, { botStaticFallbackEnabled: true }, '💬 *Bot Static/Offline Fallback Reply ON* করা হয়েছে।'],
+    [/^(?:বট\s*রিপ্লাই|স্ট্যাটিক\s*রিপ্লাই|টেমপ্লেট\s*রিপ্লাই|static\s*reply|bot\s*reply|botreply|staticreply)\s*(?:অফ|বন্ধ|off|disable)$/iu, { botStaticFallbackEnabled: false }, '🔇 *Bot Static/Offline Fallback Reply OFF!* AI না চললে বট আর রেডিমেড টেক্সট রিপ্লাই দেবে না (শুধু অ্যান্টি-লিঙ্ক ও গার্ড সেকশন চলবে)।'],
+    [/^(?:কল\s*রিপ্লাই|মিসড\s*কল\s*রিপ্লাই|call\s*reply|callreply)\s*(?:অন|চালু|on|enable)$/iu, { callAutoReplyEnabled: true }, '📞 *Incoming Call Auto-Reply ON* করা হয়েছে।'],
+    [/^(?:কল\s*রিপ্লাই|মিসড\s*কল\s*রিপ্লাই|call\s*reply|callreply)\s*(?:অফ|বন্ধ|off|disable)$/iu, { callAutoReplyEnabled: false }, '🔕 *Incoming Call Auto-Reply OFF!* কল শুধু লগ হবে, কোনো অটো-রিপ্লাই যাবে না।'],
+    [/^(?:ডিএম\s*কুলডাউন|প্রাইভেট\s*কুলডাউন|dm\s*cooldown|private\s*cooldown)\s*(?:অটো|auto)(?:\s*(?:অন|চালু|on|enable|করো))?$/iu, { dmCooldownAuto: true }, '🧠 *Private DM Cooldown → AUTO (Smart 1s–120s)!* এখন কথার গভীরতা বুঝে ১ সেকেন্ড থেকে ২ মিনিটের মধ্যে অটো টাইমিং ঠিক করবে।'],
+    [/^(?:ডিএম\s*কুলডাউন|প্রাইভেট\s*কুলডাউন|dm\s*cooldown|private\s*cooldown)\s*(?:ম্যানুয়াল|manual|অফ|off)$/iu, { dmCooldownAuto: false }, '⏱️ *Private DM Cooldown → Manual Numeric Mode* সেট করা হয়েছে।'],
+    [/^(?:গ্রুপ\s*কুলডাউন|group\s*cooldown)\s*(?:অটো|auto)(?:\s*(?:অন|চালু|on|enable|করো))?$/iu, { groupCooldownAuto: true }, '🧠 *Group Cooldown → AUTO (Smart 1s–120s)!* এখন গ্রুপের আড্ডা ও যুক্তির গতি বুঝে ১ সেকেন্ড থেকে ২ মিনিটের মধ্যে টাইমিং ঠিক করবে।'],
+    [/^(?:গ্রুপ\s*কুলডাউন|group\s*cooldown)\s*(?:ম্যানুয়াল|manual|অফ|off)$/iu, { groupCooldownAuto: false }, '⏱️ *Group Cooldown → Manual Numeric Mode* সেট করা হয়েছে।'],
+    [/^(?:কুলডাউন\s*অটো|অটো\s*কুলডাউন|auto\s*cooldown|cooldown\s*auto)(?:\s*(?:অন|চালু|on|enable|করো))?$/iu, { dmCooldownAuto: true, groupCooldownAuto: true }, '🧠 *DM + Group Cooldown → AUTO (Smart 1s–120s)!* এখন অ্যালগরিদম কথার ধরন বুঝে ১s–১২০s অটো কুলডাউন ও গতি নিয়ন্ত্রণ করবে।'],
   ];
   for (const [pat, patch, msg] of quickToggleRules) {
     if (pat.test(rawText)) {
       await ctx.updateSystemSettings(patch);
       return { replyText: msg, actionSummary: `Quick toggle: ${JSON.stringify(patch)}`, tokensUsed: 0, nextPendingDraft: null };
+    }
+  }
+
+  // 6A. Real-Time Directory Scan, Unified ID Lookup & Unsaved Number Save/Long-Chat (0 Tokens!)
+  if (
+    /^(?:স্ক্যান\s*করো|রিয়েল\s*টাইম\s*স্ক্যান|কন্টাক্ট\s*স্ক্যান|গ্রুপ\s*স্ক্যান|scan\s*(?:contacts?|groups?|directory|now)|sync\s*(?:contacts?|groups?|directory))$/iu.test(lower) &&
+    ctx.scanDirectoryNow
+  ) {
+    const scan = await ctx.scanDirectoryNow();
+    return {
+      replyText: [
+        '📡 *রিয়েল-টাইম কন্টাক্ট ও গ্রুপ স্ক্যান সম্পন্ন!*',
+        `• মোট কন্টাক্ট (নাম+ফোন+LID): *${scan.contactsCount}টি*`,
+        `• মোট WhatsApp গ্রুপ: *${scan.groupsCount}টি*`,
+        `• LID → Phone ম্যাপ: *${scan.lidMappingsCount}টি*`,
+      ].join('\n'),
+      actionSummary: `Scanned directory (${scan.contactsCount} contacts, ${scan.groupsCount} groups)`,
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+
+  const lookupMatch = rawText.match(/^(?:আইডি\s*দেখাও|খুঁজো|খোঁজো|সার্চ|whois|find|lookup)\s*[:\-–]\s*(.+)$/iu);
+  if (lookupMatch?.[1]?.trim()) {
+    const q = lookupMatch[1].trim();
+    const adaptiveMatch = ctx.adaptiveEngine?.resolveIdentityQuery(q);
+    const dirTargets = extractTargetsFromText(q, ctx.directoryContacts, ctx.knownGroups);
+    const grpMatch = findMatchedGroup(q, ctx.knownGroups);
+    const lines: string[] = [];
+    if (adaptiveMatch) {
+      lines.push(
+        `• *${adaptiveMatch.name || 'Unknown'}* (${adaptiveMatch.isGroup ? 'GROUP' : 'CONTACT'})`,
+        `  ◦ Phone: *${adaptiveMatch.phone ? `+${adaptiveMatch.phone}` : 'Unknown'}*`,
+        `  ◦ WhatsApp JID: \`${adaptiveMatch.jid}\``,
+        ...(adaptiveMatch.lid ? [`  ◦ LID: \`${adaptiveMatch.lid}\``] : [])
+      );
+    } else if (dirTargets.length > 0) {
+      for (const t of dirTargets.slice(0, 3)) {
+        lines.push(
+          `• *${t.name}*`,
+          `  ◦ Phone: *${t.phone ? `+${t.phone}` : 'Unknown'}*`,
+          `  ◦ WhatsApp JID: \`${t.jid}\``,
+          ...(t.lid ? [`  ◦ LID: \`${t.lid}\``] : [])
+        );
+      }
+    }
+    if (grpMatch) {
+      lines.push(
+        `• গ্রুপ: *${grpMatch.name}*`,
+        `  ◦ Group JID: \`${grpMatch.jid}\``,
+        `  ◦ সদস্য: *${grpMatch.members?.length || 0} জন*`
+      );
+    }
+    return {
+      replyText:
+        lines.length > 0
+          ? `🔎 *"${q}"-এর ইউনিফায়েড WhatsApp পরিচয়:*\n${lines.join('\n')}`
+          : `🔍 "${q}" নামে কোনো কন্টাক্ট, ফোন, LID বা গ্রুপ পাওয়া যায়নি। চাইলে *স্ক্যান করো* লিখে রিয়েল-টাইম স্ক্যান চালাতে পারেন।`,
+      actionSummary: `Unified lookup for "${q}"`,
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+
+  // Save unsaved number & optional long-chat shortcut ("সেভ: 017... রহিম" or "017... কে রহিম নামে সেভ করো")
+  if (ctx.saveAndStartContact) {
+    const saveColonMatch = asciiLower.match(/^(?:সেভ\s*করো|সেভ|save)\s*[:\-–]\s*(.+)$/iu);
+    const saveNaturalMatch = rawText.match(/(?:\+?88)?0?1[3-9]\d{8}|(?:\+?8801[3-9]\d{8})/);
+    const wantsSaveOrLongChat =
+      Boolean(saveColonMatch) ||
+      (/(?:সেভ|save|যুক্ত\s*করো)/iu.test(lower) && Boolean(saveNaturalMatch)) ||
+      (/(?:লং\s*(?:টাইম\s*)?চ্যাট|দীর্ঘ\s*কথা|গল্প\s*করো|long[\s\-]*chat|long[\s\-]*engage)/iu.test(lower) &&
+        Boolean(saveNaturalMatch));
+    if (wantsSaveOrLongChat) {
+      const asciiFull = banglaDigitsToAscii(rawText);
+      const phoneHit = asciiFull.match(/(?:\+?88)?01[3-9]\d{8}|\b8801[3-9]\d{8}\b|\b\d{10,15}\b/);
+      if (phoneHit) {
+        const wantLongChat = /(?:লং|দীর্ঘ|গল্প|চ্যাট\s*কর|long|engage)/iu.test(lower);
+        const namedMatch = rawText.match(/(?:নামে|name)\s*[:\-–]?\s*([a-zA-Z\u0980-\u09FF\s._-]{2,35}?)(?:\s+(?:সেভ|লিখে|দিয়ে|সাথে|করো|$))/iu);
+        let guessedName = namedMatch?.[1]?.trim() || '';
+        if (!guessedName && saveColonMatch?.[1]) {
+          const stripped = saveColonMatch[1].replace(phoneHit[0], '').replace(/(?:লং\s*চ্যাট|long\s*chat|সেভ|save)/gi, '').trim();
+          if (stripped.length >= 2) guessedName = stripped;
+        }
+        const res = await ctx.saveAndStartContact({
+          phoneOrQuery: phoneHit[0],
+          name: guessedName || undefined,
+          startLongChat: wantLongChat,
+        });
+        return {
+          replyText: res.message,
+          actionSummary: `Saved contact ${res.phone}${res.startedLongChat ? ' + long_engage' : ''}`,
+          tokensUsed: 0,
+          nextPendingDraft: null,
+        };
+      }
     }
   }
 
@@ -1045,19 +1270,29 @@ export async function runZeroTokenSelfChatCopilot(
   // 7. AI-First Natural Conversation & Action Planning Brain (NO static help-menu trap!)
   if (ctx.aiInvoke) {
     const cfg = ctx.botConfig;
-    const historyLines = ctx.selfChatHistory
-      .slice(-10)
-      .map((t) => `${t.role === 'owner' ? 'Owner' : 'Assistant'}: ${t.text.slice(0, 180)}`)
+    // Strip trailing duplicate if server appended the current turn to selfChatHistory before invoking
+    const priorHistory = [...ctx.selfChatHistory];
+    const lastEntry = priorHistory[priorHistory.length - 1];
+    if (lastEntry && lastEntry.role === 'owner' && lastEntry.text.trim() === rawText.trim()) {
+      priorHistory.pop();
+    }
+    const historyLines = priorHistory
+      .slice(-24)
+      .map((t) => {
+        const hhmm = t.timestamp ? t.timestamp.slice(11, 16) : '';
+        const actionTag = t.actionSummary ? ` [${t.actionSummary}]` : '';
+        return `[${hhmm}] ${t.role === 'owner' ? 'Owner' : 'Assistant'}${actionTag}: ${t.text.slice(0, 450)}`;
+      })
       .join('\n');
-    const knownGroupsList = ctx.knownGroups.slice(0, 20).map((g) => g.name).join(', ') || 'none';
+    const knownGroupsList = ctx.knownGroups.slice(0, 25).map((g) => `${g.name} [${g.jid}]`).join(', ') || 'none';
     const knownContactsList = ctx.directoryContacts
-      .filter((c) => !isGenericLabel(c.name))
-      .slice(0, 35)
-      .map((c) => `${c.name}(+${c.phone})`)
+      .filter((c) => !isGenericLabel(c.name) || Boolean(c.phone))
+      .slice(0, 45)
+      .map((c) => `${c.name || '+' + c.phone}(+${c.phone}${c.lid ? `, LID:${c.lid.split('@')[0]}` : ''}${c.saved ? ', saved' : ''})`)
       .join(', ') || 'none';
     const recentMemLines = ctx.recentMemories
-      .slice(0, 10)
-      .map((m) => `• ${m.contactName}: ${(m.lastSummary || m.turns.slice(-1)[0]?.text || '').slice(0, 100)}`)
+      .slice(0, 12)
+      .map((m) => `• ${m.contactName} (${m.contactJid}): ${(m.lastSummary || m.turns.slice(-1)[0]?.text || '').slice(0, 120)}`)
       .join('\n') || 'none';
     const realtimeSummary = ctx.realtimeHub?.buildRealtimeSummaryForAi(rawText, 16) || 'none';
     const channelsSummary = ctx.realtimeHub?.buildChannelsSummaryForAi(12) || 'none';
@@ -1072,29 +1307,32 @@ export async function runZeroTokenSelfChatCopilot(
     const systemInstruction = [
       `You are WaNexus — ${cfg.ownerName || 'Sir'}'s personal WhatsApp-ONLY AI Agent running 24/7 inside WhatsApp Self-Chat ("Message yourself").`,
       `Answer warmly, smartly, naturally, and concisely in Bengali (or Banglish/English matching the owner's style).`,
-      `STRICT SCOPE: You manage ONLY WhatsApp (DMs, Groups, Stories, Channels read-only, Media/Voice notes, Scheduled WA messages, Settings & Timers). NEVER mention email outreach, web search, SMTP, or Lead Vault.`,
+      `STRICT SCOPE: You manage ONLY WhatsApp (DMs, Groups, Stories, Channels read-only, Media/Voice notes, Scheduled WA messages, Contacts/LID Directory, Settings & Timers). NEVER mention email outreach, web search, SMTP, or Lead Vault.`,
+      `SELF-CHAT MEMORY & CONTINUITY RULE (CRITICAL): Read ALL turns in "SELF-CHAT HISTORY" carefully before answering! The owner often refers back to earlier lines ("আগের কথাটা", "ওই নাম্বার", "আমি একটু আগে কী বললাম", follow-up questions). Remember EVERY prior turn in SELF-CHAT HISTORY and reply with 100% continuity — NEVER say you forgot or didn't see what is already in SELF-CHAT HISTORY!`,
       `SELF-IDENTITY: If asked your name ("তোমার নাম কি?"), introduce yourself warmly as WaNexus — ${cfg.ownerName || 'Sir'}-এর পার্সোনাল WhatsApp AI অ্যাসিস্ট্যান্ট!`,
       `RULES:`,
-      `1. If the owner asks a casual question, greeting, advice, or query about chats/channels/stories/vault/logs -> actionType="chat" and give a real, direct, helpful answer from the live context.`,
-      `2. If the owner asks to change ANY setting/timer/delay/toggle/tone -> actionType="update_settings" with exact settingsPatch keys: autoreply (bool), aiAssistantEnabled (bool), groupAiEnabled (bool), groupAiMode ("smart_blend"|"mention_only"|"active_chat"), dmReactionEnabled (bool), groupReactionEnabled (bool), storyAutoReactEnabled (bool), storyAutoReplyEnabled (bool), storyAutoReadEnabled (bool), humanTypingEnabled (bool), humanAutoPacingEnabled (bool), burstDebounceEnabled (bool), styleLearningEnabled (bool), smartEscalationEnabled (bool), conditionalVisionEnabled (bool), cognitiveReflectionEnabled (bool), replyDelayMs (0..120000), cooldownMs (0..3600000), groupCooldownMs (0..3600000), dailyReplyLimit (1..5000), assistantTone ("witty_flirty"|"warm_polite"|"executive_formal"|"sharp_shut_down"), ownerName (string), safeMode (bool), quietHours (bool).`,
-      `3. If the owner asks to send a DM or perform a group moderation action (kick, add, promote, demote, warn, resetwarn, mute_lock, unmute_unlock, antilink_on, antilink_off, antisticker_on, antisticker_off, antibad_on, antibad_off, groupai_on, groupai_off, tagall, hidetag, group_rule, group_summary) -> use "send_dm" or "group_mod".`,
-      `4. SAFETY & ZERO-MISTAKE: If the request is ambiguous OR destructive (kick/demote/lock/bulk DM), set needsConfirmation=true and write a clear short Bengali confirmQuestion instead of executing blindly!`,
-      `5. Output ONLY valid JSON with these fields:`,
-      `{"replyText":"...","actionType":"chat|update_settings|send_dm|group_mod|schedule_wa|list_schedules|cancel_schedule|contact_policy|clear_takeovers|run_self_heal","needsConfirmation":false,"confirmQuestion":"","settingsPatch":{},"dmTarget":"","dmMessage":"","groupName":"","groupAction":"","targetMember":"","extraText":"","scheduleTarget":"","scheduleTimeText":"","scheduleMessage":"","cancelScheduleQuery":"","contactPolicyTarget":"","contactPolicyMode":"","contactPolicyNote":""}`,
+      `1. If the owner asks a casual question, recalls an earlier line in self-chat, asks who someone is (Name / Phone / LID / Group), or asks about chats/channels/stories/vault/logs -> actionType="chat" and give a real, direct, helpful answer from SELF-CHAT HISTORY and live context.`,
+      `2. If the owner asks to change ANY setting/timer/delay/cooldown/toggle/tone -> actionType="update_settings" with exact settingsPatch keys: autoreply (bool), aiAssistantEnabled (bool), groupAiEnabled (bool), groupAiMode ("smart_blend"|"mention_only"|"active_chat"), dmReactionEnabled (bool), groupReactionEnabled (bool), storyAutoReactEnabled (bool), storyAutoReplyEnabled (bool), storyAutoReadEnabled (bool), humanTypingEnabled (bool), humanAutoPacingEnabled (bool), dmCooldownAuto (bool), groupCooldownAuto (bool), burstDebounceEnabled (bool), styleLearningEnabled (bool), smartEscalationEnabled (bool), conditionalVisionEnabled (bool), cognitiveReflectionEnabled (bool), botGuardEnabled (bool), botModerationReplyEnabled (bool), botStaticFallbackEnabled (bool), callAutoReplyEnabled (bool), replyDelayMs (0..120000), cooldownMs (0..3600000), groupCooldownMs (0..3600000), dailyReplyLimit (1..5000), assistantTone ("witty_flirty"|"warm_polite"|"executive_formal"|"sharp_shut_down"), ownerName (string), safeMode (bool), quietHours (bool).`,
+      `3. If the owner asks to save an unsaved phone number (with optional name), verify it on WhatsApp, or start long-term autonomous chatting ("এই নাম্বার সেভ করে ওর সাথে লং টাইম কথা বলো" / "save 017... and chat") -> actionType="save_contact" with savePhone, saveName, startLongChat (bool), initialMessage (optional opener SMS if asked to text immediately).`,
+      `4. If the owner asks to scan/refresh WhatsApp contacts & groups live -> actionType="scan_directory".`,
+      `5. If the owner asks to send a DM or perform a group moderation action (kick, add, promote, demote, warn, resetwarn, mute_lock, unmute_unlock, antilink_on, antilink_off, antisticker_on, antisticker_off, antibad_on, antibad_off, groupai_on, groupai_off, tagall, hidetag, group_rule, group_summary) -> use "send_dm" or "group_mod".`,
+      `6. SAFETY & ZERO-MISTAKE: If the request is ambiguous OR destructive (kick/demote/lock/bulk DM), set needsConfirmation=true and write a clear short Bengali confirmQuestion instead of executing blindly!`,
+      `7. Output ONLY valid JSON with these fields:`,
+      `{"replyText":"...","actionType":"chat|update_settings|save_contact|scan_directory|send_dm|group_mod|schedule_wa|list_schedules|cancel_schedule|contact_policy|clear_takeovers|run_self_heal","needsConfirmation":false,"confirmQuestion":"","settingsPatch":{},"savePhone":"","saveName":"","startLongChat":false,"initialMessage":"","dmTarget":"","dmMessage":"","groupName":"","groupAction":"","targetMember":"","extraText":"","scheduleTarget":"","scheduleTimeText":"","scheduleMessage":"","cancelScheduleQuery":"","contactPolicyTarget":"","contactPolicyMode":"","contactPolicyNote":""}`,
     ].join('\n');
 
     const promptContent = [
       `CURRENT SETTINGS:`,
-      `botStatus=${ctx.botStatus}, autoreply=${cfg.autoreply}, aiBrain=${cfg.aiAssistantEnabled}, replyDelayMs=${cfg.replyDelayMs || 0}, cooldownMs=${cfg.cooldownMs || 0}, groupCooldownMs=${cfg.groupCooldownMs || 6000}, dmReact=${cfg.dmReactionEnabled !== false}, groupReact=${cfg.groupReactionEnabled !== false}, storyReact=${cfg.storyAutoReactEnabled !== false}, storyReply=${cfg.storyAutoReplyEnabled !== false}, groupAi=${cfg.groupAiEnabled} (${cfg.groupAiMode || 'smart_blend'}), tone=${cfg.assistantTone}, dailyLimit=${ctx.dailyStats.limit}, todayCount=${ctx.dailyStats.count}, humanTyping=${cfg.humanTypingEnabled}, safeMode=${ctx.getHarnessSafeMode ? ctx.getHarnessSafeMode() : false}`,
+      `botStatus=${ctx.botStatus}, autoreply=${cfg.autoreply}, aiBrain=${cfg.aiAssistantEnabled}, replyDelayMs=${cfg.replyDelayMs || 0}, dmCooldownAuto=${Boolean(cfg.dmCooldownAuto)}, cooldownMs=${cfg.cooldownMs || 0}, groupCooldownAuto=${Boolean(cfg.groupCooldownAuto)}, groupCooldownMs=${cfg.groupCooldownMs || 6000}, dmReact=${cfg.dmReactionEnabled !== false}, groupReact=${cfg.groupReactionEnabled !== false}, storyReact=${cfg.storyAutoReactEnabled !== false}, storyReply=${cfg.storyAutoReplyEnabled !== false}, groupAi=${cfg.groupAiEnabled} (${cfg.groupAiMode || 'smart_blend'}), tone=${cfg.assistantTone}, dailyLimit=${ctx.dailyStats.limit}, todayCount=${ctx.dailyStats.count}, humanTyping=${cfg.humanTypingEnabled}, botGuard=${cfg.botGuardEnabled !== false}, botStaticFallback=${cfg.botStaticFallbackEnabled !== false}, callAutoReply=${cfg.callAutoReplyEnabled !== false}, safeMode=${ctx.getHarnessSafeMode ? ctx.getHarnessSafeMode() : false}`,
       `KNOWN GROUPS: ${knownGroupsList}`,
-      `KNOWN CONTACTS: ${knownContactsList}`,
+      `KNOWN CONTACTS (Name + Phone + LID): ${knownContactsList}`,
       `RECENT CHATS:\n${recentMemLines}`,
       `REALTIME FEED (DM/Group/Story/Channel):\n${realtimeSummary}`,
       `WHATSAPP CHANNELS (Read-Only):\n${channelsSummary}`,
       `MEDIA VAULT: ${vaultSummary}`,
       `UNREAD NOTES: ${ctx.unreadNotes.slice(0, 5).map((n) => `${n.contactName}: ${n.summary}`).join('; ') || 'none'}`,
       `PENDING SCHEDULES: ${ctx.realtimeHub?.listScheduledMessages(false).length || 0}`,
-      `SELF-CHAT HISTORY:\n${historyLines || 'none'}`,
+      `SELF-CHAT HISTORY (previous ${Math.min(24, priorHistory.length)} turns — remember ALL of these!):\n${historyLines || 'none'}`,
       mediaLine,
       `OWNER MESSAGE NOW: "${rawText}"`,
     ]
@@ -1121,6 +1359,38 @@ export async function runZeroTokenSelfChatCopilot(
         return {
           replyText: textOut,
           actionSummary: `AI Config Update (${aiRes.providerUsed}, ${changed.length} field(s))`,
+          tokensUsed: aiRes.tokensUsed,
+          nextPendingDraft: null,
+        };
+      }
+
+      if (actionType === 'scan_directory' && ctx.scanDirectoryNow) {
+        const scan = await ctx.scanDirectoryNow();
+        return {
+          replyText: [
+            plan.replyText ? `${plan.replyText}\n` : '',
+            '📡 *রিয়েল-টাইম কন্টাক্ট ও গ্রুপ স্ক্যান সম্পন্ন!*',
+            `• কন্টাক্ট: *${scan.contactsCount}টি* · গ্রুপ: *${scan.groupsCount}টি* · LID ম্যাপ: *${scan.lidMappingsCount}টি*`,
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          actionSummary: `AI Scanned Directory (${scan.contactsCount} contacts, ${scan.groupsCount} groups)`,
+          tokensUsed: aiRes.tokensUsed,
+          nextPendingDraft: null,
+        };
+      }
+
+      if (actionType === 'save_contact' && ctx.saveAndStartContact && (plan.savePhone || plan.dmTarget)) {
+        const saved = await ctx.saveAndStartContact({
+          phoneOrQuery: (plan.savePhone || plan.dmTarget || '').trim(),
+          name: plan.saveName?.trim() || undefined,
+          startLongChat: Boolean(plan.startLongChat),
+          initialMessage: plan.initialMessage?.trim() || plan.dmMessage?.trim() || undefined,
+          note: plan.contactPolicyNote?.trim() || undefined,
+        });
+        return {
+          replyText: plan.replyText ? `${plan.replyText}\n\n${saved.message}` : saved.message,
+          actionSummary: `AI Saved Contact (${saved.phone}${saved.startedLongChat ? ', long_engage' : ''})`,
           tokensUsed: aiRes.tokensUsed,
           nextPendingDraft: null,
         };
@@ -1164,7 +1434,7 @@ export async function runZeroTokenSelfChatCopilot(
       }
 
       if (actionType === 'contact_policy' && plan.contactPolicyTarget && plan.contactPolicyMode) {
-        const targets = extractTargetsFromText(plan.contactPolicyTarget, ctx.directoryContacts);
+        const targets = extractTargetsFromText(plan.contactPolicyTarget, ctx.directoryContacts, ctx.knownGroups);
         if (targets.length === 0) {
           return {
             replyText: plan.replyText || `⚠️ "${plan.contactPolicyTarget}" কন্টাক্টটি খুঁজে পাওয়া যায়নি—সঠিক নাম বা নাম্বার বলুন।`,

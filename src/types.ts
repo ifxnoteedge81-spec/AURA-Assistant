@@ -65,6 +65,7 @@ export interface KnownContactItem {
   lid?: string;
   phone: string;
   name: string;
+  saved?: boolean;
 }
 
 export interface DirectCommandLogItem {
@@ -115,6 +116,7 @@ export interface BotConfig {
   strictLogicRules?: string;
   assistantTone: AssistantTone;
   cooldownMs: number;
+  dmCooldownAuto?: boolean;
   takeoverPauseMs: number;
   humanTypingEnabled: boolean;
   dailyReplyLimit: number;
@@ -123,6 +125,7 @@ export interface BotConfig {
   groupAiMode?: GroupAiMode;
   groupReactionEnabled?: boolean;
   groupCooldownMs?: number;
+  groupCooldownAuto?: boolean;
   groupAiGroups?: Record<string, boolean>;
   groupDirectives?: Record<string, GroupDirectiveConfig>;
   mediaIntelligenceEnabled?: boolean;
@@ -147,6 +150,10 @@ export interface BotConfig {
   smartEscalationEnabled?: boolean;
   conditionalVisionEnabled?: boolean;
   cognitiveReflectionEnabled?: boolean;
+  botGuardEnabled?: boolean;
+  botModerationReplyEnabled?: boolean;
+  botStaticFallbackEnabled?: boolean;
+  callAutoReplyEnabled?: boolean;
   configUpdatedAt?: string;
 }
 
@@ -311,14 +318,60 @@ export interface TokenTelemetrySnapshot {
       isFreeTier: boolean | null;
     };
   };
+  groq?: {
+    configuredKeysCount: number;
+    discoveredModelsCount: number;
+    activeModel: string;
+    requestsToday: number;
+    tokensToday: number;
+  };
+  huggingFace?: {
+    configuredKeysCount: number;
+    discoveredModelsCount: number;
+    activeModel: string;
+    requestsToday: number;
+    tokensToday: number;
+  };
   lastCall: {
     at: string;
-    provider: 'gemini' | 'openrouter';
+    provider: 'gemini' | 'openrouter' | 'groq' | 'huggingface';
     model: string;
     category: 'group' | 'dm' | 'command' | 'summary';
     totalTokens: number;
     keySlot?: number;
   } | null;
+}
+
+export interface OpenSourcePoolStatsSnapshot {
+  providerId: 'groq' | 'huggingface';
+  displayName: string;
+  configuredKeysCount: number;
+  discoveredModelsCount: number;
+  activeModel: string;
+  modelsSample: string[];
+  lastModelsSyncAt: string | null;
+  lastCallAt: string | null;
+  lastError: string | null;
+}
+
+export interface ProviderHealthCheckResult {
+  ok: boolean;
+  providerId: 'gemini' | 'groq' | 'openrouter' | 'huggingface';
+  displayName: string;
+  configuredKeysCount: number;
+  discoveredModelsCount?: number;
+  activeKeySlot?: number;
+  testedModel: string;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface AiProvidersTestResponse {
+  testedAt: string;
+  gemini: ProviderHealthCheckResult;
+  groq: ProviderHealthCheckResult;
+  openRouter: ProviderHealthCheckResult;
+  huggingFace: ProviderHealthCheckResult;
 }
 
 export interface BotStatusResponse {
@@ -329,6 +382,8 @@ export interface BotStatusResponse {
   sessionExists: boolean;
   lastError: string | null;
   geminiConfigured: boolean;
+  groqConfigured?: boolean;
+  groqStats?: OpenSourcePoolStatsSnapshot;
   openRouterConfigured?: boolean;
   openRouterStats?: {
     configuredKeysCount: number;
@@ -344,7 +399,15 @@ export interface BotStatusResponse {
       freeModelsSample: string[];
     };
   };
+  huggingFaceConfigured?: boolean;
+  huggingFaceStats?: OpenSourcePoolStatsSnapshot;
   tokenTelemetry?: TokenTelemetrySnapshot;
+  postgres?: {
+    configured: boolean;
+    connected: boolean;
+    mode: string;
+    lastError?: string | null;
+  };
   firestoreAdminMode?: string;
   config: BotConfig;
   logs: BotLogEntry[];
@@ -856,6 +919,8 @@ export interface SystemEnvStatusResponse {
   };
   geminiKeysCount: number;
   openRouterKeysCount: number;
+  groqKeysCount?: number;
+  huggingFaceKeysCount?: number;
   firestore: FirestoreAdminDiagnostics;
   envItems: Array<{
     key: string;

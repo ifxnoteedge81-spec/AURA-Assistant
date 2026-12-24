@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   Check,
   CheckCircle2,
   Copy,
@@ -11,9 +12,15 @@ import {
   Settings,
   Terminal,
   AlertTriangle,
+  XCircle,
 } from 'lucide-react';
 import { authFetch } from '../lib/api';
-import type { BotConfig, SystemEnvStatusResponse, TelegramBotStatusSnapshot } from '../types';
+import type {
+  AiProvidersTestResponse,
+  BotConfig,
+  SystemEnvStatusResponse,
+  TelegramBotStatusSnapshot,
+} from '../types';
 
 interface SettingsPanelProps {
   config: BotConfig;
@@ -51,6 +58,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [tgBusy, setTgBusy] = useState(false);
   const [tgMsg, setTgMsg] = useState<string | null>(null);
   const [tgErr, setTgErr] = useState<string | null>(null);
+  const [testingAi, setTestingAi] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<AiProvidersTestResponse | null>(null);
+  const [aiTestError, setAiTestError] = useState<string | null>(null);
 
   useEffect(() => {
     setOwnerName(config.ownerName);
@@ -84,6 +94,24 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   useEffect(() => {
     void loadEnvStatus();
   }, [loadEnvStatus]);
+
+  async function handleRunProviderHealthCheck() {
+    setTestingAi(true);
+    setAiTestError(null);
+    try {
+      const res = await authFetch('/api/ai/test-providers', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Provider health test failed.');
+      }
+      setAiTestResult(data as AiProvidersTestResponse);
+      await loadEnvStatus();
+    } catch (err) {
+      setAiTestError((err as Error).message || 'Could not verify providers.');
+    } finally {
+      setTestingAi(false);
+    }
+  }
 
   async function handleSetupTelegramWebhook() {
     setTgBusy(true);
@@ -204,9 +232,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-1">
-          <div className="text-xs font-medium text-slate-500">AI Keys Active (Env)</div>
+          <div className="text-xs font-medium text-slate-500">AI Keys Active (Render / Env)</div>
           <div className="text-base font-semibold text-slate-900">
-            Gemini Pool: {envStatus?.geminiKeysCount ?? 0} · OpenRouter: {envStatus?.openRouterKeysCount ?? 0}
+            Gemini: {envStatus?.geminiKeysCount ?? 0} · Groq: {envStatus?.groqKeysCount ?? 0} · OR: {envStatus?.openRouterKeysCount ?? 0} · HF: {envStatus?.huggingFaceKeysCount ?? 0}
           </div>
           <div className="text-xs text-slate-600">
             Owner Lock: {envStatus?.runtime.ownerEmail || 'ifxnoteedge81@gmail.com'}
@@ -289,7 +317,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">DM Cooldown (sec)</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  DM Cooldown (sec){config.dmCooldownAuto !== false ? ' · Auto 1s–120s Active' : ''}
+                </label>
                 <input
                   type="number"
                   min={0}
@@ -322,18 +352,53 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </button>
           </form>
 
-          {/* Quick Automation Switches */}
+          {/* Quick Automation & Separate Bot/AI Switches */}
           <div className="pt-4 border-t border-slate-200 space-y-2.5 text-xs">
             {[
               {
+                key: 'botGuardEnabled' as const,
+                label: 'Bot Guard Machine (Anti-Link / Sticker / BadWord)',
+                value: config.botGuardEnabled !== false,
+              },
+              {
+                key: 'botModerationReplyEnabled' as const,
+                label: 'Group Guard Public Warning Replies (OFF = Silent Delete)',
+                value: config.botModerationReplyEnabled !== false,
+              },
+              {
+                key: 'autoreply' as const,
+                label: 'Private Inbox Auto-Reply (DM)',
+                value: config.autoreply,
+              },
+              {
+                key: 'botStaticFallbackEnabled' as const,
+                label: 'Static / Offline Bot Fallback Replies',
+                value: config.botStaticFallbackEnabled !== false,
+              },
+              {
+                key: 'callAutoReplyEnabled' as const,
+                label: 'Incoming Call Busy Auto-Reply',
+                value: config.callAutoReplyEnabled !== false,
+              },
+              {
                 key: 'aiAssistantEnabled' as const,
-                label: 'AI Assistant Smart Replies',
+                label: 'Multi-AI Smart Replies Brain',
                 value: config.aiAssistantEnabled,
               },
               {
                 key: 'selfChatCopilotEnabled' as const,
                 label: 'WhatsApp Self-Chat Command Copilot',
                 value: config.selfChatCopilotEnabled,
+              },
+              {
+                key: 'dmCooldownAuto' as const,
+                label: 'DM Smart Auto Cooldown (1s–120s by Conversation Depth)',
+                value: config.dmCooldownAuto !== false,
+              },
+              {
+                key: 'groupCooldownAuto' as const,
+                label: 'Group Smart Auto Cooldown (1s–120s by Flow & Debate)',
+                value: config.groupCooldownAuto !== false,
               },
               {
                 key: 'humanTypingEnabled' as const,
@@ -351,7 +416,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleToggle({ [item.key]: !item.value }, item.label)}
-                  className={`px-3 py-1.5 rounded-lg font-medium border cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-lg font-medium border cursor-pointer shrink-0 ${
                     item.value
                       ? 'bg-emerald-600 text-white border-emerald-600'
                       : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -405,23 +470,70 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         <section className="lg:col-span-6 space-y-6">
           {/* Environment Variables Readiness Card */}
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-            <div className="flex items-center justify-between gap-3 border-b border-slate-200 pb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
               <div>
-                <h2 className="text-base font-semibold text-slate-900">Environment Variables Status</h2>
+                <h2 className="text-base font-semibold text-slate-900">Environment Variables &amp; Live AI Test</h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Secret keys stay securely inside Termux <span className="font-mono">.env</span> (never stored in browser UI).
+                  Secret keys stay safely inside Render / <span className="font-mono">.env</span> (never exposed to browser).
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={loadEnvStatus}
-                disabled={loadingEnv}
-                className="p-2 border border-slate-200 rounded-lg text-slate-600 hover:bg-slate-50 cursor-pointer"
-                title="Refresh Environment Status"
-              >
-                <RefreshCw className={`w-4 h-4 ${loadingEnv ? 'animate-spin' : ''}`} />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleRunProviderHealthCheck()}
+                  disabled={testingAi}
+                  className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 disabled:opacity-60 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Activity className={`w-3.5 h-3.5 ${testingAi ? 'animate-pulse' : ''}`} />
+                  {testingAi ? 'Testing...' : 'Test Groq & HF Live'}
+                </button>
+                <button
+                  type="button"
+                  onClick={loadEnvStatus}
+                  disabled={loadingEnv}
+                  className="p-2 border border-slate-200 rounded-lg text-slate-600 hover:bg-slate-50 cursor-pointer"
+                  title="Refresh Environment Status"
+                >
+                  <RefreshCw className={`w-4 h-4 ${loadingEnv ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
             </div>
+
+            {aiTestError && (
+              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                {aiTestError}
+              </div>
+            )}
+
+            {aiTestResult && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                {[
+                  aiTestResult.gemini,
+                  aiTestResult.groq,
+                  aiTestResult.openRouter,
+                  aiTestResult.huggingFace,
+                ].map((p) => (
+                  <div
+                    key={p.providerId}
+                    className={`p-2.5 rounded-lg border ${
+                      p.ok ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-50 border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold text-slate-900">
+                      <span>{p.displayName}</span>
+                      {p.ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />
+                      )}
+                    </div>
+                    <div className="mt-1 font-mono text-[11px] text-slate-600 truncate">
+                      {p.ok ? `OK · ${p.latencyMs}ms · ${p.testedModel}` : p.error || 'Not configured'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
 
             <div className="divide-y divide-slate-100 text-xs">
               {(envStatus?.envItems || []).map((item) => (

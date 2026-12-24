@@ -135,6 +135,17 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
   const [policyMode, setPolicyMode] = useState<ContactPolicyMode>('long_engage');
   const [policyNote, setPolicyNote] = useState('');
 
+  // Live WhatsApp Directory (Name + Phone + LID) & Save Unsaved Number State
+  const [isScanningDirectory, setIsScanningDirectory] = useState(false);
+  const [directoryQuery, setDirectoryQuery] = useState('');
+  const [lidMappingsCount, setLidMappingsCount] = useState(0);
+  const [newContactPhone, setNewContactPhone] = useState('');
+  const [newContactName, setNewContactName] = useState('');
+  const [newContactInitialMsg, setNewContactInitialMsg] = useState('');
+  const [newContactStartLongChat, setNewContactStartLongChat] = useState(true);
+  const [isSavingContact, setIsSavingContact] = useState(false);
+  const [contactActionNote, setContactActionNote] = useState<string | null>(null);
+
   // Keep fresh refs so rapid clicks merge cleanly without stale closure rollbacks
   const groupAiMapRef = useRef<Record<string, boolean>>(config.groupAiGroups || {});
   const antilinkMapRef = useRef<Record<string, boolean>>(config.antilinkGroups || {});
@@ -232,9 +243,124 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
         if (Array.isArray(data.contacts)) {
           setKnownContacts(data.contacts);
         }
+        if (typeof data.lidMappingsCount === 'number') {
+          setLidMappingsCount(data.lidMappingsCount);
+        }
       }
     } catch {
       // ignore transient contact fetch errors
+    }
+  }
+
+  async function handleScanDirectory() {
+    setIsScanningDirectory(true);
+    setRuleError(null);
+    setContactActionNote(null);
+    try {
+      const res = await authFetch('/api/directory/scan', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRuleError(data.error || 'Directory scan failed.');
+        return;
+      }
+      if (Array.isArray(data.contacts)) {
+        setKnownContacts(data.contacts);
+      }
+      if (typeof data.lidMappingsCount === 'number') {
+        setLidMappingsCount(data.lidMappingsCount);
+      }
+      await loadGroups();
+      const summary = `রিয়েল-টাইম স্ক্যান সম্পন্ন: ${data.contactsCount ?? data.contacts?.length ?? 0} কন্টাক্ট, ${data.groupsCount ?? 0} গ্রুপ, ${data.lidMappingsCount ?? 0} LID ম্যাপ।`;
+      setContactActionNote(summary);
+      flashSaved(summary);
+    } catch (err) {
+      setRuleError((err as Error).message || 'Directory scan failed.');
+    } finally {
+      setIsScanningDirectory(false);
+    }
+  }
+
+  async function handleSaveUnsavedContact(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newContactPhone.trim()) {
+      setRuleError('সেভ করার জন্য সঠিক ফোন নাম্বার লিখুন।');
+      return;
+    }
+    setIsSavingContact(true);
+    setRuleError(null);
+    setContactActionNote(null);
+    try {
+      const res = await authFetch('/api/contacts/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone: newContactPhone.trim(),
+          name: newContactName.trim() || undefined,
+          startLongChat: newContactStartLongChat,
+          initialMessage: newContactInitialMsg.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setRuleError(data.message || data.error || 'নাম্বার সেভ করা যায়নি।');
+        return;
+      }
+      if (Array.isArray(data.contacts)) {
+        setKnownContacts(data.contacts);
+      }
+      if (data.config?.contactPolicies) {
+        contactPoliciesRef.current = data.config.contactPolicies;
+        await onUpdateConfig({ contactPolicies: data.config.contactPolicies });
+      }
+      setNewContactPhone('');
+      setNewContactName('');
+      setNewContactInitialMsg('');
+      const msg = data.message || `${data.name} (+${data.phone}) সেভ হয়েছে।`;
+      setContactActionNote(msg);
+      flashSaved(msg);
+    } catch (err) {
+      setRuleError((err as Error).message || 'নাম্বার সেভ করতে সমস্যা হয়েছে।');
+    } finally {
+      setIsSavingContact(false);
+    }
+  }
+
+  async function handleQuickActivateLongChat(contact: KnownContactItem) {
+    if (!contact.phone) {
+      setRuleError('এই মেম্বারের আসল ফোন নাম্বার এখনো ম্যাপ হয়নি—আগে Scan Now চাপুন।');
+      return;
+    }
+    setIsSavingContact(true);
+    setRuleError(null);
+    try {
+      const res = await authFetch('/api/contacts/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone: contact.phone,
+          name: contact.name,
+          startLongChat: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setRuleError(data.message || data.error || 'Long-Engage চালু করা যায়নি।');
+        return;
+      }
+      if (Array.isArray(data.contacts)) {
+        setKnownContacts(data.contacts);
+      }
+      if (data.config?.contactPolicies) {
+        contactPoliciesRef.current = data.config.contactPolicies;
+        await onUpdateConfig({ contactPolicies: data.config.contactPolicies });
+      }
+      const msg = `${contact.name} (+${contact.phone})-এর সাথে Long-Term AI চ্যাট চালু হয়েছে!`;
+      setContactActionNote(msg);
+      flashSaved(msg);
+    } catch (err) {
+      setRuleError((err as Error).message || 'Long-Engage error.');
+    } finally {
+      setIsSavingContact(false);
     }
   }
 
@@ -775,6 +901,14 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
           smartEscalationEnabled: data.config.smartEscalationEnabled,
           conditionalVisionEnabled: data.config.conditionalVisionEnabled,
           cognitiveReflectionEnabled: data.config.cognitiveReflectionEnabled,
+          cooldownMs: data.config.cooldownMs,
+          dmCooldownAuto: data.config.dmCooldownAuto,
+          groupCooldownMs: data.config.groupCooldownMs,
+          groupCooldownAuto: data.config.groupCooldownAuto,
+          botGuardEnabled: data.config.botGuardEnabled,
+          botModerationReplyEnabled: data.config.botModerationReplyEnabled,
+          botStaticFallbackEnabled: data.config.botStaticFallbackEnabled,
+          callAutoReplyEnabled: data.config.callAutoReplyEnabled,
         });
       }
     } catch (err) {
@@ -918,6 +1052,109 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
         </div>
       )}
 
+      {/* Separate Bot Guard Machine vs Auto-Reply Machine vs AI Brain */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900">
+              Machine Separation: Bot Guard vs Bot Reply vs AI Brain (আলাদা নিয়ন্ত্রণ)
+            </h2>
+            <p className="mt-1 text-sm text-slate-600">
+              এখানে <span className="font-medium text-slate-900">Bot Guard</span> (অ্যান্টি-লিঙ্ক, স্টিকার, বাজে শব্দ ডিলিট) এবং{' '}
+              <span className="font-medium text-slate-900">Bot Reply / AI Brain</span> সম্পূর্ণ আলাদা সুইচ—কোনো ফিচার মুছে না দিয়েই শুধু রিপ্লাই বন্ধ বা নীরব ডিলিট চালু রাখতে পারবেন।
+            </p>
+          </div>
+          <span className="text-xs font-mono text-slate-500 whitespace-nowrap">
+            .botguard · .modreply · .staticreply · .callreply
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+          {[
+            {
+              key: 'botGuardEnabled' as const,
+              title: '1. Bot Guard Machine (Anti-Link / Sticker / BadWord)',
+              desc: 'চালু থাকলে গ্রুপে লিঙ্ক, নিষিদ্ধ স্টিকার, স্টিকার-ফ্লাড ও বাজে শব্দ ডিলিট করবে—অটোরিপ্লাই বন্ধ থাকলেও এটি কাজ করবে।',
+              value: config.botGuardEnabled !== false,
+              onLabel: 'Guard: ON',
+              offLabel: 'Guard: OFF',
+              toastOn: 'Bot Guard Machine চালু হয়েছে।',
+              toastOff: 'Bot Guard Machine বন্ধ হয়েছে।',
+            },
+            {
+              key: 'botModerationReplyEnabled' as const,
+              title: '2. Group Guard Warning Reply (Silent Delete সুইচ)',
+              desc: 'OFF রাখলে (Silent Delete) লিঙ্ক/স্টিকার ডিলিট করবে ঠিকই, কিন্তু গ্রুপে কোনো সতর্কতা রিপ্লাই পোস্ট করবে না।',
+              value: config.botModerationReplyEnabled !== false,
+              onLabel: 'Warnings: ON',
+              offLabel: 'Silent Delete (No Reply)',
+              toastOn: 'গ্রুপ গার্ড ওয়ার্নিং রিপ্লাই ON।',
+              toastOff: 'Silent Delete Mode চালু — ডিলিট করে চুপ থাকবে।',
+            },
+            {
+              key: 'botStaticFallbackEnabled' as const,
+              title: '3. Static / Offline Bot Fallback Replies',
+              desc: 'OFF রাখলে AI বন্ধ থাকলে বা কাজ না করলে বট কোনো রেডিমেড/অফলাইন টেক্সট রিপ্লাই দেবে না।',
+              value: config.botStaticFallbackEnabled !== false,
+              onLabel: 'Bot Fallback: ON',
+              offLabel: 'Bot Fallback: OFF',
+              toastOn: 'Static/Offline Bot Reply ON করা হয়েছে।',
+              toastOff: 'Static/Offline Bot Reply OFF করা হয়েছে।',
+            },
+            {
+              key: 'aiAssistantEnabled' as const,
+              title: '4. Multi-Provider AI Brain (Gemini / Groq / OpenRouter / HF)',
+              desc: 'AI স্মার্ট চ্যাটিং ও গ্রুপ ক্লোনের মূল ব্রেইন। চাইলে শুধু AI চালু/বন্ধ করতে পারেন।',
+              value: config.aiAssistantEnabled,
+              onLabel: 'AI Brain: ON',
+              offLabel: 'AI Brain: OFF',
+              toastOn: 'AI Brain ON করা হয়েছে।',
+              toastOff: 'AI Brain OFF করা হয়েছে।',
+            },
+            {
+              key: 'callAutoReplyEnabled' as const,
+              title: '5. Incoming Call Auto-Reply SMS',
+              desc: 'WhatsApp-এ ভয়েস বা ভিডিও কল এলে ব্যস্ততার অটো-SMS পাঠাবে কিনা (OFF করলে শুধু কল লগ হবে)।',
+              value: config.callAutoReplyEnabled !== false,
+              onLabel: 'Call Reply: ON',
+              offLabel: 'Call Reply: OFF',
+              toastOn: 'Incoming Call Auto-Reply ON।',
+              toastOff: 'Incoming Call Auto-Reply OFF (শুধু লগ হবে)।',
+            },
+          ].map((item) => (
+            <div
+              key={item.key}
+              className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 flex flex-col justify-between gap-3"
+            >
+              <div>
+                <div className="font-semibold text-slate-900">{item.title}</div>
+                <p className="mt-1 text-[11px] text-slate-600 leading-relaxed">{item.desc}</p>
+              </div>
+              <button
+                type="button"
+                disabled={busyKey === `sep_${item.key}`}
+                onClick={() =>
+                  void safeUpdate(
+                    { [item.key]: !item.value },
+                    `sep_${item.key}`,
+                    !item.value ? item.toastOn : item.toastOff
+                  )
+                }
+                className={`w-full py-2 px-3 rounded-lg font-semibold border transition-colors cursor-pointer disabled:opacity-60 ${
+                  item.value
+                    ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                    : item.key === 'botModerationReplyEnabled'
+                      ? 'bg-amber-600 text-white border-amber-600 hover:bg-amber-700'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                {item.value ? item.onLabel : item.offLabel}
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+
       {/* Private Bengali Auto-Reply Assistant */}
       <section className="bg-white border border-slate-200 rounded-xl p-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-200">
@@ -932,22 +1169,34 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
           </div>
           <div className="flex items-center gap-3 shrink-0">
             <select
-              value={config.cooldownMs}
-              onChange={(e) =>
-                void safeUpdate(
-                  { cooldownMs: Number(e.target.value) },
-                  'cooldown',
-                  'Cooldown interval saved.'
-                )
-              }
+              value={config.dmCooldownAuto !== false ? 'auto' : String(config.cooldownMs ?? 0)}
+              onChange={(e) => {
+                const raw = e.target.value;
+                if (raw === 'auto') {
+                  void safeUpdate(
+                    { dmCooldownAuto: true },
+                    'cooldown',
+                    'DM Smart Auto Cooldown (1s–120s) enabled.'
+                  );
+                } else {
+                  void safeUpdate(
+                    { dmCooldownAuto: false, cooldownMs: Number(raw) },
+                    'cooldown',
+                    'Numeric DM cooldown interval saved.'
+                  );
+                }
+              }}
               className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
               aria-label="Cooldown interval"
             >
-              <option value={0}>Instant (No Cooldown)</option>
-              <option value={3000}>3s Cooldown</option>
-              <option value={30000}>30s Cooldown</option>
-              <option value={60000}>60s Cooldown</option>
-              <option value={300000}>5m Cooldown</option>
+              <option value="auto">Auto (Smart 1s–120s · AI Algorithm)</option>
+              <option value="0">Instant (No Cooldown)</option>
+              <option value="3000">3s Cooldown</option>
+              <option value="15000">15s Cooldown</option>
+              <option value="30000">30s Cooldown</option>
+              <option value="60000">60s Cooldown</option>
+              <option value="120000">120s (2m) Cooldown</option>
+              <option value="300000">5m Cooldown</option>
             </select>
 
             <button
@@ -1136,10 +1385,10 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
               {selfChatHistory.length === 0 ? (
                 <div className="h-full flex flex-col items-center justify-center text-center px-4 text-xs text-slate-500 space-y-1.5">
                   <p className="font-medium text-slate-700">আপনার নিজের নাম্বারে সরাসরি চ্যাট করতে নিচে লিখুন অথবা WhatsApp-এ "Message Yourself"-এ মেসেজ/ভিডিও দিন।</p>
-                  <p>সম্পূর্ণ ০ টোকেন ও লো-র‍্যাম (সর্বোচ্চ ২৫ টার্ন বাফার) মোডে চলবে।</p>
+                  <p>সর্বোচ্চ ৫০ টার্ন স্থায়ী মেমোরি, অটো-স্ক্যান ও নতুন নাম্বার সেভ/লং-চ্যাট সাপোর্ট সহ।</p>
                 </div>
               ) : (
-                selfChatHistory.slice(-10).map((turn) => (
+                selfChatHistory.slice(-25).map((turn) => (
                   <div
                     key={turn.id}
                     className={`flex ${turn.role === 'owner' ? 'justify-end' : 'justify-start'}`}
@@ -1379,6 +1628,192 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
                     </div>
                   ))
               )}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Real-Time WhatsApp Directory (Name + Phone + LID) & Unsaved Number Long-Chat */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="p-6 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
+              <Users className="w-4 h-4 text-emerald-600" />
+              Real-Time Account Finder (Name + Phone + LID) &amp; Unsaved Number Long-Chat
+            </h2>
+            <p className="mt-1 text-sm text-slate-600">
+              সব চ্যাট, গ্রুপ ও <span className="font-mono text-slate-800">@lid</span> রিয়েল-টাইমে স্ক্যান করে নাম, আসল ফোন নাম্বার ও ID একসাথে সংরক্ষণ করে—আনসেভড নাম্বার সেভ করে সরাসরি লং-টার্ম অটো-চ্যাট চালু করা যাবে।
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span className="px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200 bg-slate-50 text-slate-700">
+              {knownContacts.length} Contacts · {knownGroups.length} Groups · {lidMappingsCount} LID Maps
+            </span>
+            <button
+              type="button"
+              disabled={isScanningDirectory}
+              onClick={() => void handleScanDirectory()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isScanningDirectory ? 'animate-spin' : ''}`} />
+              {isScanningDirectory ? 'স্ক্যান হচ্ছে...' : 'Scan WhatsApp Now'}
+            </button>
+          </div>
+        </div>
+
+        <div className="p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 bg-slate-50/40">
+          {/* Left: Save Unsaved Number & Start Long-Term Chat */}
+          <form
+            onSubmit={(e) => void handleSaveUnsavedContact(e)}
+            className="lg:col-span-5 space-y-3 bg-white border border-slate-200 rounded-xl p-4"
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 uppercase tracking-wide">
+              <UserPlus className="w-4 h-4 text-emerald-600" />
+              Save New / Unsaved Number &amp; Start Chat
+            </div>
+            <p className="text-xs text-slate-500">
+              অচেনা নাম্বার WhatsApp-এ আছে কিনা যাচাই করে নাম + LID সহ অ্যালগরিদমে সেভ করবে এবং চাইলে প্রথম মেসেজ পাঠিয়ে লং-চ্যাট চালু করবে।
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700 mb-1">Phone Number *</label>
+                <input
+                  type="text"
+                  value={newContactPhone}
+                  onChange={(e) => setNewContactPhone(e.target.value)}
+                  placeholder="01712345678"
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700 mb-1">Name (Optional)</label>
+                <input
+                  type="text"
+                  value={newContactName}
+                  onChange={(e) => setNewContactName(e.target.value)}
+                  placeholder="যেমন: তানভীর / ক্লায়েন্ট"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                Optional First Opener SMS (খালি রাখলে শুধু সেভ/পলিসি হবে)
+              </label>
+              <input
+                type="text"
+                value={newContactInitialMsg}
+                onChange={(e) => setNewContactInitialMsg(e.target.value)}
+                placeholder="যেমন: আসসালামু আলাইকুম ভাই, কেমন আছেন?"
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={newContactStartLongChat}
+                onChange={(e) => setNewContactStartLongChat(e.target.checked)}
+                className="h-4 w-4 accent-emerald-600"
+              />
+              <span>Activate Long-Term Autonomous AI Chat (long_engage)</span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={isSavingContact || !newContactPhone.trim()}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              {isSavingContact ? 'যাচাই ও সেভ হচ্ছে...' : 'Verify, Save & Apply'}
+            </button>
+
+            {contactActionNote && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                {contactActionNote}
+              </div>
+            )}
+          </form>
+
+          {/* Right: Search & Inspect Name + Phone + LID */}
+          <div className="lg:col-span-7 space-y-3 bg-white border border-slate-200 rounded-xl p-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-slate-800 uppercase tracking-wide">
+                Unified Identity Directory (Name · Phone · LID)
+              </div>
+              <div className="relative flex-1 sm:max-w-xs">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={directoryQuery}
+                  onChange={(e) => setDirectoryQuery(e.target.value)}
+                  placeholder="নাম, নাম্বার বা LID খুঁজুন..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                />
+              </div>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-lg">
+              {(() => {
+                const q = directoryQuery.trim().toLowerCase();
+                const filtered = knownContacts
+                  .filter((c) => {
+                    if (!q) return true;
+                    return (
+                      c.name.toLowerCase().includes(q) ||
+                      (c.phone || '').toLowerCase().includes(q) ||
+                      (c.lid || '').toLowerCase().includes(q) ||
+                      c.jid.toLowerCase().includes(q)
+                    );
+                  })
+                  .slice(0, 60);
+                if (filtered.length === 0) {
+                  return (
+                    <div className="p-6 text-center text-xs text-slate-500">
+                      কোনো কন্টাক্ট মেলেনি। WhatsApp কানেক্ট করে &ldquo;Scan WhatsApp Now&rdquo; চাপুন।
+                    </div>
+                  );
+                }
+                return filtered.map((c) => {
+                  const isLong = (config.contactPolicies || []).some(
+                    (p) =>
+                      p.mode === 'long_engage' &&
+                      ((c.phone && p.phone === c.phone) || p.jid === c.jid)
+                  );
+                  return (
+                    <div key={`${c.jid}_${c.lid || ''}`} className="p-2.5 flex items-center justify-between gap-3 text-xs hover:bg-slate-50">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900 truncate flex items-center gap-1.5">
+                          <span>{c.name}</span>
+                          {c.saved && (
+                            <span className="px-1.5 py-0.5 text-[10px] rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              Saved
+                            </span>
+                          )}
+                          {isLong && (
+                            <span className="px-1.5 py-0.5 text-[10px] rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              Long Chat
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                          {c.phone ? `+${c.phone}` : 'Phone pending'} · {c.lid ? `LID: ${c.lid.split('@')[0]}` : c.jid}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isSavingContact || !c.phone}
+                        onClick={() => void handleQuickActivateLongChat(c)}
+                        className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-slate-200 bg-white hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-200 text-slate-700 shrink-0 cursor-pointer disabled:opacity-40"
+                      >
+                        {isLong ? 'Long Chat Active' : 'Start Long Chat'}
+                      </button>
+                    </div>
+                  );
+                });
+              })()}
             </div>
           </div>
         </div>
@@ -1739,22 +2174,33 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
               Group Text Cooldown
             </label>
             <select
-              value={config.groupCooldownMs ?? 6000}
-              onChange={(e) =>
-                void safeUpdate(
-                  { groupCooldownMs: Number(e.target.value) },
-                  'group_cooldown',
-                  'Group cooldown saved.'
-                )
-              }
+              value={config.groupCooldownAuto !== false ? 'auto' : String(config.groupCooldownMs ?? 6000)}
+              onChange={(e) => {
+                const raw = e.target.value;
+                if (raw === 'auto') {
+                  void safeUpdate(
+                    { groupCooldownAuto: true },
+                    'group_cooldown',
+                    'Group Smart Auto Cooldown (1s–120s) enabled.'
+                  );
+                } else {
+                  void safeUpdate(
+                    { groupCooldownAuto: false, groupCooldownMs: Number(raw) },
+                    'group_cooldown',
+                    'Numeric group cooldown saved.'
+                  );
+                }
+              }}
               className="mt-1.5 w-full px-3.5 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
             >
-              <option value={0}>Instant (No Cooldown)</option>
-              <option value={3000}>3s Cooldown</option>
-              <option value={6000}>6s Cooldown (Balanced)</option>
-              <option value={15000}>15s Cooldown</option>
-              <option value={30000}>30s Cooldown</option>
-              <option value={60000}>60s Cooldown</option>
+              <option value="auto">Auto (Smart 1s–120s · Conversation Pace)</option>
+              <option value="0">Instant (No Cooldown)</option>
+              <option value="3000">3s Cooldown</option>
+              <option value="6000">6s Cooldown (Balanced)</option>
+              <option value="15000">15s Cooldown</option>
+              <option value="30000">30s Cooldown</option>
+              <option value="60000">60s Cooldown</option>
+              <option value="120000">120s (2m) Cooldown</option>
             </select>
           </div>
 

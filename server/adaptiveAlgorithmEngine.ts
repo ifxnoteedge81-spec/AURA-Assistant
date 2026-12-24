@@ -29,6 +29,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  computeSmartConversationPacing,
+  type ConversationDepthMode,
+} from './humanPacing.ts';
 
 export type PronounRegister = 'tui' | 'tumi' | 'apni' | 'mixed' | 'unknown';
 export type RelationshipTier =
@@ -164,9 +168,23 @@ interface PersistedLearningBrain {
   updatedAt: string;
 }
 
+export interface UnifiedIdentityNode {
+  jid: string;
+  lid?: string;
+  phone: string;
+  name: string;
+  isGroup?: boolean;
+  saved?: boolean;
+}
+
 export interface PreSendDecisionEvaluation {
+  canonicalJid: string;
   stateBefore: ConversationState;
   stateAfter: ConversationState;
+  conversationMode: ConversationDepthMode;
+  recommendedCooldownMs: number;
+  recommendedDelayMs: number;
+  depthPromptGuidance: string;
   priorityTier: PriorityTier;
   slaScore: number;
   confidenceScore: number;
@@ -393,6 +411,10 @@ export class AdaptiveAlgorithmEngine {
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly inFlightLocks = new Map<string, number>();
   private readonly recentBotReplies = new Map<string, PendingBotReplySnapshot>();
+  private readonly lidToCanonicalJid = new Map<string, string>();
+  private readonly phoneToCanonicalJid = new Map<string, string>();
+  private readonly identityNodes = new Map<string, UnifiedIdentityNode>();
+  private readonly recentReplyTimestamps = new Map<string, number[]>();
   private persistenceHooks: AdaptiveEnginePersistenceHooks = {};
 
   constructor(storePath = DEFAULT_STORE_PATH) {
@@ -403,6 +425,140 @@ export class AdaptiveAlgorithmEngine {
 
   public setPersistenceHooks(hooks: AdaptiveEnginePersistenceHooks) {
     this.persistenceHooks = hooks;
+  }
+
+  /**
+   * Synchronizes real-time WhatsApp contacts, @lid <-> phone mappings, and groups
+   * directly into the Algorithm so persona cards, state machine, cooldowns, and
+   * lookups resolve Name, Phone, JID, and @lid as ONE unified identity.
+   */
+  public syncIdentityDirectory(
+    contacts: UnifiedIdentityNode[],
+    groups: Array<{ jid: string; name: string }> = []
+  ) {
+    for (const c of contacts) {
+      const cleanJid = String(c.jid || '').split(':')[0].trim();
+      const cleanLid = c.lid ? String(c.lid).split(':')[0].trim() : undefined;
+      const phone = String(c.phone || '').replace(/\D/g, '');
+      const canonicalJid = phone ? `${phone}@s.whatsapp.net` : cleanJid;
+      if (!canonicalJid) continue;
+
+      const existing = this.identityNodes.get(canonicalJid);
+      const cleanName = String(c.name || '').trim();
+      const bestName =
+        cleanName && !/^\+?\d{5,}$/.test(cleanName)
+          ? cleanName
+          : existing?.name && !/^\+?\d{5,}$/.test(existing.name)
+            ? existing.name
+            : cleanName || existing?.name || (phone ? `+${phone}` : canonicalJid.split('@')[0]);
+
+      const node: UnifiedIdentityNode = {
+        jid: canonicalJid,
+        lid: cleanLid || existing?.lid,
+        phone: phone || existing?.phone || '',
+        name: bestName,
+        isGroup: false,
+        saved: Boolean(c.saved || existing?.saved),
+      };
+      this.identityNodes.set(canonicalJid, node);
+      if (phone) {
+        this.phoneToCanonicalJid.set(phone.slice(-10), canonicalJid);
+        this.phoneToCanonicalJid.set(phone, canonicalJid);
+      }
+      if (node.lid) {
+        const lidKey = node.lid.split('@')[0].split(':')[0];
+        if (lidKey) this.lidToCanonicalJid.set(lidKey, canonicalJid);
+        this.lidToCanonicalJid.set(node.lid.toLowerCase(), canonicalJid);
+      }
+
+      // Merge orphaned @lid persona card / state into canonical @s.whatsapp.net card
+      if (node.lid && phone) {
+        const oldLidChatId = sanitizeChatKey(node.lid);
+        const newPnChatId = sanitizeChatKey(canonicalJid);
+        if (oldLidChatId !== newPnChatId && this.state.contactCards[oldLidChatId] && !this.state.contactCards[newPnChatId]) {
+          const oldCard = this.state.contactCards[oldLidChatId];
+          this.state.contactCards[newPnChatId] = {
+            ...oldCard,
+            chatId: newPnChatId,
+            contactJid: canonicalJid,
+            displayName: bestName || oldCard.displayName,
+          };
+          delete this.state.contactCards[oldLidChatId];
+          this.scheduleSave();
+        }
+      }
+    }
+
+    for (const g of groups) {
+      if (!g.jid) continue;
+      this.identityNodes.set(g.jid, {
+        jid: g.jid,
+        phone: '',
+        name: (g.name || g.jid).trim(),
+        isGroup: true,
+      });
+    }
+  }
+
+  public resolveCanonicalJid(rawJid: string, fallbackPhone?: string): string {
+    const clean = String(rawJid || '').split(':')[0].trim();
+    if (!clean) return fallbackPhone ? `${String(fallbackPhone).replace(/\D/g, '')}@s.whatsapp.net` : '';
+    if (clean.endsWith('@g.us')) return clean;
+
+    if (clean.toLowerCase().endsWith('@lid')) {
+      const lidDigits = clean.split('@')[0];
+      const byExact = this.lidToCanonicalJid.get(clean.toLowerCase()) || this.lidToCanonicalJid.get(lidDigits);
+      if (byExact) return byExact;
+    }
+
+    const rawDigits = String(fallbackPhone || (clean.endsWith('@s.whatsapp.net') ? clean.split('@')[0] : '')).replace(/\D/g, '');
+    if (rawDigits.length >= 7) {
+      const mapped = this.phoneToCanonicalJid.get(rawDigits) || this.phoneToCanonicalJid.get(rawDigits.slice(-10));
+      if (mapped) return mapped;
+      return `${rawDigits}@s.whatsapp.net`;
+    }
+    return clean;
+  }
+
+  public resolveIdentityQuery(query: string): UnifiedIdentityNode | null {
+    const raw = String(query || '').trim();
+    if (!raw) return null;
+    const lower = raw.toLowerCase();
+    const digits = raw.replace(/\D/g, '');
+
+    if (this.identityNodes.has(raw)) return this.identityNodes.get(raw)!;
+    if (digits) {
+      const byLid = this.lidToCanonicalJid.get(digits) || this.lidToCanonicalJid.get(`${digits}@lid`);
+      if (byLid && this.identityNodes.has(byLid)) return this.identityNodes.get(byLid)!;
+      const byPn = this.phoneToCanonicalJid.get(digits) || (digits.length >= 8 ? this.phoneToCanonicalJid.get(digits.slice(-10)) : undefined);
+      if (byPn && this.identityNodes.has(byPn)) return this.identityNodes.get(byPn)!;
+    }
+
+    let partialHit: UnifiedIdentityNode | null = null;
+    for (const node of this.identityNodes.values()) {
+      const nLower = node.name.toLowerCase();
+      if (nLower === lower) return node;
+      if (!partialHit && lower.length >= 2 && (nLower.includes(lower) || lower.includes(nLower))) {
+        partialHit = node;
+      }
+    }
+    return partialHit;
+  }
+
+  public getRecentRepliesInWindowCount(chatJid: string, windowMs = 3 * 60_000): number {
+    const canonical = this.resolveCanonicalJid(chatJid);
+    const now = Date.now();
+    const list = (this.recentReplyTimestamps.get(canonical) || []).filter((ts) => now - ts <= windowMs);
+    this.recentReplyTimestamps.set(canonical, list);
+    return list.length;
+  }
+
+  public recordReplyPaceTimestamp(chatJid: string) {
+    const canonical = this.resolveCanonicalJid(chatJid);
+    const now = Date.now();
+    const list = (this.recentReplyTimestamps.get(canonical) || []).filter((ts) => now - ts <= 5 * 60_000);
+    list.push(now);
+    this.recentReplyTimestamps.set(canonical, list.slice(-20));
   }
 
   public hydrateFromExternalState(raw: Record<string, unknown> | null | undefined) {
@@ -581,7 +737,8 @@ export class AdaptiveAlgorithmEngine {
   // --------------------------------------------------------------------------
 
   public recordBotReplyForDiffWatch(contactJid: string, contactName: string, botReplyText: string) {
-    const chatId = sanitizeChatKey(contactJid);
+    const canonical = this.resolveCanonicalJid(contactJid);
+    const chatId = sanitizeChatKey(canonical);
     const clean = redactForLearningOrAudit(botReplyText, 220);
     if (!clean) return;
     this.recentBotReplies.set(chatId, {
@@ -592,7 +749,8 @@ export class AdaptiveAlgorithmEngine {
   }
 
   private getOrCreateCard(contactJid: string, displayName?: string): ContactPersonaCard {
-    const chatId = sanitizeChatKey(contactJid);
+    const canonical = this.resolveCanonicalJid(contactJid);
+    const chatId = sanitizeChatKey(canonical);
     const existing = this.state.contactCards[chatId];
     if (existing) {
       if (displayName && displayName.trim() && !/^\+?\d+$/.test(displayName.trim())) {
@@ -855,7 +1013,8 @@ export class AdaptiveAlgorithmEngine {
     contactName?: string;
     isGroup?: boolean;
   }): StylePromptContext {
-    const chatId = sanitizeChatKey(params.contactJid);
+    const canonical = this.resolveCanonicalJid(params.contactJid);
+    const chatId = sanitizeChatKey(canonical);
     const gv = this.state.globalVoice;
     const card = !params.isGroup ? this.state.contactCards[chatId] : undefined;
     const lines: string[] = [];
@@ -963,18 +1122,29 @@ export class AdaptiveAlgorithmEngine {
     usedFallback: boolean;
     hasPriorMemory: boolean;
     isGroup?: boolean;
+    isDirectlyAddressed?: boolean;
+    isLongEngage?: boolean;
     ownerName?: string;
     isFirstTimeUnknown?: boolean;
   }): PreSendDecisionEvaluation {
     const nowMs = Date.now();
-    const chatId = sanitizeChatKey(params.contactJid);
+    const canonicalJid = this.resolveCanonicalJid(params.contactJid);
+    const chatId = sanitizeChatKey(canonicalJid);
     const prevRec = this.state.states[chatId];
     const stateBefore: ConversationState =
       prevRec && nowMs - prevRec.lastTransitionAtMs <= STATE_IDLE_EXPIRY_MS ? prevRec.state : 'idle';
 
+    const pacing = computeSmartConversationPacing({
+      incomingText: params.incomingText,
+      isGroup: params.isGroup,
+      isDirectlyAddressed: params.isDirectlyAddressed,
+      recentBotRepliesInWindow: this.getRecentRepliesInWindowCount(canonicalJid),
+      isLongEngage: params.isLongEngage,
+    });
+
     const mood = detectSenderMood(params.incomingText);
     const stateAfter = this.classifyNextState(params.incomingText, mood);
-    const card = !params.isGroup ? this.getOrCreateCard(params.contactJid, params.contactName) : undefined;
+    const card = !params.isGroup ? this.getOrCreateCard(canonicalJid, params.contactName) : undefined;
     if (card) {
       card.lastSenderMood = mood;
       card.lastUpdatedAt = new Date().toISOString();
@@ -1111,13 +1281,18 @@ export class AdaptiveAlgorithmEngine {
     this.scheduleSave();
 
     return {
+      canonicalJid,
       stateBefore,
       stateAfter: nextState,
+      conversationMode: pacing.mode,
+      recommendedCooldownMs: pacing.recommendedCooldownMs,
+      recommendedDelayMs: pacing.recommendedReplyDelayMs,
+      depthPromptGuidance: pacing.promptGuidance,
       priorityTier,
       slaScore,
       confidenceScore,
       escalationAction,
-      reasons,
+      reasons: [...reasons, `pace:${pacing.mode}:${Math.round(pacing.recommendedCooldownMs / 1000)}s`],
       safeHoldingReply,
       escalationAlertText,
     };
@@ -1174,7 +1349,8 @@ export class AdaptiveAlgorithmEngine {
   }
 
   public getContactCard(contactJid: string): ContactPersonaCard | null {
-    return this.state.contactCards[sanitizeChatKey(contactJid)] || null;
+    const canonical = this.resolveCanonicalJid(contactJid);
+    return this.state.contactCards[sanitizeChatKey(canonical)] || this.state.contactCards[sanitizeChatKey(contactJid)] || null;
   }
 
   public getStatusSnapshot() {
@@ -1199,6 +1375,7 @@ export class AdaptiveAlgorithmEngine {
         },
         lastObservedAt: gv.lastObservedAt,
       },
+      identityGraphCount: this.identityNodes.size,
       learnedContactsCount: Object.keys(this.state.contactCards).length,
       correctionsCount: this.state.corrections.length,
       activeStatesCount: Object.keys(this.state.states).length,

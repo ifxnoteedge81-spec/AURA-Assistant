@@ -890,6 +890,7 @@ export async function generateExecutiveAssistantReply(params: {
   contactPolicy?: { mode: ContactPolicyMode; note?: string };
   learnedStyleBlock?: string;
   cognitiveRecallBlock?: string;
+  conversationDepthGuidance?: string;
 }): Promise<AssistantGenerationResult> {
   const {
     ai = null,
@@ -907,6 +908,7 @@ export async function generateExecutiveAssistantReply(params: {
     contactPolicy,
     learnedStyleBlock = '',
     cognitiveRecallBlock = '',
+    conversationDepthGuidance = '',
   } = params;
 
   const existingTurns = memory?.turns || [];
@@ -981,6 +983,7 @@ export async function generateExecutiveAssistantReply(params: {
       : '',
     learnedStyleBlock ? `${learnedStyleBlock}\n` : '',
     cognitiveRecallBlock ? `${cognitiveRecallBlock}\n` : '',
+    conversationDepthGuidance ? `CONVERSATION DEPTH & PACING DIRECTIVE:\n${conversationDepthGuidance}\n` : '',
     isNewSession
       ? `CONVERSATION ENTRY RULE: Acknowledge naturally while letting them know Sir is busy/away and you are his personal assistant (general vibe inspiration only, NEVER copy verbatim: "${settings.firstGreetingTemplate || DEFAULT_FIRST_GREETING}").`
       : 'ONGOING CONVERSATION RULE: Do NOT repeat "Sir is busy/offline" boilerplate unless asked. Continue the human conversation seamlessly.',
@@ -988,7 +991,7 @@ export async function generateExecutiveAssistantReply(params: {
     '- Reply strictly using text SMS only — NEVER send or claim to attach images, stickers, videos, or voice notes back.',
     '- When the incoming message includes a Zero-Token Media Context tag ([ফটো/ছবি...], [ভিডিও...], [স্টিকার...], [স্টোরি/Status...], [রিয়্যাক্ট...]), react completely naturally according to context: praise great scenery/positive posts, honestly critique dark/blurry/bad ones, laugh/tease funny memes or stickers, debate logical screenshots with sharp reasoning, and if it is a personal portrait photo, warmly compliment how genuinely great/stunning they look ("দেখতে ভীষণ সুন্দর").',
     '- Reply in the exact language/script/dialect the sender used (Bengali, Banglish, or English).',
-    '- Write 1–3 expressive, witty, emotionally alive WhatsApp sentences. Never sound robotic or generic.',
+    '- Match message length & depth naturally: ultra-short casual pings get crisp 1-line replies; thoughtful/logical questions get sharp, well-reasoned 2–3 sentence replies. Never sound robotic.',
     '- Never reuse or paraphrase previous replies.',
     recentAssistantReplies.length > 0
       ? `Previously sent replies (DO NOT repeat):\n${recentAssistantReplies.map((r) => `- "${r}"`).join('\n')}`
@@ -1495,6 +1498,8 @@ export async function generateGroupCloneAction(params: {
   canTextReply: boolean;
   dictionaryEntries: DictionaryEntry[];
   learnedStyleBlock?: string;
+  conversationDepthGuidance?: string;
+  participantRosterHint?: string;
 }): Promise<GroupCloneResult> {
   const {
     ai = null,
@@ -1515,6 +1520,8 @@ export async function generateGroupCloneAction(params: {
     isDirectlyAddressed,
     canTextReply,
     dictionaryEntries,
+    conversationDepthGuidance = '',
+    participantRosterHint = '',
   } = params;
 
   const existingTurns = memory?.turns || [];
@@ -1563,7 +1570,7 @@ export async function generateGroupCloneAction(params: {
 
   if (
     !settings.aiAssistantEnabled ||
-    (!canUseGemini && !canUseOpenRouter) ||
+    (!canUseGemini && !canUseGroq && !canUseOpenRouter && !canUseHuggingFace) ||
     (!isDirectlyAddressed &&
       !isTargetedSpeaker &&
       ((mode === 'smart_blend' && isFillerOrEmojiOnly) || !canTextReply)) ||
@@ -1642,6 +1649,8 @@ export async function generateGroupCloneAction(params: {
     '',
     ...(directiveInstructions.length > 0 ? [...directiveInstructions, ''] : []),
     ...(params.learnedStyleBlock ? [params.learnedStyleBlock, ''] : []),
+    ...(conversationDepthGuidance ? [`CONVERSATION DEPTH & PACING DIRECTIVE:\n${conversationDepthGuidance}`, ''] : []),
+    ...(participantRosterHint ? [`KNOWN GROUP PARTICIPANTS CONTEXT:\n${participantRosterHint}`, ''] : []),
     'HUMAN GROUP TEXTING SKILLS:',
     '- Reply strictly using text SMS (+ optional emoji reaction) — NEVER send or attach stickers, photos, or videos back.',
     '- When you see a Zero-Token Media tag ([ফটো...], [ভিডিও...], [স্টিকার...], [স্টোরি...], [রিয়্যাক্ট...]), react naturally like a real friend: praise good content, roast or critique bad/dark/blurry uploads, laugh at funny stickers/memes, debate logical points, and genuinely compliment portrait photos ("দেখতে ভীষণ সুন্দর") without sounding creepy.',
@@ -1843,7 +1852,21 @@ export async function generateGroupCloneAction(params: {
   try {
     parsed = JSON.parse(extractJsonObject(rawOutputText || '{}')) as Partial<GroupCloneResult>;
   } catch {
-    // fallback below
+    const cleanRaw = (rawOutputText || '').trim();
+    if (
+      (providerUsed === 'openrouter' || providerUsed === 'groq' || providerUsed === 'huggingface') &&
+      cleanRaw &&
+      !cleanRaw.startsWith('{')
+    ) {
+      parsed = {
+        action: canTextReply || isDirectlyAddressed ? 'reply' : 'silent',
+        replyText: cleanRaw,
+        reactionEmoji: '',
+        shouldQuote: isDirectlyAddressed,
+        detectedDistrict: memory?.detectedDistrict || 'Standard',
+        reason: `Natural ${providerUsed} reply`,
+      };
+    }
   }
 
   const rawAction = String(parsed.action || '').trim().toLowerCase();

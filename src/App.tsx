@@ -103,6 +103,7 @@ const DEFAULT_STATUS: BotStatusResponse = {
       '১. যুক্তি ও বুদ্ধিমত্তা: অন্ধভাবে হ্যাঁ-তে হ্যাঁ মেলাবেন না। কেউ ভুল দাবি, অযৌক্তিক কথা বা মজা করলে চ্যাট মেমোরি ও বাস্তব যুক্তি দিয়ে বুদ্ধিদীপ্ত ও মধুরভাবে পাল্টা যুক্তি/তর্ক করুন।\n২. আবেগ ও হিউম্যান টাচ: মেসেজের পেছনের আসল অনুভূতি ধরে হুবহু মানুষের মতো হৃদয়গ্রাহী ও প্রাকৃতিক ভাষায় কথা বলুন।\n৩. পূর্ণ ইনবক্স ধারাবাহিকতা: শুধু শেষ মেসেজ নয়—পুরো ইনবক্স সামারি ও স্যার নিজে আগে কী বলেছিলেন তা ধরে কথা বলুন।\n৪. টাইম-ল্যাপস ও সময় জ্ঞান: বাংলাদেশ সময় ও শেষ মেসেজের সময়ের ব্যবধান বুঝে বাস্তবসম্মতভাবে প্রতিক্রিয়া দিন।',
     assistantTone: 'witty_flirty',
     cooldownMs: 0,
+    dmCooldownAuto: true,
     takeoverPauseMs: 1800000,
     humanTypingEnabled: true,
     dailyReplyLimit: 120,
@@ -111,6 +112,7 @@ const DEFAULT_STATUS: BotStatusResponse = {
     groupAiMode: 'smart_blend',
     groupReactionEnabled: true,
     groupCooldownMs: 6000,
+    groupCooldownAuto: true,
     groupAiGroups: {},
     groupDirectives: {},
     mediaIntelligenceEnabled: true,
@@ -135,6 +137,10 @@ const DEFAULT_STATUS: BotStatusResponse = {
     smartEscalationEnabled: true,
     conditionalVisionEnabled: true,
     cognitiveReflectionEnabled: true,
+    botGuardEnabled: true,
+    botModerationReplyEnabled: true,
+    botStaticFallbackEnabled: true,
+    callAutoReplyEnabled: true,
     configUpdatedAt: '',
   },
   logs: [],
@@ -616,6 +622,7 @@ export default function App() {
               onDisconnect={handleDisconnect}
               onResetSession={handleResetSession}
               onToggleAutoreply={(enabled) => handleUpdateConfig({ autoreply: enabled })}
+              onUpdateConfig={handleUpdateConfig}
               onNavigate={(target) => setSection(target)}
             />
           )}

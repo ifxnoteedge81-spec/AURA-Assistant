@@ -291,4 +291,62 @@ export class OpenRouterReader {
     this.lastFallbackAt = new Date().toISOString();
     return result;
   }
+
+  public async testHealth(): Promise<{
+    ok: boolean;
+    providerId: 'openrouter';
+    displayName: string;
+    configuredKeysCount: number;
+    discoveredModelsCount: number;
+    testedModel: string;
+    latencyMs: number;
+    error?: string;
+  }> {
+    const started = Date.now();
+    const stats = this.getStats();
+    if (!this.hasKeys()) {
+      return {
+        ok: false,
+        providerId: 'openrouter',
+        displayName: 'OpenRouter (Free Failover)',
+        configuredKeysCount: 0,
+        discoveredModelsCount: 0,
+        testedModel: stats.primaryModel,
+        latencyMs: Date.now() - started,
+        error: 'No OPENROUTER_API_KEY configured in environment secrets.',
+      };
+    }
+    try {
+      await this.refreshFreeModelsCatalog();
+      const res = await this.callChatCompletion({
+        systemPrompt: 'Reply strictly with: OK',
+        userPrompt: 'Health ping',
+        timeoutMs: 7_000,
+        maxTokens: 16,
+      });
+      const updatedStats = this.getStats();
+      return {
+        ok: true,
+        providerId: 'openrouter',
+        displayName: 'OpenRouter (Free Failover)',
+        configuredKeysCount: this.keys.length,
+        discoveredModelsCount: updatedStats.dynamicPool?.discoveredFreeModelsCount || 0,
+        testedModel: res.modelUsed,
+        latencyMs: Date.now() - started,
+      };
+    } catch (err) {
+      const updatedStats = this.getStats();
+      return {
+        ok: false,
+        providerId: 'openrouter',
+        displayName: 'OpenRouter (Free Failover)',
+        configuredKeysCount: this.keys.length,
+        discoveredModelsCount: updatedStats.dynamicPool?.discoveredFreeModelsCount || 0,
+        testedModel: updatedStats.primaryModel,
+        latencyMs: Date.now() - started,
+        error: (err as Error).message.slice(0, 160),
+      };
+    }
+  }
 }
+
