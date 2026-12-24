@@ -1,4 +1,5 @@
 import { OpenRouterDynamicPool, type DynamicFreePoolStats } from './openRouterDynamicModels.ts';
+import { collectSanitizedEnvKeys } from './apiKeySanitizer.ts';
 
 export interface OpenRouterStats {
   configuredKeysCount: number;
@@ -17,46 +18,17 @@ export interface OpenRouterTurnInput {
 
 const DEFAULT_OPENROUTER_MODELS = [
   'openrouter/free',
-  'meta-llama/llama-3.3-70b-instruct:free',
-  'google/gemma-3-27b-it:free',
+  'google/gemma-4-26b-a4b-it:free',
+  'google/gemma-4-31b-it:free',
 ];
 
-function isRealOpenRouterKey(raw: string | undefined | null): raw is string {
-  if (!raw) return false;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length < 15) return false;
-  if (trimmed.startsWith('YOUR_') || trimmed === 'MY_OPENROUTER_API_KEY') return false;
-  return true;
-}
-
 export function collectConfiguredOpenRouterKeys(): string[] {
-  const ordered: string[] = [];
-  const seen = new Set<string>();
-
-  const pushKey = (raw: string | undefined) => {
-    if (!isRealOpenRouterKey(raw)) return;
-    const cleaned = raw.trim();
-    if (!seen.has(cleaned)) {
-      seen.add(cleaned);
-      ordered.push(cleaned);
-    }
-  };
-
-  for (let i = 1; i <= 5; i += 1) {
-    pushKey(process.env[`OPENROUTER_API_KEY_${i}`]);
-  }
-  pushKey(process.env.OPENROUTER_API_KEY);
-  if (process.env.OPENROUTER_API_KEYS) {
-    for (const part of process.env.OPENROUTER_API_KEYS.split(/[\s,;]+/)) {
-      pushKey(part);
-    }
-  }
-
-  return ordered;
+  return collectSanitizedEnvKeys(['OPENROUTER_API_KEY'], ['OPENROUTER_API_KEYS'], 15).keys;
 }
 
 export class OpenRouterReader {
   private readonly keys: string[];
+  private readonly keyWarnings: string[];
   private readonly models: string[];
   private readonly dynamicPool: OpenRouterDynamicPool;
   private lastSummaryAt: string | null = null;
@@ -69,9 +41,13 @@ export class OpenRouterReader {
     totalTokens: number;
   }) => void;
 
-  constructor(keys: string[] = collectConfiguredOpenRouterKeys()) {
-    this.keys = keys;
-    const customModel = process.env.OPENROUTER_MODEL?.trim();
+  constructor(keys?: string[]) {
+    const collected = collectSanitizedEnvKeys(['OPENROUTER_API_KEY'], ['OPENROUTER_API_KEYS'], 15);
+    this.keys = keys ?? collected.keys;
+    this.keyWarnings = keys ? [] : collected.warnings;
+    const rawCustomModel = process.env.OPENROUTER_MODEL?.trim();
+    const customModel =
+      rawCustomModel && rawCustomModel.toLowerCase() !== 'auto' ? rawCustomModel : undefined;
     this.models = customModel
       ? [customModel, ...DEFAULT_OPENROUTER_MODELS.filter((m) => m !== customModel)]
       : DEFAULT_OPENROUTER_MODELS;
@@ -80,6 +56,8 @@ export class OpenRouterReader {
     // Pre-warm live free model catalog from https://openrouter.ai/api/v1/models
     if (this.keys.length > 0) {
       void this.dynamicPool.getFreeModels(this.keys[0]);
+    } else if (this.keyWarnings.length > 0) {
+      this.lastError = this.keyWarnings[0].slice(0, 260);
     }
   }
 
@@ -123,13 +101,16 @@ export class OpenRouterReader {
     userPrompt: string;
     timeoutMs: number;
     maxTokens?: number;
+    isHealthCheck?: boolean;
   }): Promise<{
     content: string;
     modelUsed: string;
     usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
   }> {
     if (this.keys.length === 0) {
-      throw new Error('OPENROUTER_API_KEY is not configured.');
+      const msg = this.keyWarnings[0] || 'OPENROUTER_API_KEY is not configured.';
+      this.lastError = msg.slice(0, 260);
+      throw new Error(msg);
     }
 
     try {
@@ -139,6 +120,7 @@ export class OpenRouterReader {
         userPrompt: params.userPrompt,
         timeoutMs: params.timeoutMs,
         maxTokens: params.maxTokens,
+        isHealthCheck: params.isHealthCheck,
       });
       this.lastError = null;
       if (result.usage) {
@@ -154,7 +136,7 @@ export class OpenRouterReader {
       };
     } catch (err) {
       const lastErr = err instanceof Error ? err : new Error(String(err));
-      this.lastError = lastErr.message.slice(0, 160);
+      this.lastError = lastErr.message.slice(0, 260);
       throw lastErr;
     }
   }
@@ -305,6 +287,9 @@ export class OpenRouterReader {
     const started = Date.now();
     const stats = this.getStats();
     if (!this.hasKeys()) {
+      const errorMsg =
+        this.keyWarnings[0] || 'No OPENROUTER_API_KEY configured in environment secrets.';
+      this.lastError = errorMsg.slice(0, 260);
       return {
         ok: false,
         providerId: 'openrouter',
@@ -313,7 +298,7 @@ export class OpenRouterReader {
         discoveredModelsCount: 0,
         testedModel: stats.primaryModel,
         latencyMs: Date.now() - started,
-        error: 'No OPENROUTER_API_KEY configured in environment secrets.',
+        error: errorMsg.slice(0, 260),
       };
     }
     try {
@@ -321,8 +306,9 @@ export class OpenRouterReader {
       const res = await this.callChatCompletion({
         systemPrompt: 'Reply strictly with: OK',
         userPrompt: 'Health ping',
-        timeoutMs: 7_000,
-        maxTokens: 16,
+        timeoutMs: 4_500,
+        maxTokens: 96,
+        isHealthCheck: true,
       });
       const updatedStats = this.getStats();
       return {
@@ -336,6 +322,8 @@ export class OpenRouterReader {
       };
     } catch (err) {
       const updatedStats = this.getStats();
+      const errMsg = (err as Error).message.slice(0, 260);
+      this.lastError = errMsg;
       return {
         ok: false,
         providerId: 'openrouter',
@@ -344,7 +332,7 @@ export class OpenRouterReader {
         discoveredModelsCount: updatedStats.dynamicPool?.discoveredFreeModelsCount || 0,
         testedModel: updatedStats.primaryModel,
         latencyMs: Date.now() - started,
-        error: (err as Error).message.slice(0, 160),
+        error: errMsg,
       };
     }
   }

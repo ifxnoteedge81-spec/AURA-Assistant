@@ -461,8 +461,12 @@ export class TelegramBotController {
       throw new Error('Please provide a prompt to generate an image.');
     }
 
-    const hfToken = String(process.env.HF_TOKEN || '').trim();
-    if (hfToken) {
+    const hfToken = String(process.env.HF_TOKEN || '')
+      .trim()
+      .replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '')
+      .replace(/^bearer\s+/i, '')
+      .replace(/[^\x21-\x7E]/g, '');
+    if (hfToken && !hfToken.startsWith('YOUR_')) {
       try {
         const hfResp = await fetch(
           'https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell',

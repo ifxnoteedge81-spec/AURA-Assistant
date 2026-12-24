@@ -527,7 +527,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                         <XCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />
                       )}
                     </div>
-                    <div className="mt-1 font-mono text-[11px] text-slate-600 truncate">
+                    <div className="mt-1 font-mono text-[11px] text-slate-600 break-words whitespace-normal leading-snug">
                       {p.ok ? `OK · ${p.latencyMs}ms · ${p.testedModel}` : p.error || 'Not configured'}
                     </div>
                   </div>

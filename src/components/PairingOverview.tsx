@@ -613,7 +613,7 @@ export function PairingOverview({
                         <XCircle className={`w-4 h-4 shrink-0 ${item.configuredKeysCount > 0 ? 'text-red-600' : 'text-slate-400'}`} />
                       )}
                     </div>
-                    <div className="mt-1 font-mono text-[11px] text-slate-700 truncate">
+                    <div className="mt-1 font-mono text-[11px] text-slate-700 break-words whitespace-normal leading-snug">
                       {item.ok
                         ? `LIVE OK · ${item.latencyMs}ms · ${item.testedModel}`
                         : item.error || 'Not configured'}
@@ -753,7 +753,7 @@ export function PairingOverview({
                   </span>
                 </div>
                 {botState.groqStats?.lastError && (
-                  <div className="text-red-600 truncate" title={botState.groqStats.lastError}>
+                  <div className="text-red-600 break-words whitespace-normal leading-snug" title={botState.groqStats.lastError}>
                     Err: {botState.groqStats.lastError}
                   </div>
                 )}
@@ -789,6 +789,11 @@ export function PairingOverview({
                     </span>
                   </div>
                 )}
+                {botState.openRouterStats?.lastError && (
+                  <div className="text-red-600 break-words whitespace-normal leading-snug" title={botState.openRouterStats.lastError}>
+                    Err: {botState.openRouterStats.lastError}
+                  </div>
+                )}
               </div>
 
               {/* Hugging Face Pool Card */}
@@ -814,7 +819,7 @@ export function PairingOverview({
                   </span>
                 </div>
                 {botState.huggingFaceStats?.lastError && (
-                  <div className="text-red-600 truncate" title={botState.huggingFaceStats.lastError}>
+                  <div className="text-red-600 break-words whitespace-normal leading-snug" title={botState.huggingFaceStats.lastError}>
                     Err: {botState.huggingFaceStats.lastError}
                   </div>
                 )}

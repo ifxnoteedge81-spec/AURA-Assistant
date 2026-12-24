@@ -8293,7 +8293,7 @@ async function bootstrap() {
           activeKeySlot: stats.activeKeySlot,
           testedModel: 'gemini-3.1-flash-lite',
           latencyMs: Date.now() - started,
-          error: (err as Error).message.slice(0, 160),
+          error: (err as Error).message.slice(0, 260),
         };
       }
     };

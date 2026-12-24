@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import { collectSanitizedEnvKeys } from './apiKeySanitizer.ts';
 
 export interface GeminiPoolStats {
   configuredKeysCount: number;
@@ -25,44 +26,8 @@ export interface RotationOptions {
   channel?: string;
 }
 
-function isRealApiKey(candidate: string | undefined | null): candidate is string {
-  if (!candidate) return false;
-  const trimmed = candidate.trim();
-  if (!trimmed || trimmed.length < 15) return false;
-  if (trimmed === 'MY_GEMINI_API_KEY' || trimmed.startsWith('YOUR_')) return false;
-  return true;
-}
-
 export function collectConfiguredGeminiKeys(): string[] {
-  const ordered: string[] = [];
-  const seen = new Set<string>();
-
-  const pushKey = (raw: string | undefined) => {
-    if (!isRealApiKey(raw)) return;
-    const cleaned = raw.trim();
-    if (!seen.has(cleaned)) {
-      seen.add(cleaned);
-      ordered.push(cleaned);
-    }
-  };
-
-  // 1. Numbered keys first: GEMINI_API_KEY_1 ... GEMINI_API_KEY_10
-  for (let i = 1; i <= 10; i += 1) {
-    pushKey(process.env[`GEMINI_API_KEY_${i}`]);
-  }
-
-  // 2. Primary single key fallback: GEMINI_API_KEY
-  pushKey(process.env.GEMINI_API_KEY);
-
-  // 3. Optional comma/newline-separated list: GEMINI_API_KEYS="key1,key2,key3,key4,key5"
-  const bulk = process.env.GEMINI_API_KEYS;
-  if (bulk) {
-    for (const part of bulk.split(/[\s,;]+/)) {
-      pushKey(part);
-    }
-  }
-
-  return ordered;
+  return collectSanitizedEnvKeys(['GEMINI_API_KEY'], ['GEMINI_API_KEYS'], 15).keys;
 }
 
 export class GeminiKeyPool {

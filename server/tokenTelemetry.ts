@@ -407,10 +407,12 @@ export class TokenTelemetryTracker {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3500);
     try {
+      const cleanKey = String(apiKey).replace(/[^\x21-\x7E]/g, '').replace(/^bearer\s+/i, '');
+      if (!cleanKey) return;
       const resp = await fetch('https://openrouter.ai/api/v1/key', {
         method: 'GET',
         signal: controller.signal,
-        headers: { Authorization: `Bearer ${apiKey}` },
+        headers: { Authorization: `Bearer ${cleanKey}` },
       });
       if (!resp.ok) return;
       const json = (await resp.json()) as {

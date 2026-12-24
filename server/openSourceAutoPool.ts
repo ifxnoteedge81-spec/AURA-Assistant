@@ -2,11 +2,18 @@
 // WaNexus Open-Source LLM Auto Pool (Groq Open-Source LPU + Hugging Face Router)
 // - Multi-key rotation (e.g. GROQ_API_KEY_1..10, HF_TOKEN_1..10)
 // - Automatic live model discovery from /models endpoint (auto mode!)
-// - Smart chat-LLM filtering (skips whisper, embed, flux, guard, tts, rerank)
-// - Per-model cooldowns & automatic failover on 429/5xx/404/decommissioned
+// - ByteString header & key sanitization (immune to hidden Unicode/quotes/Bearer)
+// - Live provider-count & ungated-weight scoring for Hugging Face Router
+// - Per-model cooldowns & automatic failover on 429/5xx/404/403/decommissioned
 // - Strips <think>...</think> blocks so WhatsApp replies stay clean & human
 // - Zero telemetry, zero hardcoded keys
 // ============================================================================
+
+import {
+  collectSanitizedEnvKeys,
+  sanitizeApiKey,
+  toByteStringHeader,
+} from './apiKeySanitizer.ts';
 
 export interface OpenSourcePoolConfig {
   providerId: 'groq' | 'huggingface';
@@ -15,6 +22,7 @@ export interface OpenSourcePoolConfig {
   modelsPath: string;
   chatPath: string;
   keys: string[];
+  keyWarnings?: string[];
   preferredModel?: string;
   seedModels: string[];
   priorityPatterns: Array<{ pattern: RegExp; score: number }>;
@@ -65,6 +73,11 @@ export interface WhisperTranscriptionResult {
   latencyMs: number;
 }
 
+interface DiscoveredModelMeta {
+  liveProvidersCount: number;
+  mandatoryReasoning: boolean;
+}
+
 const NON_CHAT_MODEL_PATTERNS: RegExp[] = [
   /whisper/i,
   /embed/i,
@@ -95,44 +108,8 @@ const NON_CHAT_MODEL_PATTERNS: RegExp[] = [
   /llava/i,
   /pixtral/i,
   /vision-only/i,
+  /lyria/i,
 ];
-
-function isRealSecret(raw: string | undefined | null): raw is string {
-  if (!raw) return false;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length < 10) return false;
-  if (/^(?:YOUR_|MY_|PLACEHOLDER|REPLACE_|TODO)/i.test(trimmed)) return false;
-  return true;
-}
-
-function collectEnvKeys(prefixes: string[], multiVarNames: string[]): string[] {
-  const ordered: string[] = [];
-  const seen = new Set<string>();
-  const push = (val: string | undefined) => {
-    if (!isRealSecret(val)) return;
-    const clean = val.trim();
-    if (!seen.has(clean)) {
-      seen.add(clean);
-      ordered.push(clean);
-    }
-  };
-
-  for (const prefix of prefixes) {
-    for (let i = 1; i <= 10; i += 1) {
-      push(process.env[`${prefix}_${i}`]);
-    }
-    push(process.env[prefix]);
-  }
-  for (const multi of multiVarNames) {
-    const raw = process.env[multi];
-    if (raw) {
-      for (const part of raw.split(/[\s,;]+/)) {
-        push(part);
-      }
-    }
-  }
-  return ordered;
-}
 
 export function stripThinkBlocks(raw: string): string {
   return String(raw || '')
@@ -144,7 +121,9 @@ export function stripThinkBlocks(raw: string): string {
 export class OpenSourceAutoPool {
   private readonly cfg: OpenSourcePoolConfig;
   private readonly cacheTtlMs: number;
+  private readonly keyWarnings: string[];
   private discoveredModels: string[] = [];
+  private readonly modelMetaMap = new Map<string, DiscoveredModelMeta>();
   private lastModelsSyncMs = 0;
   private lastModelsSyncAt: string | null = null;
   private lastCallAt: string | null = null;
@@ -166,6 +145,7 @@ export class OpenSourceAutoPool {
 
   constructor(cfg: OpenSourcePoolConfig) {
     this.cfg = cfg;
+    this.keyWarnings = cfg.keyWarnings || [];
     this.cacheTtlMs = cfg.cacheTtlMs ?? 20 * 60_000;
     const normalizedPref = (cfg.preferredModel || '').trim();
     this.discoveredModels =
@@ -177,6 +157,8 @@ export class OpenSourceAutoPool {
     // Pre-warm live catalog in background if key(s) configured
     if (this.cfg.keys.length > 0) {
       void this.getAvailableModels(false).catch(() => {});
+    } else if (this.keyWarnings.length > 0) {
+      this.lastError = this.keyWarnings[0].slice(0, 260);
     }
   }
 
@@ -218,17 +200,44 @@ export class OpenSourceAutoPool {
     };
   }
 
+  private buildAuthHeader(rawKey: string): string {
+    const cleaned = sanitizeApiKey(rawKey).value || rawKey;
+    return toByteStringHeader(`Bearer ${cleaned}`);
+  }
+
   private scoreModel(modelId: string): number {
     const lower = modelId.toLowerCase();
     const pref = (this.cfg.preferredModel || '').trim().toLowerCase();
     if (pref && pref !== 'auto' && lower === pref) return 10_000;
-    let best = 100;
+
+    let score = 100;
     for (const rule of this.cfg.priorityPatterns) {
-      if (rule.pattern.test(lower) && rule.score > best) {
-        best = rule.score;
+      if (rule.pattern.test(lower) && rule.score > score) {
+        score = rule.score;
       }
     }
-    return best;
+
+    const meta = this.modelMetaMap.get(modelId);
+    if (meta) {
+      // Multi-provider models on HF Router are significantly more reliable
+      score += Math.min(180, meta.liveProvidersCount * 12);
+      // Prefer standard fast chat models over mandatory-reasoning models that burn short budgets
+      if (!meta.mandatoryReasoning) {
+        score += 75;
+      } else {
+        score -= 40;
+      }
+    }
+
+    // On Hugging Face, Google Gemma and Meta Llama repos often enforce per-account gated licenses
+    // that trigger 403 errors unless the token owner accepted the model card terms on huggingface.co.
+    // Keep them available as fallbacks, ranked below ungated Apache/MIT models (Qwen/DeepSeek/GLM/GPT-OSS).
+    if (this.cfg.providerId === 'huggingface') {
+      if (/^google\/gemma/i.test(lower)) score -= 220;
+      if (/^meta-llama\//i.test(lower)) score -= 140;
+    }
+
+    return score;
   }
 
   private isChatCandidate(modelId: string, activeFlag?: boolean): boolean {
@@ -248,52 +257,86 @@ export class OpenSourceAutoPool {
     this.syncPromise = (async () => {
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 7_000);
+        const timer = setTimeout(() => controller.abort(), 7_500);
         try {
           const resp = await fetch(`${this.cfg.baseUrl}${this.cfg.modelsPath}`, {
             method: 'GET',
             headers: {
-              Authorization: `Bearer ${this.cfg.keys[0]}`,
+              Authorization: this.buildAuthHeader(this.cfg.keys[0]),
               Accept: 'application/json',
             },
             signal: controller.signal,
           });
           if (!resp.ok) {
-            throw new Error(`HTTP ${resp.status}`);
+            const errTxt = await resp.text().catch(() => '');
+            throw new Error(`HTTP ${resp.status}${errTxt ? `: ${errTxt.slice(0, 120)}` : ''}`);
           }
           const json = (await resp.json()) as {
-            data?: Array<{ id?: string; active?: boolean; pipeline_tag?: string; architecture?: { output_modalities?: string[] } }>;
+            data?: Array<{
+              id?: string;
+              active?: boolean;
+              pipeline_tag?: string;
+              architecture?: { output_modalities?: string[] };
+              reasoning?: { mandatory?: boolean };
+              providers?: Array<{ provider?: string; status?: string; is_free?: boolean }>;
+            }>;
           };
           const rows = Array.isArray(json?.data) ? json.data : [];
+          this.modelMetaMap.clear();
+
           const filtered = rows
             .filter((row) => {
               const id = String(row?.id || '').trim();
               if (!this.isChatCandidate(id, row.active)) return false;
-              if (row.pipeline_tag && !/text-generation|conversational/i.test(row.pipeline_tag)) return false;
+              if (row.pipeline_tag && !/text-generation|conversational/i.test(row.pipeline_tag)) {
+                return false;
+              }
               const outMod = row.architecture?.output_modalities;
-              if (Array.isArray(outMod) && outMod.length > 0 && !outMod.includes('text')) return false;
+              if (Array.isArray(outMod) && outMod.length > 0 && !outMod.includes('text')) {
+                return false;
+              }
+              if (Array.isArray(row.providers) && row.providers.length > 0) {
+                const liveProviders = row.providers.filter((p) => p?.status === 'live');
+                if (liveProviders.length === 0) return false;
+                this.modelMetaMap.set(id, {
+                  liveProvidersCount: liveProviders.length,
+                  mandatoryReasoning: Boolean(row.reasoning?.mandatory),
+                });
+              }
               return true;
             })
             .map((row) => String(row.id).trim());
 
-          const merged = [...new Set([...filtered, ...this.cfg.seedModels])];
-          const ranked = merged
+          // Trust live catalog whenever >= 3 valid chat models are returned so dead seeds aren't injected
+          const pool =
+            filtered.length >= 3
+              ? [...new Set(filtered)]
+              : [...new Set([...filtered, ...this.cfg.seedModels])];
+
+          const ranked = pool
             .filter((id) => this.isChatCandidate(id))
             .sort((a, b) => this.scoreModel(b) - this.scoreModel(a));
 
           if (ranked.length > 0) {
             this.discoveredModels = ranked.slice(0, 40);
-            this.activeModel = this.discoveredModels[0];
+            if (!this.discoveredModels.includes(this.activeModel)) {
+              this.activeModel = this.discoveredModels[0];
+            } else if (this.discoveredModels[0]) {
+              this.activeModel = this.discoveredModels[0];
+            }
           }
           this.lastModelsSyncMs = Date.now();
           this.lastModelsSyncAt = new Date().toISOString();
+          if (this.lastError && this.lastError.startsWith('Model sync:')) {
+            this.lastError = null;
+          }
           return this.discoveredModels;
         } finally {
           clearTimeout(timer);
         }
       } catch (err) {
         this.lastModelsSyncMs = Date.now() - this.cacheTtlMs + 2 * 60_000; // retry in 2 min
-        this.lastError = `Model sync: ${(err as Error).message.slice(0, 100)}`;
+        this.lastError = `Model sync: ${(err as Error).message.slice(0, 220)}`;
         return this.discoveredModels;
       } finally {
         this.syncPromise = null;
@@ -303,7 +346,10 @@ export class OpenSourceAutoPool {
     return this.syncPromise;
   }
 
-  private getOrderedCandidates(): string[] {
+  private getOrderedCandidates(ignoreCooldown = false): string[] {
+    if (ignoreCooldown) {
+      return [...this.discoveredModels];
+    }
     const now = Date.now();
     const ready: string[] = [];
     const cooling: string[] = [];
@@ -312,10 +358,10 @@ export class OpenSourceAutoPool {
       if (exp <= now) ready.push(model);
       else cooling.push(model);
     }
-    return ready.length > 0 ? ready : cooling.slice(0, 3);
+    return ready.length > 0 ? ready : cooling.slice(0, 5);
   }
 
-  private pickKeyOrder(): number[] {
+  private pickKeyOrder(ignoreCooldown = false): number[] {
     const now = Date.now();
     const total = this.cfg.keys.length;
     const indices: number[] = [];
@@ -324,8 +370,44 @@ export class OpenSourceAutoPool {
       indices.push(idx);
     }
     this.nextKeyIndex = (this.nextKeyIndex + 1) % total;
+    if (ignoreCooldown) return indices;
     const ready = indices.filter((idx) => (this.keyCooldownUntil.get(String(idx)) || 0) <= now);
     return ready.length > 0 ? ready : indices;
+  }
+
+  private summarizeFailures(attemptErrors: string[], lastErr: Error | null): string {
+    if (attemptErrors.length === 0) {
+      return lastErr?.message || `${this.cfg.displayName} auto pool exhausted all candidate models.`;
+    }
+    const joined = attemptErrors.join(' | ');
+    if (
+      this.cfg.providerId === 'groq' &&
+      /401|403|invalid api key/i.test(joined) &&
+      this.keyWarnings.length > 0
+    ) {
+      return `${this.keyWarnings[0]} (${attemptErrors[0]})`.slice(0, 260);
+    }
+    if (
+      this.cfg.providerId === 'huggingface' &&
+      /403|401|sufficient permissions|inference providers|unauthorized/i.test(joined)
+    ) {
+      return `HF_TOKEN lacks Inference Providers permission or token invalid (${attemptErrors[0]})`.slice(
+        0,
+        260
+      );
+    }
+    if (
+      this.cfg.providerId === 'huggingface' &&
+      /402|payment required|credits|depleted/i.test(joined)
+    ) {
+      return `Hugging Face monthly inference credits exhausted (${attemptErrors[0]})`.slice(0, 260);
+    }
+    if (attemptErrors.length === 1) {
+      return attemptErrors[0].slice(0, 260);
+    }
+    return `${this.cfg.displayName} (${attemptErrors.length} models failed): ${attemptErrors
+      .slice(0, 3)
+      .join(' ; ')}`.slice(0, 260);
   }
 
   private async callChatCompletion(params: {
@@ -334,22 +416,30 @@ export class OpenSourceAutoPool {
     timeoutMs: number;
     maxTokens: number;
     temperature?: number;
+    isHealthCheck?: boolean;
   }): Promise<OpenSourceCompletionResult> {
     if (!this.hasKeys()) {
-      throw new Error(`${this.cfg.displayName} API key is not configured.`);
+      const hint = this.keyWarnings[0] || `${this.cfg.displayName} API key is not configured.`;
+      this.lastError = hint.slice(0, 260);
+      throw new Error(hint);
     }
 
     await this.getAvailableModels(false).catch(() => {});
-    const candidates = this.getOrderedCandidates();
-    const keyOrder = this.pickKeyOrder();
-    const maxAttempts = Math.min(8, Math.max(candidates.length, 3));
+    const candidates = this.getOrderedCandidates(Boolean(params.isHealthCheck));
+    const keyOrder = this.pickKeyOrder(Boolean(params.isHealthCheck));
+    const maxAttempts = params.isHealthCheck
+      ? Math.min(10, Math.max(candidates.length, 4))
+      : Math.min(8, Math.max(candidates.length, 3));
     const startedAt = Date.now();
-    const maxTotalMs = Math.max(params.timeoutMs + 2_500, 10_000);
+    const maxTotalMs = params.isHealthCheck
+      ? Math.max(params.timeoutMs * 4, 22_000)
+      : Math.max(params.timeoutMs + 4_500, 14_000);
     let attempts = 0;
     let lastErr: Error | null = null;
+    const attemptErrors: string[] = [];
 
     for (let mIdx = 0; mIdx < candidates.length && attempts < maxAttempts; mIdx += 1) {
-      if (Date.now() - startedAt > maxTotalMs) break;
+      if (attempts > 0 && Date.now() - startedAt > maxTotalMs) break;
       const model = candidates[mIdx];
       const keyIdx = keyOrder[attempts % keyOrder.length];
       const apiKey = this.cfg.keys[keyIdx];
@@ -361,7 +451,7 @@ export class OpenSourceAutoPool {
         const resp = await fetch(`${this.cfg.baseUrl}${this.cfg.chatPath}`, {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${apiKey}`,
+            Authorization: this.buildAuthHeader(apiKey),
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
@@ -378,30 +468,49 @@ export class OpenSourceAutoPool {
 
         const rawBody = await resp.text();
         if (!resp.ok) {
-          const shortErr = rawBody.slice(0, 140).replace(/\s+/g, ' ');
+          const shortErr = rawBody.slice(0, 160).replace(/\s+/g, ' ');
           if (resp.status === 429) {
             this.keyCooldownUntil.set(String(keyIdx), Date.now() + 25_000);
             this.modelCooldownUntil.set(model, Date.now() + 30_000);
-          } else if (resp.status === 404 || /decommission|not found|not supported|does not exist/i.test(shortErr)) {
+          } else if (
+            resp.status === 404 ||
+            /decommission|not found|not supported|does not exist/i.test(shortErr)
+          ) {
             this.modelCooldownUntil.set(model, Date.now() + 60 * 60_000);
           } else if (resp.status === 401 || resp.status === 403) {
-            this.keyCooldownUntil.set(String(keyIdx), Date.now() + 5 * 60_000);
+            // If token itself is invalid/unauthorized (vs single-model gated 403), cool down key briefly
+            if (!/gated|access|license|accept/i.test(shortErr)) {
+              this.keyCooldownUntil.set(String(keyIdx), Date.now() + 2 * 60_000);
+            }
+            this.modelCooldownUntil.set(model, Date.now() + 30 * 60_000);
           } else {
             this.modelCooldownUntil.set(model, Date.now() + 45_000);
           }
           const nextModel = candidates[mIdx + 1] || candidates[0];
           this.lastModelRotationReason = `${model} HTTP ${resp.status} -> ${nextModel}`;
+          attemptErrors.push(`${model} HTTP ${resp.status}: ${shortErr.slice(0, 100)}`);
+          // If auth completely invalid on single key, abort immediately with clear message
+          if (
+            resp.status === 401 &&
+            this.cfg.keys.length === 1
+          ) {
+            throw new Error(`${this.cfg.displayName} HTTP 401 (Invalid Key): ${shortErr}`);
+          }
           throw new Error(`${this.cfg.displayName} ${model} HTTP ${resp.status}: ${shortErr}`);
         }
 
         const parsed = JSON.parse(rawBody) as {
-          choices?: Array<{ message?: { content?: string } }>;
+          choices?: Array<{
+            message?: { content?: string | null; reasoning_content?: string | null };
+          }>;
           model?: string;
           usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
         };
-        const content = stripThinkBlocks(parsed?.choices?.[0]?.message?.content || '');
+        const rawContent = parsed?.choices?.[0]?.message?.content || '';
+        const content = stripThinkBlocks(rawContent);
         if (!content) {
-          this.modelCooldownUntil.set(model, Date.now() + 20_000);
+          this.modelCooldownUntil.set(model, Date.now() + 30_000);
+          attemptErrors.push(`${model} empty content`);
           throw new Error(`${this.cfg.displayName} ${model} returned empty content`);
         }
 
@@ -409,6 +518,7 @@ export class OpenSourceAutoPool {
         this.activeModel = modelUsed;
         this.lastCallAt = new Date().toISOString();
         this.lastError = null;
+        this.modelCooldownUntil.delete(model);
 
         const promptTokens = Number(parsed?.usage?.prompt_tokens || 0);
         const completionTokens = Number(parsed?.usage?.completion_tokens || 0);
@@ -436,13 +546,21 @@ export class OpenSourceAutoPool {
         };
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err));
-        this.lastError = lastErr.message.slice(0, 160);
+        if (!lastErr.message.includes('HTTP ') && !lastErr.message.includes('empty content')) {
+          attemptErrors.push(`${model}: ${lastErr.message.slice(0, 80)}`);
+        }
+        // Fast-abort if single key got hard 401
+        if (lastErr.message.includes('HTTP 401 (Invalid Key)') && this.cfg.keys.length === 1) {
+          break;
+        }
       } finally {
         clearTimeout(timer);
       }
     }
 
-    throw lastErr || new Error(`${this.cfg.displayName} auto pool exhausted all candidate models.`);
+    const summary = this.summarizeFailures(attemptErrors, lastErr);
+    this.lastError = summary;
+    throw new Error(summary);
   }
 
   public async generateFallbackReplyDetailed(params: {
@@ -488,6 +606,9 @@ export class OpenSourceAutoPool {
   public async testHealth(): Promise<OpenSourceHealthTestResult> {
     const started = Date.now();
     if (!this.hasKeys()) {
+      const errorMsg =
+        this.keyWarnings[0] || 'API key not configured in environment variables.';
+      this.lastError = errorMsg.slice(0, 260);
       return {
         ok: false,
         providerId: this.cfg.providerId,
@@ -496,7 +617,7 @@ export class OpenSourceAutoPool {
         discoveredModelsCount: 0,
         testedModel: '',
         latencyMs: 0,
-        error: 'API key not configured in environment variables.',
+        error: errorMsg.slice(0, 260),
       };
     }
     try {
@@ -504,9 +625,10 @@ export class OpenSourceAutoPool {
       const res = await this.callChatCompletion({
         systemPrompt: 'Reply strictly with: OK',
         userPrompt: 'Health ping',
-        timeoutMs: 7_000,
-        maxTokens: 16,
+        timeoutMs: 4_800,
+        maxTokens: 96,
         temperature: 0,
+        isHealthCheck: true,
       });
       return {
         ok: true,
@@ -518,6 +640,8 @@ export class OpenSourceAutoPool {
         latencyMs: Date.now() - started,
       };
     } catch (err) {
+      const msg = (err as Error).message.slice(0, 260);
+      this.lastError = msg;
       return {
         ok: false,
         providerId: this.cfg.providerId,
@@ -526,7 +650,7 @@ export class OpenSourceAutoPool {
         discoveredModelsCount: this.discoveredModels.length,
         testedModel: this.activeModel,
         latencyMs: Date.now() - started,
-        error: (err as Error).message.slice(0, 160),
+        error: msg,
       };
     }
   }
@@ -555,7 +679,9 @@ export class OpenSourceAutoPool {
       throw new Error('Empty audio buffer.');
     }
     if (params.audioBuffer.length > maxBytes) {
-      throw new Error(`Audio exceeds 24MB limit (${Math.round(params.audioBuffer.length / (1024 * 1024))}MB).`);
+      throw new Error(
+        `Audio exceeds 24MB limit (${Math.round(params.audioBuffer.length / (1024 * 1024))}MB).`
+      );
     }
 
     const startedAt = Date.now();
@@ -591,12 +717,13 @@ export class OpenSourceAutoPool {
         if (params.language) form.append('language', params.language);
         form.append(
           'prompt',
-          params.promptHint || 'বাংলা ও বাংলিশ কথোপকথন (Bangla, Banglish and English WhatsApp voice note).'
+          params.promptHint ||
+            'বাংলা ও বাংলিশ কথোপকথন (Bangla, Banglish and English WhatsApp voice note).'
         );
 
         const resp = await fetch(`${this.cfg.baseUrl}/audio/transcriptions`, {
           method: 'POST',
-          headers: { Authorization: `Bearer ${apiKey}` },
+          headers: { Authorization: this.buildAuthHeader(apiKey) },
           body: form,
           signal: controller.signal,
         });
@@ -624,7 +751,7 @@ export class OpenSourceAutoPool {
         };
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err));
-        this.lastError = lastErr.message.slice(0, 160);
+        this.lastError = lastErr.message.slice(0, 260);
       } finally {
         clearTimeout(timer);
       }
@@ -635,7 +762,7 @@ export class OpenSourceAutoPool {
 }
 
 export function createGroqAutoPool(): OpenSourceAutoPool {
-  const keys = collectEnvKeys(['GROQ_API_KEY'], ['GROQ_API_KEYS']);
+  const { keys, warnings } = collectSanitizedEnvKeys(['GROQ_API_KEY'], ['GROQ_API_KEYS']);
   return new OpenSourceAutoPool({
     providerId: 'groq',
     displayName: 'Groq (Open-Source LLM)',
@@ -643,6 +770,7 @@ export function createGroqAutoPool(): OpenSourceAutoPool {
     modelsPath: '/models',
     chatPath: '/chat/completions',
     keys,
+    keyWarnings: warnings,
     preferredModel: process.env.GROQ_MODEL || 'auto',
     seedModels: [
       'llama-3.3-70b-versatile',
@@ -650,8 +778,8 @@ export function createGroqAutoPool(): OpenSourceAutoPool {
       'meta-llama/llama-4-maverick-17b-128e-instruct',
       'llama-3.1-8b-instant',
       'qwen/qwen3-32b',
-      'gemma2-9b-it',
-      'deepseek-r1-distill-llama-70b',
+      'openai/gpt-oss-20b',
+      'openai/gpt-oss-120b',
       'moonshotai/kimi-k2-instruct',
     ],
     priorityPatterns: [
@@ -661,15 +789,15 @@ export function createGroqAutoPool(): OpenSourceAutoPool {
       { pattern: /kimi-k2/i, score: 870 },
       { pattern: /qwen3-32b|qwen-?2\.5-?72b/i, score: 860 },
       { pattern: /llama-3\.1-8b-instant/i, score: 830 },
-      { pattern: /deepseek-r1/i, score: 800 },
-      { pattern: /gemma2-9b/i, score: 780 },
+      { pattern: /gpt-oss-120b|gpt-oss-20b/i, score: 815 },
+      { pattern: /deepseek-r1/i, score: 780 },
       { pattern: /llama|qwen|mistral|gemma/i, score: 650 },
     ],
   });
 }
 
 export function createHuggingFaceAutoPool(): OpenSourceAutoPool {
-  const keys = collectEnvKeys(
+  const { keys, warnings } = collectSanitizedEnvKeys(
     ['HF_TOKEN', 'HUGGINGFACE_TOKEN', 'HUGGINGFACE_API_KEY'],
     ['HF_TOKENS', 'HUGGINGFACE_API_KEYS']
   );
@@ -680,25 +808,30 @@ export function createHuggingFaceAutoPool(): OpenSourceAutoPool {
     modelsPath: '/models',
     chatPath: '/chat/completions',
     keys,
+    keyWarnings: warnings,
     preferredModel: process.env.HF_MODEL || 'auto',
     seedModels: [
-      'meta-llama/Llama-3.3-70B-Instruct',
+      'Qwen/Qwen4-35B-A3B',
+      'deepseek-ai/DeepSeek-V4.1-Flash-1214',
+      'Qwen/Qwen3.8-27B',
+      'Qwen/Qwen3.5-9B',
+      'deepseek-ai/DeepSeek-V4.1-Flash',
+      'Qwen/Qwen3.6-35B-A3B',
+      'openai/gpt-oss-20b',
+      'zai-org/GLM-5.3-Flash',
       'Qwen/Qwen2.5-72B-Instruct',
-      'Qwen/Qwen3-32B',
-      'deepseek-ai/DeepSeek-V3-0324',
-      'google/gemma-3-27b-it',
-      'mistralai/Mistral-Small-24B-Instruct-2501',
       'meta-llama/Llama-3.1-8B-Instruct',
     ],
     priorityPatterns: [
-      { pattern: /llama-3\.3-70b/i, score: 950 },
-      { pattern: /qwen2\.5-72b/i, score: 930 },
-      { pattern: /deepseek-v3/i, score: 910 },
-      { pattern: /qwen3-32b/i, score: 890 },
-      { pattern: /gemma-3-27b/i, score: 860 },
-      { pattern: /mistral-small/i, score: 820 },
-      { pattern: /llama-3\.1-8b/i, score: 790 },
-      { pattern: /instruct|chat/i, score: 620 },
+      { pattern: /qwen4-35b|qwen3\.8-27b|qwen3\.6-35b|qwen3\.5-9b/i, score: 960 },
+      { pattern: /deepseek-v4\.1-flash/i, score: 940 },
+      { pattern: /qwen2\.5-72b|qwen3-32b|qwen3-235b/i, score: 910 },
+      { pattern: /deepseek-v4|deepseek-v3/i, score: 890 },
+      { pattern: /gpt-oss-20b|gpt-oss-120b/i, score: 860 },
+      { pattern: /glm-5\.3-flash|glm-4\.7-flash/i, score: 845 },
+      { pattern: /llama-3\.3-70b|llama-3\.1-8b/i, score: 820 },
+      { pattern: /mistral-small|nemotron/i, score: 790 },
+      { pattern: /instruct|chat/i, score: 650 },
     ],
   });
 }
