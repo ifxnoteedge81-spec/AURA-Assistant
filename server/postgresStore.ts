@@ -7,6 +7,10 @@ import type {
   DictionaryEntry,
   InboxNoteRecord,
 } from './assistantEngine.ts';
+import {
+  expandBanglaBanglishSynonyms,
+  scoreHybridRecallMatch,
+} from './cognitiveMemoryEngine.ts';
 
 const { Pool } = pg;
 
@@ -164,6 +168,38 @@ async function ensureSchema(): Promise<boolean> {
           bot_id TEXT PRIMARY KEY,
           owner_id TEXT NOT NULL,
           config_json JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS aura_learning_state (
+          owner_id TEXT PRIMARY KEY,
+          state_json JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS aura_decision_audit (
+          id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          chat_hash TEXT NOT NULL,
+          label TEXT NOT NULL DEFAULT '',
+          provider_used TEXT NOT NULL DEFAULT '',
+          latency_ms INTEGER NOT NULL DEFAULT 0,
+          priority_tier TEXT NOT NULL DEFAULT 'normal',
+          sla_score INTEGER NOT NULL DEFAULT 0,
+          confidence_score INTEGER NOT NULL DEFAULT 0,
+          escalation_action TEXT NOT NULL DEFAULT 'send_normally',
+          outcome TEXT NOT NULL DEFAULT 'sent',
+          entry_json JSONB NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_aura_decision_audit_created
+          ON aura_decision_audit (created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS aura_cognitive_memory (
+          owner_id TEXT PRIMARY KEY,
+          state_json JSONB NOT NULL,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
       `);
@@ -421,39 +457,47 @@ export async function pgRecallOlderMessages(
   maxResults = 5
 ): Promise<ChatTurn[]> {
   if (!(await ensureSchema()) || !pool) return [];
-  const tokens = incomingText
-    .toLowerCase()
-    .split(/[\s,.!?;:'"()[\]{}<>\/\\|@#$%^&*+=~`-]+/)
+  const expandedTerms = expandBanglaBanglishSynonyms(incomingText, 24)
     .map((t) => t.trim())
-    .filter((t) => t.length >= 3)
-    .slice(0, 5);
+    .filter((t) => t.length >= 2);
 
-  if (tokens.length === 0) return [];
+  if (expandedTerms.length === 0) return [];
 
   try {
     const recentHashes = new Set(recentTurns.map((t) => `${t.role}|${hashText(t.text)}`));
-    const patterns = tokens.map((t) => `%${escapeLikePattern(t)}%`);
+    const patterns = expandedTerms.map((t) => `%${escapeLikePattern(t)}%`);
     const res = await pool.query<{ role: string; text: string; text_hash: string; msg_timestamp: Date }>(
       `SELECT role, text, text_hash, msg_timestamp
        FROM aura_messages
        WHERE chat_id = $1
          AND text ILIKE ANY($2::text[])
        ORDER BY msg_timestamp DESC
-       LIMIT 25`,
+       LIMIT 45`,
       [chatId, patterns]
     );
 
-    const matched: ChatTurn[] = [];
+    const scored: Array<{ turn: ChatTurn; score: number; tsMs: number }> = [];
     for (const row of res.rows) {
       if (recentHashes.has(`${row.role}|${row.text_hash}`)) continue;
-      matched.push({
-        role: row.role === 'assistant' ? 'assistant' : 'user',
-        text: row.text,
-        timestamp: row.msg_timestamp.toISOString(),
+      const score = scoreHybridRecallMatch(incomingText, row.text);
+      if (score <= 0) continue;
+      const tsMs = row.msg_timestamp.getTime();
+      scored.push({
+        turn: {
+          role: row.role === 'assistant' ? 'assistant' : 'user',
+          text: row.text,
+          timestamp: row.msg_timestamp.toISOString(),
+        },
+        score,
+        tsMs,
       });
-      if (matched.length >= maxResults) break;
     }
-    return matched.reverse();
+
+    scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : b.tsMs - a.tsMs));
+    return scored
+      .slice(0, maxResults)
+      .sort((a, b) => a.tsMs - b.tsMs)
+      .map((item) => item.turn);
   } catch (err) {
     lastPgError = (err as Error).message.slice(0, 160);
     return [];
@@ -966,6 +1010,142 @@ export async function pgDeleteClientBot(botId: string): Promise<void> {
     await pool.query(`DELETE FROM aura_sessions WHERE session_id = $1`, [`client_sess_${botId}`]);
   } catch (err) {
     lastPgError = (err as Error).message.slice(0, 160);
+  }
+}
+
+export async function pgSaveLearningState(
+  ownerId: string,
+  stateJson: Record<string, unknown>
+): Promise<void> {
+  if (!(await ensureSchema()) || !pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO aura_learning_state (owner_id, state_json, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (owner_id) DO UPDATE
+       SET state_json = EXCLUDED.state_json,
+           updated_at = NOW()`,
+      [ownerId, JSON.stringify(stateJson)]
+    );
+  } catch (err) {
+    lastPgError = (err as Error).message.slice(0, 160);
+  }
+}
+
+export async function pgLoadLearningState(
+  ownerId: string
+): Promise<Record<string, unknown> | null> {
+  if (!(await ensureSchema()) || !pool) return null;
+  try {
+    const res = await pool.query<{ state_json: Record<string, unknown> }>(
+      `SELECT state_json FROM aura_learning_state WHERE owner_id = $1 LIMIT 1`,
+      [ownerId]
+    );
+    return res.rows[0]?.state_json || null;
+  } catch (err) {
+    lastPgError = (err as Error).message.slice(0, 160);
+    return null;
+  }
+}
+
+export async function pgAppendDecisionAudit(
+  ownerId: string,
+  entry: {
+    id: string;
+    channel: string;
+    chatHash: string;
+    label: string;
+    providerUsed: string;
+    latencyMs: number;
+    priorityTier: string;
+    slaScore: number;
+    confidenceScore: number;
+    escalationAction: string;
+    outcome: string;
+  }
+): Promise<void> {
+  if (!(await ensureSchema()) || !pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO aura_decision_audit (
+         id, owner_id, channel, chat_hash, label, provider_used, latency_ms,
+         priority_tier, sla_score, confidence_score, escalation_action, outcome, entry_json
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        entry.id,
+        ownerId,
+        entry.channel,
+        entry.chatHash,
+        entry.label,
+        entry.providerUsed,
+        Math.max(0, Math.round(entry.latencyMs)),
+        entry.priorityTier,
+        Math.round(entry.slaScore),
+        Math.round(entry.confidenceScore),
+        entry.escalationAction,
+        entry.outcome,
+        JSON.stringify(entry),
+      ]
+    );
+  } catch (err) {
+    lastPgError = (err as Error).message.slice(0, 160);
+  }
+}
+
+export async function pgLoadRecentDecisionAudits<T = Record<string, unknown>>(
+  ownerId: string,
+  limit = 50
+): Promise<T[]> {
+  if (!(await ensureSchema()) || !pool) return [];
+  try {
+    const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+    const res = await pool.query<{ entry_json: T }>(
+      `SELECT entry_json FROM aura_decision_audit
+       WHERE owner_id = $1
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [ownerId, safeLimit]
+    );
+    return res.rows.map((r) => r.entry_json).filter(Boolean);
+  } catch (err) {
+    lastPgError = (err as Error).message.slice(0, 160);
+    return [];
+  }
+}
+
+export async function pgSaveCognitiveState(
+  ownerId: string,
+  stateJson: Record<string, unknown>
+): Promise<void> {
+  if (!(await ensureSchema()) || !pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO aura_cognitive_memory (owner_id, state_json, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (owner_id) DO UPDATE
+       SET state_json = EXCLUDED.state_json,
+           updated_at = NOW()`,
+      [ownerId, JSON.stringify(stateJson)]
+    );
+  } catch (err) {
+    lastPgError = (err as Error).message.slice(0, 160);
+  }
+}
+
+export async function pgLoadCognitiveState(
+  ownerId: string
+): Promise<Record<string, unknown> | null> {
+  if (!(await ensureSchema()) || !pool) return null;
+  try {
+    const res = await pool.query<{ state_json: Record<string, unknown> }>(
+      `SELECT state_json FROM aura_cognitive_memory WHERE owner_id = $1 LIMIT 1`,
+      [ownerId]
+    );
+    return res.rows[0]?.state_json || null;
+  } catch (err) {
+    lastPgError = (err as Error).message.slice(0, 160);
+    return null;
   }
 }
 

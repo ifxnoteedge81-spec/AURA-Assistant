@@ -16,6 +16,8 @@ import {
   parseDhakaScheduleTimestamp,
   type WhatsappRealtimeHub,
 } from './whatsappRealtimeHub.ts';
+import type { AdaptiveAlgorithmEngine } from './adaptiveAlgorithmEngine.ts';
+import type { CognitiveMemoryEngine } from './cognitiveMemoryEngine.ts';
 
 // ============================================================================
 // WaNexus AI-First WhatsApp-Only Self-Chat Copilot (Render / Node.js)
@@ -99,6 +101,10 @@ export interface ExtendedSelfChatConfig extends AssistantConfigFields {
   dmReactionEnabled?: boolean;
   humanAutoPacingEnabled?: boolean;
   burstDebounceEnabled?: boolean;
+  styleLearningEnabled?: boolean;
+  smartEscalationEnabled?: boolean;
+  conditionalVisionEnabled?: boolean;
+  cognitiveReflectionEnabled?: boolean;
 }
 
 export interface SelfChatCopilotContext {
@@ -119,6 +125,10 @@ export interface SelfChatCopilotContext {
   pendingDraft: SelfChatPendingDraft | null;
   outreach?: WebOutreachController;
   realtimeHub?: WhatsappRealtimeHub;
+  adaptiveEngine?: AdaptiveAlgorithmEngine;
+  cognitiveEngine?: CognitiveMemoryEngine;
+  runReflectionSweepNow?: () => { scannedChats: number; episodesAdded: number; factsUpdated: number };
+  getDailyBriefing?: () => string;
   // Action callbacks wired by server.ts
   dispatchDirectDm: (params: {
     targets: Array<{ jid: string; phone: string; name: string }>;
@@ -300,7 +310,9 @@ function buildWhatsAppOnlyHelpReply(ctx: SelfChatCopilotContext): SelfChatCopilo
       `• *"শিডিউল দেখাও"* · *"শিডিউল বাতিল করো"*`,
       '',
       `4️⃣ *স্ট্যাটাস ও ডায়াগনস্টিকস:*`,
-      `• *"status"* · *"harness"* (১০৪/১০৪ অডিট) · *"digest"* · *"সেলফ হিল চালাও"*`,
+      `• *"status"* · *"ব্রিফিং"* (আজকের রিপোর্ট ও পেন্ডিং) · *"harness"* (১০৪/১০৪ অডিট) · *"সেলফ হিল চালাও"*`,
+      `• *"মেমোরি স্ট্যাটাস"* · *"মেমোরি দেখাও: [নাম]"* · *"হিসাব ক্লিয়ার: [নাম/আইডি]"* · *"রিফ্লেকশন চালাও"*`,
+      `• *"ভিশন অন/অফ"* · *"রিফ্লেকশন অন/অফ"* · *"অডিট লগ"*`,
     ].join('\n'),
     actionSummary: 'Displayed WhatsApp-Only Self-Chat Guide',
     tokensUsed: 0,
@@ -322,6 +334,8 @@ function buildCompactStatusReply(ctx: SelfChatCopilotContext): SelfChatCopilotRe
       `• WhatsApp: *${ctx.botStatus}* | RAM: *${ctx.memoryRssMb} MB*`,
       `• অটোরিপ্লাই (DM): *${cfg.autoreply ? 'ON' : 'OFF'}* | AI ব্রেইন: *${cfg.aiAssistantEnabled ? 'ON' : 'OFF'}* | Safe-Mode: *${safeMode ? 'ON' : 'OFF'}*`,
       `• রিপ্লাই ডিলে টাইমার: *${delaySec}s* | অটো হিউম্যান স্পিড: *${cfg.humanAutoPacingEnabled !== false ? 'ON' : 'OFF'}* | বার্স্ট ব্যাচিং: *${cfg.burstDebounceEnabled !== false ? 'ON' : 'OFF'}*`,
+      `• স্টাইল লার্নিং: *${cfg.styleLearningEnabled !== false ? 'ON' : 'OFF'}* | স্মার্ট এসকেলেশন: *${cfg.smartEscalationEnabled !== false ? 'ON' : 'OFF'}*`,
+      `• কগনিটিভ রিফ্লেকশন: *${cfg.cognitiveReflectionEnabled !== false ? 'ON' : 'OFF'}* | কন্ডিশনাল ভিশন: *${cfg.conditionalVisionEnabled !== false ? 'ON' : 'OFF'}*`,
       `• কুলডাউন: DM *${coolSec}s* · গ্রুপ *${grpCoolSec}s*`,
       `• রিঅ্যাক্ট: DM *${cfg.dmReactionEnabled !== false ? 'ON' : 'OFF'}* · Group *${cfg.groupReactionEnabled !== false ? 'ON' : 'OFF'}* · Story *${cfg.storyAutoReactEnabled !== false ? 'ON' : 'OFF'}*`,
       `• গ্রুপ AI: *${cfg.groupAiEnabled ? 'ON' : 'OFF'}* (${cfg.groupAiMode || 'smart_blend'}) | টোন: *${cfg.assistantTone}*`,
@@ -392,6 +406,22 @@ async function applySettingsPatchFromAiOrShortcut(
   if (typeof patch.burstDebounceEnabled === 'boolean') {
     cfgPatch.burstDebounceEnabled = patch.burstDebounceEnabled;
     changed.push(`বার্স্ট মেসেজ ব্যাচিং → *${patch.burstDebounceEnabled ? 'ON' : 'OFF'}*`);
+  }
+  if (typeof patch.styleLearningEnabled === 'boolean') {
+    cfgPatch.styleLearningEnabled = patch.styleLearningEnabled;
+    changed.push(`স্টাইল লার্নিং → *${patch.styleLearningEnabled ? 'ON' : 'OFF'}*`);
+  }
+  if (typeof patch.smartEscalationEnabled === 'boolean') {
+    cfgPatch.smartEscalationEnabled = patch.smartEscalationEnabled;
+    changed.push(`স্মার্ট এসকেলেশন → *${patch.smartEscalationEnabled ? 'ON' : 'OFF'}*`);
+  }
+  if (typeof patch.conditionalVisionEnabled === 'boolean') {
+    cfgPatch.conditionalVisionEnabled = patch.conditionalVisionEnabled;
+    changed.push(`কন্ডিশনাল ভিশন → *${patch.conditionalVisionEnabled ? 'ON' : 'OFF'}*`);
+  }
+  if (typeof patch.cognitiveReflectionEnabled === 'boolean') {
+    cfgPatch.cognitiveReflectionEnabled = patch.cognitiveReflectionEnabled;
+    changed.push(`কগনিটিভ রিফ্লেকশন → *${patch.cognitiveReflectionEnabled ? 'ON' : 'OFF'}*`);
   }
   if (typeof patch.replyDelayMs === 'number' && Number.isFinite(patch.replyDelayMs)) {
     const clamped = Math.max(0, Math.min(120_000, Math.round(patch.replyDelayMs)));
@@ -724,11 +754,291 @@ export async function runZeroTokenSelfChatCopilot(
     [/^(?:অটো\s*স্পিড|auto\s*pacing|pacing)\s*(?:অফ|বন্ধ|off|disable)$/iu, { humanAutoPacingEnabled: false }, '⚡ *Auto Human Pacing OFF* করা হয়েছে।'],
     [/^(?:মেসেজ\s*ব্যাচিং|বার্স্ট\s*ব্যাচিং|batch|debounce)\s*(?:অন|চালু|on|enable)$/iu, { burstDebounceEnabled: true }, '📦 *Burst Message Batching ON!* পরপর একাধিক মেসেজ এলে একসাথে পড়ে একটিই রিপ্লাই দেব।'],
     [/^(?:মেসেজ\s*ব্যাচিং|বার্স্ট\s*ব্যাচিং|batch|debounce)\s*(?:অফ|বন্ধ|off|disable)$/iu, { burstDebounceEnabled: false }, '🛑 *Burst Message Batching OFF* করা হয়েছে।'],
+    [/^(?:স্টাইল\s*লার্নিং|লার্নিং|style\s*learning|learning)\s*(?:অন|চালু|on|enable)$/iu, { styleLearningEnabled: true }, '🧠 *Self-Learning Style Memory ON!* আপনার নিজের পাঠানো মেসেজ ও সংশোধন থেকে আমি চুপচাপ আপনার ধরন শিখব।'],
+    [/^(?:স্টাইল\s*লার্নিং|লার্নিং|style\s*learning|learning)\s*(?:অফ|বন্ধ|off|disable)$/iu, { styleLearningEnabled: false }, '🛑 *Self-Learning Style Memory OFF* করা হয়েছে।'],
+    [/^(?:এসকেলেশন|স্মার্ট\s*এসকেলেশন|escalation)\s*(?:অন|চালু|on|enable)$/iu, { smartEscalationEnabled: true }, '🚨 *Smart Escalation ON!* টাকা/জরুরি/কম-কনফিডেন্স বিষয়ে ভুল না বলে আগে আপনাকে জানাব।'],
+    [/^(?:এসকেলেশন|স্মার্ট\s*এসকেলেশন|escalation)\s*(?:অফ|বন্ধ|off|disable)$/iu, { smartEscalationEnabled: false }, '🔕 *Smart Escalation OFF* করা হয়েছে।'],
+    [/^(?:ভিশন|ইমেজ\s*ভিশন|vision|image\s*vision)\s*(?:অন|চালু|on|enable)$/iu, { conditionalVisionEnabled: true }, '👁️ *Conditional Gemini Vision ON!* সেলফ-চ্যাটের ছবি ও DM-এর রসিদ/স্ক্রিনশট/প্রশ্নবোধক ছবি বুঝব (সাধারণ স্টিকার ০-টোকেনই থাকবে)।'],
+    [/^(?:ভিশন|ইমেজ\s*ভিশন|vision|image\s*vision)\s*(?:অফ|বন্ধ|off|disable)$/iu, { conditionalVisionEnabled: false }, '🙈 *Conditional Gemini Vision OFF!* সব ছবি এখন সম্পূর্ণ ০-টোকেন লোকাল মোডে পড়া হবে।'],
+    [/^(?:রিফ্লেকশন|কগনিটিভ\s*রিফ্লেকশন|reflection)\s*(?:অন|চালু|on|enable)$/iu, { cognitiveReflectionEnabled: true }, '🧬 *Cognitive Reflection ON!* ব্যাকগ্রাউন্ডে গুরুত্বপূর্ণ ঘটনা ও পরিবর্তিত তথ্য (শহর/কাজ/টাকা) মনে রাখব।'],
+    [/^(?:রিফ্লেকশন|কগনিটিভ\s*রিফ্লেকশন|reflection)\s*(?:অফ|বন্ধ|off|disable)$/iu, { cognitiveReflectionEnabled: false }, '🛑 *Cognitive Reflection OFF* করা হয়েছে।'],
   ];
   for (const [pat, patch, msg] of quickToggleRules) {
     if (pat.test(rawText)) {
       await ctx.updateSystemSettings(patch);
       return { replyText: msg, actionSummary: `Quick toggle: ${JSON.stringify(patch)}`, tokensUsed: 0, nextPendingDraft: null };
+    }
+  }
+
+  // 6B. Adaptive Self-Learning Status, Audit Logs & Explicit Coaching Rules (0 Tokens!)
+  if (ctx.adaptiveEngine) {
+    if (/^(?:লার্নিং\s*স্ট্যাটাস|ব্রেইন\s*স্ট্যাটাস|learning\s*status|style\s*status|brain\s*status)$/iu.test(lower)) {
+      return {
+        replyText: ctx.adaptiveEngine.buildCompactStatusSummaryForSelfChat(),
+        actionSummary: 'Displayed Adaptive Learning Status',
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+    if (/^(?:অডিট\s*লগ|ডিসিশন\s*লগ|audit\s*logs?|decision\s*logs?)$/iu.test(lower)) {
+      const logs = ctx.adaptiveEngine.getAuditLogs(8);
+      return {
+        replyText:
+          logs.length === 0
+            ? '📋 এখনো কোনো ডিসিশন অডিট লগ নেই।'
+            : `📋 *সর্বশেষ ডিসিশন অডিট লগ (${logs.length}টি):*\n` +
+              logs
+                .map(
+                  (l) =>
+                    `• [${l.channel.toUpperCase()}] *${l.label}* | ${l.providerUsed} (${l.latencyMs}ms) | Conf *${l.confidenceScore}%* · SLA *${l.slaScore}* | ${l.stateBefore}→${l.stateAfter} | *${l.outcome}*`
+                )
+                .join('\n'),
+        actionSummary: `Listed ${logs.length} Decision Audit Logs`,
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+    const coachMatch = rawText.match(/^(?:শেখো|শিখে\s*রাখো|নিয়ম\s*শেখো|নিয়ম\s*শেখো|এভাবে\s*বলো|মনে\s*রেখো|learn|coach)\s*[:\-–]\s*(.+)$/iu);
+    if (coachMatch && coachMatch[1].trim().length >= 3) {
+      const ruleText = coachMatch[1].trim();
+      ctx.adaptiveEngine.addCorrectionRule({
+        scope: 'global',
+        source: 'self_chat_explicit',
+        badExample: '',
+        preferredStyle: ruleText,
+      });
+      return {
+        replyText: `🧠 *নতুন স্টাইল নিয়ম শিখে রাখলাম!*\n• "${ruleText}"\nএখন থেকে চ্যাটিংয়ে এই ধরনটা অনুসরণ করব।`,
+        actionSummary: 'Learned Explicit Style Coaching Rule',
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+
+    // Per-contact pronoun coaching (e.g. "রফিকের সাথে তুই করে বলবে" / "আব্বুকে আপনি করে বলো")
+    const pronounMatch = rawText.match(/^(.{2,35}?)(?:এর\s*সাথে|র\s*সাথে|কে|এর\s*সঙ্গে)\s+(তুই|তুমি|আপনি)\s*(?:করে|বলে)?\s*(?:বলবে|বলবি|বলো|কথা\s*বলবে|কথা\s*বলবি|কথা\s*বলো)/iu);
+    if (pronounMatch) {
+      const targetQuery = pronounMatch[1].trim().toLowerCase();
+      const rawPron = pronounMatch[2];
+      const pronCode = rawPron === 'তুই' ? 'tui' : rawPron === 'তুমি' ? 'tumi' : 'apni';
+      const match = ctx.directoryContacts.find(
+        (c) =>
+          c.name.toLowerCase().includes(targetQuery) ||
+          targetQuery.includes(c.name.toLowerCase()) ||
+          c.phone.endsWith(targetQuery.replace(/\D/g, '') || '__none__')
+      );
+      if (match) {
+        ctx.adaptiveEngine.setContactPersonaOverride({
+          contactJid: match.jid,
+          displayName: match.name,
+          preferredPronoun: pronCode,
+        });
+        return {
+          replyText: `🤝 *সম্পর্কের সম্বোধন সেট হয়েছে!*\nএখন থেকে *${match.name}*-এর সাথে সবসময় *"${rawPron}"* করে কথা বলব (১০০% কনফিডেন্স)।`,
+          actionSummary: `Set pronoun=${pronCode} for ${match.name}`,
+          tokensUsed: 0,
+          nextPendingDraft: null,
+        };
+      }
+      ctx.adaptiveEngine.addCorrectionRule({
+        scope: 'global',
+        source: 'self_chat_explicit',
+        badExample: '',
+        preferredStyle: `${pronounMatch[1].trim()} এর সাথে সবসময় "${rawPron}" করে কথা বলবে।`,
+      });
+      return {
+        replyText: `🧠 *${pronounMatch[1].trim()}*-এর জন্য *"${rawPron}"* সম্বোধনের নিয়মটি স্টাইল মেমোরিতে সেভ করেছি (কন্টাক্ট ডিরেক্টরিতে নাম পাওয়া না যাওয়ায় গ্লোবাল কোচিং রুল হিসেবে সংরক্ষিত)।`,
+        actionSummary: `Saved pronoun coaching rule (${pronCode})`,
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+
+    // Safe confirmation-guarded reset command ("লার্নিং রিসেট" / "reset learning")
+    if (/^(?:লার্নিং\s*রিসেট|স্টাইল\s*রিসেট|reset\s*learning)$/iu.test(lower)) {
+      return {
+        replyText:
+          '⚠️ *আপনি কি নিশ্চিত?* এতে আপনার সব শেখা স্টাইল, কন্টাক্ট পার্সোনা কার্ড ও কারেকশন রুল মুছে যাবে।\nনিশ্চিত করতে লিখুন: *লার্নিং রিসেট কনফার্ম*',
+        actionSummary: 'Asked confirmation before resetting learning memory',
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+    if (/^(?:লার্নিং\s*রিসেট\s*কনফার্ম|confirm\s*reset\s*learning)$/iu.test(lower)) {
+      const msg = ctx.adaptiveEngine.resetLearningProfile();
+      return {
+        replyText: `♻️ ${msg}`,
+        actionSummary: 'Reset Adaptive Learning Profile',
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+  }
+
+  // 6C. 4-Layer Cognitive Memory, Daily Briefing & Background Reflection Commands (0 Tokens!)
+  if (/^(?:আজকের\s*রিপোর্ট|দৈনিক\s*ব্রিফিং|ব্রিফিং|পেন্ডিং\s*কী|briefing|daily\s*briefing|daily\s*report|pending)$/iu.test(lower)) {
+    if (ctx.getDailyBriefing) {
+      return {
+        replyText: ctx.getDailyBriefing(),
+        actionSummary: 'Displayed Daily Owner Briefing',
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+    const openEps = ctx.cognitiveEngine ? ctx.cognitiveEngine.listOpenEpisodesGlobal(5) : [];
+    const pendingScheds = ctx.realtimeHub?.listScheduledMessages(false) || [];
+    const lines = [
+      '📋 *WaNexus Daily Owner Briefing (0 টোকেন)*',
+      `• WhatsApp: *${ctx.botStatus}* | আজকের রিপ্লাই: *${ctx.dailyStats.count}/${ctx.dailyStats.limit}* | টেকওভার পজ: *${ctx.activeTakeovers.length}টি*`,
+      `• আনরিড ইনবক্স নোট: *${ctx.unreadNotes.length}টি* | পেন্ডিং শিডিউল: *${pendingScheds.length}টি*`,
+    ];
+    if (openEps.length > 0) {
+      lines.push('', `📌 *ওপেন কগনিটিভ এপিসোড (${openEps.length}টি):*`);
+      for (const ep of openEps) {
+        lines.push(`• [${ep.category}${ep.amountHint ? ` · ${ep.amountHint}` : ''}] *${ep.contactName}*: ${ep.summary.slice(0, 90)} (ID: \`${ep.id}\`)`);
+      }
+    } else {
+      lines.push('• কোনো ওপেন কগনিটিভ এপিসোড (ধার/অভিযোগ/মিটিং) পেন্ডিং নেই।');
+    }
+    return {
+      replyText: lines.join('\n'),
+      actionSummary: 'Displayed Fallback Daily Owner Briefing',
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+
+  if (ctx.cognitiveEngine) {
+    if (/^(?:মেমোরি\s*স্ট্যাটাস|কগনিটিভ\s*স্ট্যাটাস|memory\s*status|cognitive\s*status)$/iu.test(lower)) {
+      return {
+        replyText: ctx.cognitiveEngine.buildCompactStatusSummaryForSelfChat(),
+        actionSummary: 'Displayed Cognitive Memory Status',
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+
+    const memLookupMatch = rawText.match(
+      /^(?:মেমোরি\s*দেখাও|ফ্যাক্ট\s*দেখাও|স্মৃতি\s*দেখাও|memory\s*of|facts?\s*of)\s*[:\-–]?\s*(.+)$/iu
+    );
+    if (memLookupMatch?.[1]?.trim()) {
+      const q = memLookupMatch[1].trim();
+      const qLower = q.toLowerCase();
+      const qDigits = q.replace(/\D/g, '');
+      const dirHit = ctx.directoryContacts.find(
+        (c) =>
+          c.name.toLowerCase().includes(qLower) ||
+          qLower.includes(c.name.toLowerCase()) ||
+          (qDigits.length >= 4 && c.phone.endsWith(qDigits))
+      );
+      const memHit = !dirHit
+        ? ctx.recentMemories.find(
+            (m) =>
+              m.contactName.toLowerCase().includes(qLower) ||
+              (qDigits.length >= 4 && m.contactJid.replace(/\D/g, '').includes(qDigits))
+          )
+        : undefined;
+      const trackedHit =
+        !dirHit && !memHit
+          ? ctx.cognitiveEngine.listTrackedContactSnapshots(60).find(
+              (t) =>
+                t.contactName.toLowerCase().includes(qLower) ||
+                (qDigits.length >= 4 && t.contactJid.replace(/\D/g, '').includes(qDigits))
+            )
+          : undefined;
+
+      const resolvedJid =
+        dirHit?.jid ||
+        memHit?.contactJid ||
+        trackedHit?.contactJid ||
+        (qDigits.length >= 8 ? `${normalizePhoneForWa(qDigits)}@s.whatsapp.net` : '');
+      const resolvedLabel = dirHit?.name || memHit?.contactName || trackedHit?.contactName || q;
+
+      if (!resolvedJid) {
+        return {
+          replyText: `🔍 "${q}" নামে কোনো পরিচিত কন্টাক্ট বা ট্র্যাকড মেমোরি পাওয়া যায়নি। পুরো নাম বা ফোন নাম্বার দিয়ে চেষ্টা করুন।`,
+          actionSummary: 'Cognitive Contact Memory Not Found',
+          tokensUsed: 0,
+          nextPendingDraft: null,
+        };
+      }
+
+      const snap = ctx.cognitiveEngine.getContactMemorySnapshot(resolvedJid);
+      const card = ctx.adaptiveEngine?.getContactCard(resolvedJid);
+      const lines = [`🧬 *${resolvedLabel}-এর কগনিটিভ মেমোরি (০ টোকেন)*`];
+      if (card) {
+        lines.push(
+          `• সম্পর্ক/সম্বোধন: *${card.relationshipTier}* | *${card.preferredPronoun}* (Conf: ${card.pronounConfidence}%)`
+        );
+      }
+      if (snap.activeFacts.length > 0) {
+        lines.push(
+          '• সক্রিয় ফ্যাক্টস: ' +
+            snap.activeFacts
+              .slice(0, 6)
+              .map((f) => `*${f.factKey}*: ${f.factValue}`)
+              .join(' | ')
+        );
+      } else {
+        lines.push('• সক্রিয় টেম্পোরাল ফ্যাক্ট এখনো সংরক্ষিত নেই।');
+      }
+      const openEps = snap.episodes.filter((e) => e.status === 'open');
+      if (openEps.length > 0) {
+        lines.push(`• ওপেন এপিসোড (${openEps.length}টি):`);
+        for (const ep of openEps.slice(0, 5)) {
+          lines.push(
+            `  ◦ [${ep.occurredAt.slice(0, 10)} · ${ep.category}${ep.amountHint ? ` · ${ep.amountHint}` : ''}] ${ep.summary.slice(0, 100)} (ID: \`${ep.id}\`)`
+          );
+        }
+      } else {
+        lines.push('• কোনো ওপেন এপিসোড পেন্ডিং নেই।');
+      }
+      return {
+        replyText: lines.join('\n'),
+        actionSummary: `Inspected Cognitive Memory (${resolvedLabel})`,
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+
+    const resolveMatch = rawText.match(
+      /^(?:হিসাব\s*ক্লিয়ার|রিজলভ|সমাধান|resolve\s*episode)\s*[:\-–]?\s*(.+)$/iu
+    );
+    if (resolveMatch?.[1]?.trim()) {
+      const target = resolveMatch[1].trim();
+      const res = ctx.cognitiveEngine.resolveEpisodesForQuery(target);
+      return {
+        replyText:
+          res.resolvedCount > 0
+            ? `✅ *"${target}"*-এর *${res.resolvedCount}টি* ওপেন এপিসোড Resolved হিসেবে মার্ক করা হয়েছে (${res.matchedLabels.join(', ')})।`
+            : `ℹ️ "${target}" সম্পর্কিত কোনো ওপেন এপিসোড পাওয়া যায়নি।`,
+        actionSummary: `Resolved ${res.resolvedCount} cognitive episode(s)`,
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+
+    if (/^(?:রিফ্লেকশন\s*চালাও|রিফ্লেক্ট\s*করো|run\s*reflection|reflect\s*now)$/iu.test(lower)) {
+      const r = ctx.runReflectionSweepNow
+        ? ctx.runReflectionSweepNow()
+        : ctx.cognitiveEngine.runReflectionSweep(
+            ctx.recentMemories.map((m) => ({
+              contactJid: m.contactJid,
+              contactName: m.contactName,
+              turns: m.turns || [],
+            }))
+          );
+      return {
+        replyText: [
+          '🧬 *কগনিটিভ রিফ্লেকশন সম্পন্ন (০ টোকেন)*',
+          `• স্ক্যানড চ্যাট: *${r.scannedChats}টি*`,
+          `• নতুন এপিসোড: *${r.episodesAdded}টি*`,
+          `• আপডেটেড ফ্যাক্টস: *${r.factsUpdated}টি*`,
+        ].join('\n'),
+        actionSummary: `Reflection sweep: ${r.scannedChats} chats, ${r.episodesAdded} episodes, ${r.factsUpdated} facts`,
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
     }
   }
 
@@ -766,7 +1076,7 @@ export async function runZeroTokenSelfChatCopilot(
       `SELF-IDENTITY: If asked your name ("তোমার নাম কি?"), introduce yourself warmly as WaNexus — ${cfg.ownerName || 'Sir'}-এর পার্সোনাল WhatsApp AI অ্যাসিস্ট্যান্ট!`,
       `RULES:`,
       `1. If the owner asks a casual question, greeting, advice, or query about chats/channels/stories/vault/logs -> actionType="chat" and give a real, direct, helpful answer from the live context.`,
-      `2. If the owner asks to change ANY setting/timer/delay/toggle/tone -> actionType="update_settings" with exact settingsPatch keys: autoreply (bool), aiAssistantEnabled (bool), groupAiEnabled (bool), groupAiMode ("smart_blend"|"mention_only"|"active_chat"), dmReactionEnabled (bool), groupReactionEnabled (bool), storyAutoReactEnabled (bool), storyAutoReplyEnabled (bool), storyAutoReadEnabled (bool), humanTypingEnabled (bool), humanAutoPacingEnabled (bool), burstDebounceEnabled (bool), replyDelayMs (0..120000), cooldownMs (0..3600000), groupCooldownMs (0..3600000), dailyReplyLimit (1..5000), assistantTone ("witty_flirty"|"warm_polite"|"executive_formal"|"sharp_shut_down"), ownerName (string), safeMode (bool), quietHours (bool).`,
+      `2. If the owner asks to change ANY setting/timer/delay/toggle/tone -> actionType="update_settings" with exact settingsPatch keys: autoreply (bool), aiAssistantEnabled (bool), groupAiEnabled (bool), groupAiMode ("smart_blend"|"mention_only"|"active_chat"), dmReactionEnabled (bool), groupReactionEnabled (bool), storyAutoReactEnabled (bool), storyAutoReplyEnabled (bool), storyAutoReadEnabled (bool), humanTypingEnabled (bool), humanAutoPacingEnabled (bool), burstDebounceEnabled (bool), styleLearningEnabled (bool), smartEscalationEnabled (bool), conditionalVisionEnabled (bool), cognitiveReflectionEnabled (bool), replyDelayMs (0..120000), cooldownMs (0..3600000), groupCooldownMs (0..3600000), dailyReplyLimit (1..5000), assistantTone ("witty_flirty"|"warm_polite"|"executive_formal"|"sharp_shut_down"), ownerName (string), safeMode (bool), quietHours (bool).`,
       `3. If the owner asks to send a DM or perform a group moderation action (kick, add, promote, demote, warn, resetwarn, mute_lock, unmute_unlock, antilink_on, antilink_off, antisticker_on, antisticker_off, antibad_on, antibad_off, groupai_on, groupai_off, tagall, hidetag, group_rule, group_summary) -> use "send_dm" or "group_mod".`,
       `4. SAFETY & ZERO-MISTAKE: If the request is ambiguous OR destructive (kick/demote/lock/bulk DM), set needsConfirmation=true and write a clear short Bengali confirmQuestion instead of executing blindly!`,
       `5. Output ONLY valid JSON with these fields:`,

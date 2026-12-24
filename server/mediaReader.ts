@@ -1,5 +1,6 @@
 import { downloadMediaMessage, type WAMessage, type WASocket, type proto } from '@whiskeysockets/baileys';
 import type { AssistantTone } from './assistantEngine.ts';
+import type { GeminiKeyPool, KeyRotationEvent } from './geminiKeyPool.ts';
 
 export type MediaKind =
   | 'photo'
@@ -1269,4 +1270,130 @@ export function generateZeroTokenMediaReply(params: {
     reactionEmoji: reaction,
     reason: `Zero-Token Local Media Intelligence (${insight.kind} · ${insight.sentiment})`,
   };
+}
+
+// ============================================================================
+// Conditional On-Demand Gemini Vision (Priority B)
+// - Runs ONLY for Self-Chat images OR DM screenshots/receipts/questions.
+// - Pure stickers, GIFs, audio, and casual unlabeled photos stay 0-Token!
+// - Strict <=4MB buffer limit, 9s total timeout, ZERO base64 persisted to disk/DB.
+// ============================================================================
+
+export const CONDITIONAL_VISION_MAX_BYTES = 4 * 1024 * 1024;
+export const CONDITIONAL_VISION_TIMEOUT_MS = 9_000;
+
+const DM_VISION_TRIGGER_PATTERN =
+  /(?:bkash|nagad|rocket|upay|trxid|trx|txnid|receipt|invoice|payment|paid|bill|error|bug|issue|problem|screenshot|ss|check|read|see|look|what|how|why|explain|translate|amount|account|otp|রসিদ|ট্রানজেকশন|পেমেন্ট|বিল|বিকাশ|নগদ|রকেট|টাকা|সমস্যা|স্ক্রিনশট|দেখো|দেখুন|পড়ো|পড়ো|কী|কি|ব্যাখ্যা|ভুল|\?)/iu;
+
+export function shouldTriggerConditionalVision(params: {
+  isSelfChat: boolean;
+  caption?: string;
+  mediaKind: MediaKind;
+  enabled?: boolean;
+}): boolean {
+  if (params.enabled === false) return false;
+  if (params.mediaKind !== 'photo') return false;
+  if (params.isSelfChat) return true;
+  const caption = String(params.caption || '').trim();
+  if (!caption) return false;
+  return DM_VISION_TRIGGER_PATTERN.test(caption);
+}
+
+export interface ConditionalVisionResult {
+  summary: string;
+  model: string;
+  keySlot: number;
+  latencyMs: number;
+  tokenUsage?: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+}
+
+const SUPPORTED_VISION_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
+
+export async function analyzeImageWithGeminiVision(params: {
+  imageBuffer: Buffer | Uint8Array;
+  mimeType?: string;
+  caption?: string;
+  isSelfChat?: boolean;
+  keyPool: GeminiKeyPool | null;
+  onKeyRotate?: (event: KeyRotationEvent) => void;
+}): Promise<ConditionalVisionResult | null> {
+  if (!params.keyPool || !params.keyPool.hasKeys()) return null;
+  const buf = Buffer.isBuffer(params.imageBuffer)
+    ? params.imageBuffer
+    : Buffer.from(params.imageBuffer);
+  if (buf.length < 64 || buf.length > CONDITIONAL_VISION_MAX_BYTES) return null;
+
+  const rawMime = String(params.mimeType || 'image/jpeg').split(';')[0].trim().toLowerCase();
+  const safeMime = SUPPORTED_VISION_MIMES.has(rawMime) ? (rawMime === 'image/jpg' ? 'image/jpeg' : rawMime) : 'image/jpeg';
+  const base64Data = buf.toString('base64');
+
+  const prompt = params.isSelfChat
+    ? `Analyze this WhatsApp image concisely in Bengali (max 3 short bullet points or 2 sentences). Extract any visible text, receipt/payment info (TrxID, amount, receiver, date), error messages, or key objects accurately. Never invent missing details.${params.caption ? ` User caption: "${params.caption.slice(0, 200)}"` : ''}`
+    : `Read this WhatsApp image/screenshot concisely in Bengali (max 2 short sentences). Focus on OCR facts like payment receipt (TrxID/amount/status), error text, notice, or answer the sender's question. Never invent missing details.${params.caption ? ` Sender caption: "${params.caption.slice(0, 200)}"` : ''}`;
+
+  const startedAt = Date.now();
+  const modelCandidates = [
+    { model: 'gemini-3.5-flash-lite', channel: 'lite' as const },
+    { model: 'gemini-helium', channel: 'primary' as const },
+  ];
+
+  for (const spec of modelCandidates) {
+    const remainingMs = CONDITIONAL_VISION_TIMEOUT_MS - (Date.now() - startedAt);
+    if (remainingMs < 1_800) break;
+    try {
+      const { value: interaction, keySlot } = await params.keyPool.executeWithRotation(
+        (client) =>
+          withTimeoutLocal(
+            client.interactions.create({
+              model: spec.model,
+              input: [
+                {
+                  type: 'image',
+                  mime_type: safeMime,
+                  data: base64Data,
+                },
+                {
+                  type: 'text',
+                  text: prompt,
+                },
+              ],
+              store: false,
+            }),
+            Math.min(7_000, remainingMs)
+          ),
+        params.onKeyRotate,
+        { maxTotalMs: remainingMs, perAttemptMs: Math.min(7_000, remainingMs), channel: spec.channel }
+      );
+
+      const summary = String(interaction?.output_text || '').trim().slice(0, 600);
+      if (!summary) continue;
+
+      const rawUsage = (interaction as unknown as { usage?: Record<string, unknown> })?.usage;
+      const promptTokens = Number(rawUsage?.total_input_tokens ?? rawUsage?.prompt_tokens ?? 0);
+      const completionTokens = Number(rawUsage?.total_output_tokens ?? rawUsage?.completion_tokens ?? 0);
+      const totalTokens = Number(rawUsage?.total_tokens ?? promptTokens + completionTokens);
+
+      return {
+        summary,
+        model: spec.model,
+        keySlot,
+        latencyMs: Date.now() - startedAt,
+        tokenUsage: totalTokens > 0 ? { promptTokens, completionTokens, totalTokens } : undefined,
+      };
+    } catch {
+      // Try next vision model candidate
+    }
+  }
+
+  return null;
 }

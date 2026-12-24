@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ChatTurn } from './assistantEngine.ts';
+import {
+  expandBanglaBanglishSynonyms,
+  scoreHybridRecallMatch,
+} from './cognitiveMemoryEngine.ts';
 
 const ARCHIVE_FILE = path.resolve('./bot-archive.json');
 const MAX_ARCHIVE_TURNS_PER_CHAT = 2000;
@@ -117,7 +121,8 @@ export function recallRelevantOlderTurns(
   if (!full || full.length <= recentTurns.length) return [];
 
   const tokens = tokenizeQuery(incomingText);
-  if (tokens.length === 0) return [];
+  const expanded = expandBanglaBanglishSynonyms(incomingText, 12);
+  if (tokens.length === 0 && expanded.length === 0) return [];
 
   const recentSet = new Set(recentTurns.map(turnKey));
   const scored: Array<{ turn: ChatTurn; score: number; idx: number }> = [];
@@ -126,15 +131,9 @@ export function recallRelevantOlderTurns(
     const turn = full[i];
     if (recentSet.has(turnKey(turn))) continue;
 
-    const lower = turn.text.toLowerCase();
-    let hits = 0;
-    for (const token of tokens) {
-      if (lower.includes(token)) {
-        hits += token.length >= 5 ? 2 : 1;
-      }
-    }
-    if (hits > 0) {
-      scored.push({ turn, score: hits, idx: i });
+    const score = scoreHybridRecallMatch(incomingText, turn.text);
+    if (score > 0) {
+      scored.push({ turn, score, idx: i });
     }
   }
 

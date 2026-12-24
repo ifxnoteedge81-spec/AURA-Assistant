@@ -1,7 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, KeyRound, Lock, Play, RefreshCw, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import {
+  Activity,
+  Check,
+  KeyRound,
+  Lock,
+  Mic,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+} from 'lucide-react';
 import { authFetch } from '../lib/api';
-import type { ActiveTakeoverItem, BotConfig, DailyReplyStats } from '../types';
+import type {
+  ActiveTakeoverItem,
+  AdaptiveLearningSummary,
+  AntiBanGuardsSnapshot,
+  BotConfig,
+  CognitiveMemorySummary,
+  DailyReplyStats,
+} from '../types';
 
 interface SecurityAntiBanPanelProps {
   config: BotConfig;
@@ -18,6 +37,14 @@ interface SecurityStatsResponse {
   humanTypingEnabled: boolean;
   dailyReplyLimit: number;
   markOnlineOnConnect: boolean;
+  humanPacing?: {
+    autoPacingEnabled: boolean;
+    burstDebounceEnabled: boolean;
+    pendingBurstsCount: number;
+  };
+  antiBanGuards?: AntiBanGuardsSnapshot;
+  adaptiveLearning?: AdaptiveLearningSummary;
+  cognitiveMemory?: CognitiveMemorySummary;
 }
 
 export function SecurityAntiBanPanel({
@@ -54,6 +81,7 @@ export function SecurityAntiBanPanel({
     try {
       await onUpdateConfig(patch);
       setEngineMsg(label);
+      void loadStats();
     } catch (err) {
       setEngineErr((err as Error).message || 'Could not update Anti-Ban settings.');
     }
@@ -127,6 +155,18 @@ export function SecurityAntiBanPanel({
 
   const dailyCount = stats?.dailyReplyStats?.count ?? 0;
   const dailyLimit = config.dailyReplyLimit || 120;
+  const guards = stats?.antiBanGuards;
+  const lastInboundAgeMin =
+    guards?.deafSessionHealth?.lastInboundEventAtMs
+      ? Math.max(0, Math.round((Date.now() - guards.deafSessionHealth.lastInboundEventAtMs) / 60_000))
+      : null;
+
+  const autoPacingOn = config.humanAutoPacingEnabled !== false;
+  const burstBatchingOn = config.burstDebounceEnabled !== false;
+  const styleLearningOn = config.styleLearningEnabled !== false;
+  const smartEscalationOn = config.smartEscalationEnabled !== false;
+  const conditionalVisionOn = config.conditionalVisionEnabled !== false;
+  const cognitiveReflectionOn = config.cognitiveReflectionEnabled !== false;
 
   return (
     <div className="space-y-8">
@@ -167,10 +207,88 @@ export function SecurityAntiBanPanel({
         </div>
       </div>
 
+      {/* Live Priority A/B Anti-Ban Guards & Health Telemetry */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+              <Activity className="w-4 h-4 text-emerald-600" />
+              Live Anti-Ban Guards &amp; Session Watchdog
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-600">
+              Real-time rolling rate caps, similarity anti-spam hashing, delayed blue-tick receipts, Groq Whisper STT, and 6h deaf-session detector.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={loadStats}
+            className="p-2 text-slate-500 hover:text-slate-900 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer shrink-0"
+            title="Refresh Anti-Ban Telemetry"
+          >
+            <RefreshCw className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 text-xs">
+          <div className="p-5 space-y-1">
+            <div className="text-slate-500 font-medium">Outbound Rate Limiter</div>
+            <div className="text-base font-semibold font-mono tabular-nums text-slate-900">
+              {guards?.rateLimiter?.globalCount60s ?? 0} / {guards?.rateLimiter?.globalMax60s ?? 24} <span className="text-xs font-normal text-slate-500">/60s</span>
+            </div>
+            <div className="text-slate-500">
+              Per-chat cap {guards?.rateLimiter?.perChatMax10s ?? 5}/10s &middot; Blocked: {guards?.rateLimiter?.blockedCount ?? 0}
+            </div>
+          </div>
+
+          <div className="p-5 space-y-1">
+            <div className="text-slate-500 font-medium">Similarity Anti-Spam Guard</div>
+            <div className="text-base font-semibold font-mono tabular-nums text-slate-900">
+              {guards?.similarityGuard?.variationsApplied ?? 0} <span className="text-xs font-normal text-slate-500">varied</span>
+            </div>
+            <div className="text-slate-500">
+              Tracking {guards?.similarityGuard?.trackedRecentOutbound ?? 0} recent outbound hashes
+            </div>
+          </div>
+
+          <div className="p-5 space-y-1">
+            <div className="text-slate-500 font-medium">Delayed Blue-Tick &amp; Burst</div>
+            <div className="text-base font-semibold font-mono tabular-nums text-slate-900">
+              {guards?.pendingReadReceipts ?? 0} <span className="text-xs font-normal text-slate-500">queued ticks</span>
+            </div>
+            <div className="text-slate-500">
+              Gaussian Jitter ON &middot; Pending bursts: {stats?.humanPacing?.pendingBurstsCount ?? 0}
+            </div>
+          </div>
+
+          <div className="p-5 space-y-1">
+            <div className="text-slate-500 font-medium flex items-center gap-1.5">
+              <Mic className="w-3.5 h-3.5 text-emerald-600" />
+              Groq Whisper Voice
+            </div>
+            <div className={`text-base font-semibold ${guards?.whisperVoice?.available ? 'text-emerald-700' : 'text-amber-700'}`}>
+              {guards?.whisperVoice?.available ? 'Ready' : 'No Key'}
+            </div>
+            <div className="text-slate-500 font-mono">
+              {guards?.whisperVoice?.transcriptionsCount ?? 0} clips &middot; {guards?.whisperVoice?.lastLatencyMs ?? 0}ms
+            </div>
+          </div>
+
+          <div className="p-5 space-y-1">
+            <div className="text-slate-500 font-medium">Deaf-Session Watchdog</div>
+            <div className="text-base font-semibold font-mono tabular-nums text-slate-900">
+              {guards?.deafSessionHealth?.inboundEventsCount ?? 0} <span className="text-xs font-normal text-slate-500">events</span>
+            </div>
+            <div className="text-slate-500">
+              {lastInboundAgeMin !== null ? `Last inbound ${lastInboundAgeMin}m ago` : 'Waiting for inbound'} (6h auto-reset)
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Main Split: 2FA PIN & Lock + Human-Like Anti-Ban Engine */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Dashboard 2FA PIN Setup */}
-        <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
           <div className="flex items-start justify-between gap-4 pb-4 border-b border-slate-200">
             <div>
               <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
@@ -239,64 +357,227 @@ export function SecurityAntiBanPanel({
           )}
         </section>
 
-        {/* Human Behavior & Anti-Ban Controls */}
-        <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+        {/* Human Behavior, Adaptive Intelligence & Anti-Ban Controls */}
+        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
           <div className="pb-4 border-b border-slate-200">
             <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-emerald-600" />
-              Human-Like Anti-Ban Engine
+              <SlidersHorizontal className="w-4 h-4 text-emerald-600" />
+              Human-Like Anti-Ban &amp; AI Safety Switches
             </h2>
             <p className="mt-1 text-xs text-slate-600">
-              Simulates real human reading &amp; typing speeds so WhatsApp does not flag your account as an instant spam bot.
+              Same controls as WhatsApp Self-Chat commands — every switch updates live across server &amp; Self-Chat.
             </p>
           </div>
 
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <div className="text-sm font-medium text-slate-900">Instant Typing &amp; Read Presence</div>
-              <div className="text-xs text-slate-500">
-                Sends read receipt and composing indicator in parallel while AI generates in milliseconds—zero artificial pause added.
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-medium text-slate-900">Instant Typing &amp; Delayed Read Presence</div>
+                <div className="text-xs text-slate-500">
+                  Sends human Gaussian-jittered blue ticks and natural typing indicators while generating replies.
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void safeUpdateConfig(
+                    { humanTypingEnabled: !config.humanTypingEnabled },
+                    !config.humanTypingEnabled ? 'Human typing simulation enabled.' : 'Human typing simulation disabled.'
+                  )
+                }
+                className={`px-3.5 py-2 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 cursor-pointer ${
+                  config.humanTypingEnabled
+                    ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {config.humanTypingEnabled ? 'Enabled (Safe)' : 'Disabled'}
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                void safeUpdateConfig(
-                  { humanTypingEnabled: !config.humanTypingEnabled },
-                  !config.humanTypingEnabled ? 'Human typing simulation enabled.' : 'Human typing simulation disabled.'
-                )
-              }
-              className={`px-3.5 py-2 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 cursor-pointer ${
-                config.humanTypingEnabled
-                  ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              {config.humanTypingEnabled ? 'Enabled (Safe)' : 'Disabled'}
-            </button>
-          </div>
 
-          <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-4">
-            <div>
-              <div className="text-sm font-medium text-slate-900">Daily Automated Reply Limit</div>
-              <div className="text-xs text-slate-500">
-                Automatically pauses AI replies if daily limit is hit to protect account health.
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-medium text-slate-900">Auto Human Pacing</div>
+                <div className="text-xs text-slate-500">
+                  Scales typing wait automatically (0–650ms for short greetings, ~2–5s for long answers) when manual delay is 0s.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void safeUpdateConfig(
+                    { humanAutoPacingEnabled: !autoPacingOn },
+                    !autoPacingOn ? 'Auto Human Pacing enabled.' : 'Auto Human Pacing disabled.'
+                  )
+                }
+                className={`px-3.5 py-2 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 cursor-pointer ${
+                  autoPacingOn
+                    ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {autoPacingOn ? 'Enabled' : 'Disabled'}
+              </button>
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-medium text-slate-900">Burst Message Batching</div>
+                <div className="text-xs text-slate-500">
+                  Combines rapid multi-line messages from the same sender into a single thoughtful reply.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void safeUpdateConfig(
+                    { burstDebounceEnabled: !burstBatchingOn },
+                    !burstBatchingOn ? 'Burst message batching enabled.' : 'Burst message batching disabled.'
+                  )
+                }
+                className={`px-3.5 py-2 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 cursor-pointer ${
+                  burstBatchingOn
+                    ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {burstBatchingOn ? 'Enabled' : 'Disabled'}
+              </button>
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-medium text-slate-900">Personal Style Learning &amp; Smart Escalation</div>
+                <div className="text-xs text-slate-500">
+                  Learns your natural pronoun/emoji style passively and alerts Self-Chat on low-confidence or money/legal requests.
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void safeUpdateConfig(
+                      { styleLearningEnabled: !styleLearningOn },
+                      !styleLearningOn ? 'Style learning enabled.' : 'Style learning paused.'
+                    )
+                  }
+                  className={`px-3 py-2 text-xs font-medium rounded-lg border whitespace-nowrap cursor-pointer ${
+                    styleLearningOn
+                      ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Style: {styleLearningOn ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void safeUpdateConfig(
+                      { smartEscalationEnabled: !smartEscalationOn },
+                      !smartEscalationOn ? 'Smart Escalation enabled.' : 'Smart Escalation disabled.'
+                    )
+                  }
+                  className={`px-3 py-2 text-xs font-medium rounded-lg border whitespace-nowrap cursor-pointer ${
+                    smartEscalationOn
+                      ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Escalate: {smartEscalationOn ? 'ON' : 'OFF'}
+                </button>
               </div>
             </div>
-            <select
-              value={config.dailyReplyLimit}
-              onChange={(e) => {
-                const limit = Number(e.target.value);
-                void safeUpdateConfig({ dailyReplyLimit: limit }, `Daily safe reply limit updated to ${limit}.`);
-              }}
-              className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
-            >
-              <option value={50}>50 replies / day (Ultra Safe)</option>
-              <option value={80}>80 replies / day (New Number)</option>
-              <option value={120}>120 replies / day (Recommended)</option>
-              <option value={200}>200 replies / day (Aged Number)</option>
-              <option value={350}>350 replies / day (High Volume)</option>
-            </select>
+
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-medium text-slate-900">4-Layer Reflection &amp; Conditional Vision</div>
+                <div className="text-xs text-slate-500">
+                  Tracks episodic loans/promises &amp; bi-temporal facts; invokes Gemini Vision only on receipts, screenshots, or owner-chat photos.
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void safeUpdateConfig(
+                      { cognitiveReflectionEnabled: !cognitiveReflectionOn },
+                      !cognitiveReflectionOn ? 'Cognitive Reflection enabled.' : 'Cognitive Reflection paused.'
+                    )
+                  }
+                  className={`px-3 py-2 text-xs font-medium rounded-lg border whitespace-nowrap cursor-pointer ${
+                    cognitiveReflectionOn
+                      ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Memory: {cognitiveReflectionOn ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void safeUpdateConfig(
+                      { conditionalVisionEnabled: !conditionalVisionOn },
+                      !conditionalVisionOn ? 'Conditional Gemini Vision enabled.' : 'Conditional Vision set to 0-token local.'
+                    )
+                  }
+                  className={`px-3 py-2 text-xs font-medium rounded-lg border whitespace-nowrap cursor-pointer ${
+                    conditionalVisionOn
+                      ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Vision: {conditionalVisionOn ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="reply-delay-select" className="block text-xs font-medium text-slate-700 mb-1">
+                  Manual Reply Delay Timer
+                </label>
+                <select
+                  id="reply-delay-select"
+                  value={config.replyDelayMs ?? 0}
+                  onChange={(e) => {
+                    const ms = Number(e.target.value);
+                    void safeUpdateConfig(
+                      { replyDelayMs: ms },
+                      ms === 0 ? 'Reply delay set to 0s (Auto Human Pacing active).' : `Manual reply delay set to ${ms / 1000}s.`
+                    );
+                  }}
+                  className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
+                >
+                  <option value={0}>0s (Auto Human Pacing)</option>
+                  <option value={3000}>3s fixed delay</option>
+                  <option value={5000}>5s fixed delay</option>
+                  <option value={10000}>10s fixed delay</option>
+                  <option value={20000}>20s fixed delay</option>
+                  <option value={30000}>30s fixed delay</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="daily-reply-limit-select" className="block text-xs font-medium text-slate-700 mb-1">
+                  Daily Automated Reply Limit
+                </label>
+                <select
+                  id="daily-reply-limit-select"
+                  value={config.dailyReplyLimit}
+                  onChange={(e) => {
+                    const limit = Number(e.target.value);
+                    void safeUpdateConfig({ dailyReplyLimit: limit }, `Daily safe reply limit updated to ${limit}.`);
+                  }}
+                  className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700"
+                >
+                  <option value={50}>50 replies / day (Ultra Safe)</option>
+                  <option value={80}>80 replies / day (New Number)</option>
+                  <option value={120}>120 replies / day (Recommended)</option>
+                  <option value={200}>200 replies / day (Aged Number)</option>
+                  <option value={350}>350 replies / day (High Volume)</option>
+                </select>
+              </div>
+            </div>
           </div>
 
           {engineErr && (
@@ -311,16 +592,19 @@ export function SecurityAntiBanPanel({
 
           <ul className="pt-3 border-t border-slate-200 space-y-2 text-xs text-slate-700">
             <li className="flex justify-between">
-              <span>Group Chats Auto-Reply</span>
-              <span className="font-medium text-emerald-700">Strictly Blocked (DM Only)</span>
-            </li>
-            <li className="flex justify-between">
               <span>Duplicate Reply Filter</span>
-              <span className="font-medium text-emerald-700">Active (Never Repeats Same SMS)</span>
+              <span className="font-medium text-emerald-700">Active (Hash Guard + No Repeated Intros)</span>
             </li>
             <li className="flex justify-between">
               <span>24/7 Always-Online Flag</span>
               <span className="font-medium text-emerald-700">Disabled (markOnlineOnConnect: false)</span>
+            </li>
+            <li className="flex justify-between">
+              <span>Conditional Vision Max Payload</span>
+              <span className="font-medium text-slate-700 font-mono">
+                {Math.round((stats?.cognitiveMemory?.conditionalVision?.maxBytes ?? 4 * 1024 * 1024) / (1024 * 1024))} MB &middot;{' '}
+                {stats?.cognitiveMemory?.conditionalVision?.analysesCount ?? 0} analyses
+              </span>
             </li>
           </ul>
         </section>
@@ -330,7 +614,8 @@ export function SecurityAntiBanPanel({
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">
+            <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-600" />
               Active Human Takeover Pauses ({Math.round(config.takeoverPauseMs / 60000)}m Rule)
             </h2>
             <p className="text-xs text-slate-600">
@@ -399,15 +684,15 @@ export function SecurityAntiBanPanel({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-slate-700 leading-relaxed">
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">
-            <div className="font-semibold text-slate-900">১. শুধুমাত্র প্রাইভেট ইনবক্স — গ্রুপ থেকে ১০০% দূরে</div>
+            <div className="font-semibold text-slate-900">১. শুধুমাত্র অনুমতি ও প্রাইভেট ইনবক্স সুরক্ষা</div>
             <p>
-              গ্রুপে অটো-রিপ্লাই দিলে অপরিচিত মেম্বাররা স্প্যাম রিপোর্ট করে, যা ব্যান হওয়ার সবচেয়ে বড় কারণ। এই বট কোড লেভেল থেকেই গ্রুপে কোনো এআই রিপ্লাই দেবে না।
+              গ্রুপ AI কেবল আপনার অনুমোদিত গ্রুপ ও কুলডাউন মেনে কাজ করে। অজানা বা স্প্যাম চ্যাটে বট কখনোই জোরপূর্বক বাল্ক মেসেজ পাঠায় না।
             </p>
           </div>
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">
-            <div className="font-semibold text-slate-900">২. মানুষের মতো টাইপিং ও রিড ডিলে</div>
+            <div className="font-semibold text-slate-900">২. গাউসিয়ান ডিলে, ব্লু-টিক ও সিমিলারিটি গার্ড</div>
             <p>
-              সেকেন্ডের মধ্যে জবাব দিলে হোয়াটসঅ্যাপ সেটাকে বট ধরে। Human Typing চালু রাখায় বট আগে ২.৬ সেকেন্ড অপেক্ষা করে, মেসেজ সিন করে, তারপর আসল মানুষের মতো টাইপিং দেখিয়ে রিপ্লাই দেয়।
+              মেসেজ আসা মাত্র ০ সেকেন্ডে ব্লু-টিক না দিয়ে ১.৫–৬ সেকেন্ড ন্যাচারাল রিড ডিলে এবং মানুষের মতো টাইপিং স্পিড ব্যবহার করা হয়।
             </p>
           </div>
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">

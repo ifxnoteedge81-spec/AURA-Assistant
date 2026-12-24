@@ -766,6 +766,15 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
           antilinkGroups: data.config.antilinkGroups,
           storyWhitelistMode: data.config.storyWhitelistMode,
           contactPolicies: data.config.contactPolicies,
+          replyDelayMs: data.config.replyDelayMs,
+          dmReactionEnabled: data.config.dmReactionEnabled,
+          humanTypingEnabled: data.config.humanTypingEnabled,
+          humanAutoPacingEnabled: data.config.humanAutoPacingEnabled,
+          burstDebounceEnabled: data.config.burstDebounceEnabled,
+          styleLearningEnabled: data.config.styleLearningEnabled,
+          smartEscalationEnabled: data.config.smartEscalationEnabled,
+          conditionalVisionEnabled: data.config.conditionalVisionEnabled,
+          cognitiveReflectionEnabled: data.config.cognitiveReflectionEnabled,
         });
       }
     } catch (err) {

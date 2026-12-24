@@ -19,6 +19,13 @@ export interface WatchdogHooks {
   hasRegisteredCreds: () => boolean;
   hasPendingReconnectTimer: () => boolean;
   triggerWhatsAppReconnect: () => Promise<void>;
+  forceResetDeafSocket?: (reason: string) => Promise<void>;
+  getInboundEventHealth?: () => {
+    connectedAtMs: number;
+    lastInboundAtMs: number;
+    inboundEventsCount: number;
+    deafThresholdMs?: number;
+  };
   healStuckQueuesAndAgents: () => string[];
   verifyAndRepairJsonFiles: (filePaths: string[]) => string[];
   pushLog: (
@@ -39,6 +46,7 @@ export class SelfHealingWatchdog {
   private totalHealsApplied = 0;
   private processErrorsIntercepted = 0;
   private lastErrorIntercepted: string | null = null;
+  private deafReconnectsTriggered = 0;
   private readonly recentEvents: WatchdogHealEvent[] = [];
   private processHooksInstalled = false;
 
@@ -136,6 +144,8 @@ export class SelfHealingWatchdog {
         './bot-offload-queue.json',
         './bot-harness-state.json',
         './bot-realtime-hub.json',
+        './bot-learning-brain.json',
+        './bot-cognitive-memory.json',
       ]);
       for (const fix of jsonFixes) {
         actionsTaken.push(fix);
@@ -160,6 +170,31 @@ export class SelfHealingWatchdog {
           actionsTaken.push('Revived idle disconnected WhatsApp socket automatically');
         } catch (err) {
           actionsTaken.push(`WhatsApp reconnect attempt deferred: ${(err as Error).message.slice(0, 80)}`);
+        }
+      }
+
+      // 5. Baileys "Deaf Session" Detector: catches WebSocket that stays "connected"
+      // while messages.upsert silently stalls past the configured silence threshold.
+      if (
+        !this.hooks.isManualDisconnect() &&
+        this.hooks.hasRegisteredCreds() &&
+        currentStatus === 'connected' &&
+        this.hooks.getInboundEventHealth &&
+        this.hooks.forceResetDeafSocket
+      ) {
+        const health = this.hooks.getInboundEventHealth();
+        const thresholdMs = health.deafThresholdMs ?? 6 * 60 * 60 * 1000; // default 6h silence
+        const nowMs = Date.now();
+        const refMs = Math.max(health.connectedAtMs || 0, health.lastInboundAtMs || 0);
+        if (health.connectedAtMs > 0 && refMs > 0 && nowMs - refMs >= thresholdMs) {
+          const silentMin = Math.round((nowMs - refMs) / 60_000);
+          try {
+            await this.hooks.forceResetDeafSocket(`No inbound Baileys events for ${silentMin}m while connected`);
+            this.deafReconnectsTriggered += 1;
+            actionsTaken.push(`Deaf-session guard reset socket cleanly (silent ${silentMin}m)`);
+          } catch (err) {
+            actionsTaken.push(`Deaf-session reset failed: ${(err as Error).message.slice(0, 80)}`);
+          }
         }
       }
 
@@ -204,6 +239,8 @@ export class SelfHealingWatchdog {
       totalHealsApplied: this.totalHealsApplied,
       processErrorsIntercepted: this.processErrorsIntercepted,
       lastErrorIntercepted: this.lastErrorIntercepted,
+      deafReconnectsTriggered: this.deafReconnectsTriggered,
+      inboundEventHealth: this.hooks.getInboundEventHealth ? this.hooks.getInboundEventHealth() : null,
       recentEvents: this.recentEvents.slice(0, 10),
     };
   }

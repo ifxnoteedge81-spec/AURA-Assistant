@@ -888,6 +888,8 @@ export async function generateExecutiveAssistantReply(params: {
   contactName: string;
   dictionaryEntries: DictionaryEntry[];
   contactPolicy?: { mode: ContactPolicyMode; note?: string };
+  learnedStyleBlock?: string;
+  cognitiveRecallBlock?: string;
 }): Promise<AssistantGenerationResult> {
   const {
     ai = null,
@@ -903,6 +905,8 @@ export async function generateExecutiveAssistantReply(params: {
     contactName,
     dictionaryEntries,
     contactPolicy,
+    learnedStyleBlock = '',
+    cognitiveRecallBlock = '',
   } = params;
 
   const existingTurns = memory?.turns || [];
@@ -975,6 +979,8 @@ export async function generateExecutiveAssistantReply(params: {
     contactPolicy?.mode === 'long_engage'
       ? `OWNER SPECIAL DIRECTIVE (LONG ENGAGE MODE): Sir wants you to keep "${contactName || 'this contact'}" engaged in a long, natural, enjoyable conversation!${contactPolicy.note ? ` Focus note: ${contactPolicy.note}.` : ''} Ask 1 thoughtful, inviting follow-up question in every reply and never rush to close the conversation.`
       : '',
+    learnedStyleBlock ? `${learnedStyleBlock}\n` : '',
+    cognitiveRecallBlock ? `${cognitiveRecallBlock}\n` : '',
     isNewSession
       ? `CONVERSATION ENTRY RULE: Acknowledge naturally while letting them know Sir is busy/away and you are his personal assistant (general vibe inspiration only, NEVER copy verbatim: "${settings.firstGreetingTemplate || DEFAULT_FIRST_GREETING}").`
       : 'ONGOING CONVERSATION RULE: Do NOT repeat "Sir is busy/offline" boilerplate unless asked. Continue the human conversation seamlessly.',
@@ -1488,6 +1494,7 @@ export async function generateGroupCloneAction(params: {
   isDirectlyAddressed: boolean;
   canTextReply: boolean;
   dictionaryEntries: DictionaryEntry[];
+  learnedStyleBlock?: string;
 }): Promise<GroupCloneResult> {
   const {
     ai = null,
@@ -1634,6 +1641,7 @@ export async function generateGroupCloneAction(params: {
           : '',
     '',
     ...(directiveInstructions.length > 0 ? [...directiveInstructions, ''] : []),
+    ...(params.learnedStyleBlock ? [params.learnedStyleBlock, ''] : []),
     'HUMAN GROUP TEXTING SKILLS:',
     '- Reply strictly using text SMS (+ optional emoji reaction) — NEVER send or attach stickers, photos, or videos back.',
     '- When you see a Zero-Token Media tag ([ফটো...], [ভিডিও...], [স্টিকার...], [স্টোরি...], [রিয়্যাক্ট...]), react naturally like a real friend: praise good content, roast or critique bad/dark/blurry uploads, laugh at funny stickers/memes, debate logical points, and genuinely compliment portrait photos ("দেখতে ভীষণ সুন্দর") without sounding creepy.',

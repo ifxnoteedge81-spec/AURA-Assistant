@@ -6,8 +6,35 @@
 //   • Short casual reply: ~550–1,400ms
 //   • Medium reply: ~1,300–2,900ms
 //   • Long detailed reply: ~2,400–5,200ms (with typing presence)
+// - Box-Muller Gaussian (bell-curve) jitter instead of flat uniform random
+// - Delayed human read-receipt (blue-tick) timing (1.5s–6.0s)
+// - Dual rolling-window Outbound Rate Limiter (per-chat + global 60s cap)
+// - Outbound Similarity Guard (anti-spam-hash across distinct recipients)
 // - Respects manual owner replyDelayMs timer whenever set > 0
 // ============================================================================
+
+/**
+ * Box-Muller Gaussian jitter clamped to [0, 1], centered at 0.5 with sigma=0.17.
+ * Produces natural human timing clusters instead of unnatural flat uniform random.
+ */
+export function sampleGaussianJitter(mean = 0.5, stdDev = 0.17): number {
+  let u1 = 0;
+  let u2 = 0;
+  while (u1 <= 1e-7) u1 = Math.random();
+  while (u2 <= 1e-7) u2 = Math.random();
+  const z = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+  return Math.max(0, Math.min(1, mean + z * stdDev));
+}
+
+/**
+ * Computes human-like delay before sending a blue-tick read receipt (1.5s–6.0s).
+ * Eliminates the classic 0ms instant-read bot fingerprint.
+ */
+export function computeHumanReadReceiptDelayMs(textLength = 0, jitterRatio?: number): number {
+  const jitter = typeof jitterRatio === 'number' ? Math.max(0, Math.min(1, jitterRatio)) : sampleGaussianJitter();
+  const readBonus = Math.min(1_800, Math.max(0, Math.round(textLength * 12)));
+  return Math.round(1_500 + jitter * 2_700 + readBonus);
+}
 
 export function isShortGreetingOrAck(text: string): boolean {
   const clean = String(text || '').trim().toLowerCase().replace(/[!?.,।…]+$/g, '');
@@ -64,7 +91,8 @@ export function computeAdaptiveReplyDelayMs(params: {
 
   const replyLen = String(params.replyText || '').trim().length;
   const incomingIsTiny = isShortGreetingOrAck(params.incomingText);
-  const jitter = typeof params.jitterRatio === 'number' ? Math.max(0, Math.min(1, params.jitterRatio)) : Math.random();
+  const jitter =
+    typeof params.jitterRatio === 'number' ? Math.max(0, Math.min(1, params.jitterRatio)) : sampleGaussianJitter();
 
   let targetTotalMs = 0;
   if (incomingIsTiny && replyLen <= 28) {
@@ -169,5 +197,178 @@ export class HumanBurstDebouncer<TMsg> {
 
   public size(): number {
     return this.pending.size;
+  }
+}
+
+export interface RateLimitCheckResult {
+  allowed: boolean;
+  reason?: 'per_chat_limit' | 'global_limit';
+  waitMs: number;
+  globalCount60s: number;
+  chatCount10s: number;
+}
+
+/**
+ * Dual rolling-window outbound rate limiter (Anti-Ban pillar):
+ * - Per-chat cap: max `perChatMax` messages per `perChatWindowMs` (default 5 / 10s)
+ * - Global cap: max `globalMax` messages per `globalWindowMs` (default 24 / 60s)
+ */
+export class GlobalOutboundRateLimiter {
+  private readonly perChatMax: number;
+  private readonly perChatWindowMs: number;
+  private readonly globalMax: number;
+  private readonly globalWindowMs: number;
+  private globalHits: number[] = [];
+  private readonly chatHits = new Map<string, number[]>();
+  private blockedCount = 0;
+
+  constructor(opts?: {
+    perChatMax?: number;
+    perChatWindowMs?: number;
+    globalMax?: number;
+    globalWindowMs?: number;
+  }) {
+    this.perChatMax = opts?.perChatMax ?? 5;
+    this.perChatWindowMs = opts?.perChatWindowMs ?? 10_000;
+    this.globalMax = opts?.globalMax ?? 24;
+    this.globalWindowMs = opts?.globalWindowMs ?? 60_000;
+  }
+
+  public checkAndRecord(chatJid: string, nowMs = Date.now()): RateLimitCheckResult {
+    this.globalHits = this.globalHits.filter((t) => nowMs - t < this.globalWindowMs);
+    const list = (this.chatHits.get(chatJid) || []).filter((t) => nowMs - t < this.perChatWindowMs);
+
+    if (list.length >= this.perChatMax) {
+      this.chatHits.set(chatJid, list);
+      this.blockedCount += 1;
+      const oldest = list[0];
+      return {
+        allowed: false,
+        reason: 'per_chat_limit',
+        waitMs: Math.max(250, this.perChatWindowMs - (nowMs - oldest)),
+        globalCount60s: this.globalHits.length,
+        chatCount10s: list.length,
+      };
+    }
+
+    if (this.globalHits.length >= this.globalMax) {
+      this.blockedCount += 1;
+      const oldest = this.globalHits[0];
+      return {
+        allowed: false,
+        reason: 'global_limit',
+        waitMs: Math.max(500, this.globalWindowMs - (nowMs - oldest)),
+        globalCount60s: this.globalHits.length,
+        chatCount10s: list.length,
+      };
+    }
+
+    list.push(nowMs);
+    this.chatHits.set(chatJid, list);
+    this.globalHits.push(nowMs);
+    return {
+      allowed: true,
+      waitMs: 0,
+      globalCount60s: this.globalHits.length,
+      chatCount10s: list.length,
+    };
+  }
+
+  public prune(nowMs = Date.now()) {
+    this.globalHits = this.globalHits.filter((t) => nowMs - t < this.globalWindowMs);
+    for (const [jid, list] of this.chatHits.entries()) {
+      const kept = list.filter((t) => nowMs - t < this.perChatWindowMs);
+      if (kept.length === 0) this.chatHits.delete(jid);
+      else this.chatHits.set(jid, kept);
+    }
+  }
+
+  public getStats() {
+    this.prune();
+    return {
+      globalCount60s: this.globalHits.length,
+      globalMax60s: this.globalMax,
+      perChatMax10s: this.perChatMax,
+      activeChatsTracked: this.chatHits.size,
+      blockedCount: this.blockedCount,
+    };
+  }
+}
+
+/**
+ * Outbound Similarity / Anti-Spam-Hash Guard:
+ * Detects when the exact same normalized reply is being sent to multiple
+ * distinct recipients within a short window (classic WhatsApp spam heuristic)
+ * and softens it slightly with natural variation while counting duplicates.
+ */
+export class OutboundSimilarityGuard {
+  private readonly windowMs: number;
+  private readonly entries: Array<{ fingerprint: string; chatJid: string; tsMs: number }> = [];
+  private variationsApplied = 0;
+
+  constructor(windowMs = 10 * 60_000) {
+    this.windowMs = windowMs;
+  }
+
+  private normalizeFingerprint(text: string): string {
+    return String(text || '')
+      .toLowerCase()
+      .replace(/[\p{P}\p{S}\s]+/gu, ' ')
+      .trim()
+      .slice(0, 140);
+  }
+
+  public inspectAndHumanize(
+    chatJid: string,
+    rawText: string,
+    nowMs = Date.now()
+  ): { text: string; duplicateAcrossRecipients: boolean; repeatCount: number } {
+    const clean = String(rawText || '').trim();
+    if (clean.length < 18) {
+      return { text: clean, duplicateAcrossRecipients: false, repeatCount: 0 };
+    }
+    this.prune(nowMs);
+    const fp = this.normalizeFingerprint(clean);
+    const matchesOther = this.entries.filter((e) => e.fingerprint === fp && e.chatJid !== chatJid);
+    this.entries.push({ fingerprint: fp, chatJid, tsMs: nowMs });
+    if (this.entries.length > 250) {
+      this.entries.splice(0, this.entries.length - 250);
+    }
+
+    if (matchesOther.length === 0) {
+      return { text: clean, duplicateAcrossRecipients: false, repeatCount: 0 };
+    }
+
+    // Tone-neutral micro-variation so outbound hash differs naturally without altering meaning
+    const suffixPool = [' 🙂', ' 👍', '...', ' ·', ' —'];
+    const suffix = suffixPool[(matchesOther.length - 1) % suffixPool.length];
+    const baseClean = clean.replace(/[।.]+$/u, '').trimEnd();
+    let adjusted =
+      suffix && !baseClean.endsWith(suffix.trim())
+        ? `${baseClean}${suffix}`
+        : `${baseClean} ·`;
+    if (adjusted === clean) {
+      adjusted = `${clean} ·`;
+    }
+    this.variationsApplied += 1;
+    return {
+      text: adjusted,
+      duplicateAcrossRecipients: true,
+      repeatCount: matchesOther.length + 1,
+    };
+  }
+
+  public prune(nowMs = Date.now()) {
+    while (this.entries.length > 0 && nowMs - this.entries[0].tsMs > this.windowMs) {
+      this.entries.shift();
+    }
+  }
+
+  public getStats() {
+    this.prune();
+    return {
+      trackedRecentOutbound: this.entries.length,
+      variationsApplied: this.variationsApplied,
+    };
   }
 }

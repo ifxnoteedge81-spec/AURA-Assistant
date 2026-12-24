@@ -58,6 +58,13 @@ export interface OpenSourceHealthTestResult {
   error?: string;
 }
 
+export interface WhisperTranscriptionResult {
+  text: string;
+  modelUsed: string;
+  keySlotUsed: number;
+  latencyMs: number;
+}
+
 const NON_CHAT_MODEL_PATTERNS: RegExp[] = [
   /whisper/i,
   /embed/i,
@@ -522,6 +529,108 @@ export class OpenSourceAutoPool {
         error: (err as Error).message.slice(0, 160),
       };
     }
+  }
+
+  /**
+   * Transcribes Bangla / Banglish / English WhatsApp voice notes via Groq Whisper LPU.
+   * Uses `whisper-large-v3` first (best Banglish code-switching accuracy), then falls
+   * back to `whisper-large-v3-turbo`. Strictly enforces <= 24 MB safety limit.
+   */
+  public async transcribeAudio(params: {
+    audioBuffer: Buffer;
+    mimeType?: string;
+    fileName?: string;
+    language?: string;
+    promptHint?: string;
+    timeoutMs?: number;
+  }): Promise<WhisperTranscriptionResult> {
+    if (this.cfg.providerId !== 'groq') {
+      throw new Error(`${this.cfg.displayName} does not support Whisper audio transcriptions.`);
+    }
+    if (!this.hasKeys()) {
+      throw new Error('GROQ_API_KEY is not configured for Whisper voice transcription.');
+    }
+    const maxBytes = 24 * 1024 * 1024;
+    if (!params.audioBuffer || params.audioBuffer.length === 0) {
+      throw new Error('Empty audio buffer.');
+    }
+    if (params.audioBuffer.length > maxBytes) {
+      throw new Error(`Audio exceeds 24MB limit (${Math.round(params.audioBuffer.length / (1024 * 1024))}MB).`);
+    }
+
+    const startedAt = Date.now();
+    const mime = (params.mimeType || 'audio/ogg').split(';')[0].trim() || 'audio/ogg';
+    const ext =
+      mime.includes('mp4') || mime.includes('m4a')
+        ? 'm4a'
+        : mime.includes('mpeg') || mime.includes('mp3')
+          ? 'mp3'
+          : mime.includes('wav')
+            ? 'wav'
+            : mime.includes('webm')
+              ? 'webm'
+              : 'ogg';
+    const fileName = params.fileName || `voice_note.${ext}`;
+    const models = ['whisper-large-v3', 'whisper-large-v3-turbo'];
+    const keyOrder = this.pickKeyOrder();
+    const timeoutMs = params.timeoutMs ?? 12_000;
+    let lastErr: Error | null = null;
+
+    for (let i = 0; i < models.length; i += 1) {
+      const model = models[i];
+      const keyIdx = keyOrder[i % keyOrder.length];
+      const apiKey = this.cfg.keys[keyIdx];
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const form = new FormData();
+        const arrayBytes = new Uint8Array(params.audioBuffer);
+        form.append('file', new Blob([arrayBytes], { type: mime }), fileName);
+        form.append('model', model);
+        form.append('response_format', 'json');
+        if (params.language) form.append('language', params.language);
+        form.append(
+          'prompt',
+          params.promptHint || 'বাংলা ও বাংলিশ কথোপকথন (Bangla, Banglish and English WhatsApp voice note).'
+        );
+
+        const resp = await fetch(`${this.cfg.baseUrl}/audio/transcriptions`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${apiKey}` },
+          body: form,
+          signal: controller.signal,
+        });
+        const rawBody = await resp.text();
+        if (!resp.ok) {
+          if (resp.status === 429) {
+            this.keyCooldownUntil.set(String(keyIdx), Date.now() + 25_000);
+          } else if (resp.status === 401 || resp.status === 403) {
+            this.keyCooldownUntil.set(String(keyIdx), Date.now() + 5 * 60_000);
+          }
+          throw new Error(`Groq Whisper ${model} HTTP ${resp.status}: ${rawBody.slice(0, 140)}`);
+        }
+        const parsed = JSON.parse(rawBody) as { text?: string };
+        const cleanText = String(parsed?.text || '').trim();
+        if (!cleanText) {
+          throw new Error(`Groq Whisper ${model} returned empty transcript.`);
+        }
+        this.lastCallAt = new Date().toISOString();
+        this.lastError = null;
+        return {
+          text: cleanText,
+          modelUsed: model,
+          keySlotUsed: keyIdx + 1,
+          latencyMs: Date.now() - startedAt,
+        };
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        this.lastError = lastErr.message.slice(0, 160);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    throw lastErr || new Error('Groq Whisper transcription failed across all models.');
   }
 }
 

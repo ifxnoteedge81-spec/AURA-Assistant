@@ -7,6 +7,7 @@ import { ThinkingLevel } from '@google/genai';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   isJidGroup,
   jidNormalizedUser,
@@ -67,15 +68,21 @@ import {
   createHuggingFaceAutoPool,
 } from './server/openSourceAutoPool.ts';
 import {
+  GlobalOutboundRateLimiter,
   HumanBurstDebouncer,
+  OutboundSimilarityGuard,
   computeAdaptiveReplyDelayMs,
+  computeHumanReadReceiptDelayMs,
 } from './server/humanPacing.ts';
 import { TokenTelemetryTracker } from './server/tokenTelemetry.ts';
 import { buildZeroTokenMemorySummary } from './server/localMemorySummarizer.ts';
 import {
+  CONDITIONAL_VISION_MAX_BYTES,
+  analyzeImageWithGeminiVision,
   analyzeSimulatedMediaZeroToken,
   generateZeroTokenMediaReply,
   readMediaMessageZeroToken,
+  shouldTriggerConditionalVision,
   unwrapBaileysMessageContent,
   type MediaInsight,
   type SimulatedMediaInput,
@@ -136,6 +143,12 @@ import {
   pgSaveNote,
   pgSaveSessionBackup,
   pgSaveSettings,
+  pgSaveLearningState,
+  pgLoadLearningState,
+  pgAppendDecisionAudit,
+  pgLoadRecentDecisionAudits,
+  pgSaveCognitiveState,
+  pgLoadCognitiveState,
 } from './server/postgresStore.ts';
 import {
   OWNER_EMAIL,
@@ -172,9 +185,17 @@ import {
   HarnessSuite104,
   registerHarnessRoutes,
 } from './server/harnessSuite104.ts';
+import {
+  AdaptiveAlgorithmEngine,
+  type PronounRegister,
+  type RelationshipTier,
+} from './server/adaptiveAlgorithmEngine.ts';
+import { CognitiveMemoryEngine } from './server/cognitiveMemoryEngine.ts';
 
 const harnessSuite = new HarnessSuite104();
 const realtimeHub = new WhatsappRealtimeHub();
+const adaptiveEngine = new AdaptiveAlgorithmEngine('./bot-learning-brain.json');
+const cognitiveEngine = new CognitiveMemoryEngine('./bot-cognitive-memory.json');
 
 const PORT = Number(process.env.PORT || (process.env.SPACE_ID || process.env.SPACE_HOST ? 7860 : 3000));
 const PREFIX = '.';
@@ -226,6 +247,10 @@ interface BotConfig {
   humanTypingEnabled: boolean;
   humanAutoPacingEnabled: boolean;
   burstDebounceEnabled: boolean;
+  styleLearningEnabled: boolean;
+  smartEscalationEnabled: boolean;
+  conditionalVisionEnabled: boolean;
+  cognitiveReflectionEnabled: boolean;
   dailyReplyLimit: number;
   antilinkGroups: Record<string, boolean>;
   groupAiEnabled: boolean;
@@ -310,6 +335,133 @@ const openRouterReader = new OpenRouterReader();
 const groqReader = createGroqAutoPool();
 const huggingFaceReader = createHuggingFaceAutoPool();
 const dmBurstDebouncer = new HumanBurstDebouncer<WAMessage>(4_800);
+const outboundRateLimiter = new GlobalOutboundRateLimiter({
+  perChatMax: 5,
+  perChatWindowMs: 10_000,
+  globalMax: 24,
+  globalWindowMs: 60_000,
+});
+const outboundSimilarityGuard = new OutboundSimilarityGuard(10 * 60_000);
+const pendingReadReceiptTimers = new Set<ReturnType<typeof setTimeout>>();
+
+let socketConnectedAtMs = 0;
+let lastInboundEventAtMs = 0;
+let inboundEventsCount = 0;
+let whisperTranscriptionsCount = 0;
+let whisperLastLatencyMs = 0;
+let visionAnalysesCount = 0;
+let visionLastLatencyMs = 0;
+
+function scheduleHumanReadReceipt(
+  sock: WASocket,
+  key: WAMessage['key'],
+  textLength = 0
+) {
+  if (!key?.id || !key?.remoteJid) return;
+  const delayMs = computeHumanReadReceiptDelayMs(textLength);
+  const timer = setTimeout(() => {
+    pendingReadReceiptTimers.delete(timer);
+    if (isShuttingDown || currentSocket !== sock) return;
+    void sock.readMessages([key]).catch(() => {});
+  }, delayMs);
+  pendingReadReceiptTimers.add(timer);
+  timer.unref?.();
+}
+
+function clearPendingReadReceiptTimers() {
+  for (const t of pendingReadReceiptTimers) clearTimeout(t);
+  pendingReadReceiptTimers.clear();
+}
+
+async function tryTranscribeVoiceNoteWithGroq(
+  msg: WAMessage,
+  sock: WASocket
+): Promise<string | null> {
+  if (!groqReader.hasKeys()) return null;
+  const { unwrapped } = unwrapBaileysMessageContent(msg.message);
+  const audioMsg = unwrapped?.audioMessage;
+  if (!audioMsg) return null;
+  const durationSec = Number(audioMsg.seconds || 0);
+  const byteLen = Number(audioMsg.fileLength || 0);
+  if (durationSec > 180 || byteLen > 24 * 1024 * 1024) return null;
+  try {
+    const buffer = (await downloadMediaMessage(
+      msg,
+      'buffer',
+      {},
+      {
+        logger: pino({ level: 'silent' }),
+        reuploadRequest: sock.updateMediaMessage,
+      }
+    )) as Buffer;
+    if (!buffer || buffer.length < 256 || buffer.length > 24 * 1024 * 1024) return null;
+    const res = await groqReader.transcribeAudio({
+      audioBuffer: buffer,
+      mimeType: audioMsg.mimetype || 'audio/ogg',
+    });
+    whisperTranscriptionsCount += 1;
+    whisperLastLatencyMs = res.latencyMs;
+    return res.text;
+  } catch (err) {
+    console.warn('[Groq Whisper] Voice transcription skipped:', (err as Error).message.slice(0, 120));
+    return null;
+  }
+}
+
+async function tryAnalyzeImageWithConditionalVision(
+  msg: WAMessage,
+  sock: WASocket,
+  isSelfChat: boolean,
+  caption: string
+): Promise<string | null> {
+  if (botConfig.conditionalVisionEnabled === false) return null;
+  if (!geminiPool.hasKeys()) return null;
+  const { unwrapped } = unwrapBaileysMessageContent(msg.message);
+  const imageMsg = unwrapped?.imageMessage;
+  if (!imageMsg) return null;
+  const byteLen = Number(imageMsg.fileLength || 0);
+  if (byteLen > CONDITIONAL_VISION_MAX_BYTES) return null;
+  try {
+    const buffer = (await downloadMediaMessage(
+      msg,
+      'buffer',
+      {},
+      {
+        logger: pino({ level: 'silent' }),
+        reuploadRequest: sock.updateMediaMessage,
+      }
+    )) as Buffer;
+    if (!buffer || buffer.length < 64 || buffer.length > CONDITIONAL_VISION_MAX_BYTES) return null;
+    const res = await analyzeImageWithGeminiVision({
+      imageBuffer: buffer,
+      mimeType: imageMsg.mimetype || 'image/jpeg',
+      caption,
+      isSelfChat,
+      keyPool: geminiPool,
+      onKeyRotate: (rot) => {
+        tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason);
+      },
+    });
+    if (!res) return null;
+    visionAnalysesCount += 1;
+    visionLastLatencyMs = res.latencyMs;
+    if (res.tokenUsage) {
+      tokenTelemetry.recordUsage({
+        provider: 'gemini',
+        model: res.model,
+        keySlot: res.keySlot,
+        category: isSelfChat ? 'command' : 'dm',
+        promptTokens: res.tokenUsage.promptTokens,
+        completionTokens: res.tokenUsage.completionTokens,
+        totalTokens: res.tokenUsage.totalTokens,
+      });
+    }
+    return res.summary;
+  } catch (err) {
+    console.warn('[ConditionalVision] Image analysis skipped:', (err as Error).message.slice(0, 120));
+    return null;
+  }
+}
 const tokenTelemetry = new TokenTelemetryTracker('./bot-token-usage.json');
 
 const baileysLogger = pino({ level: 'silent' });
@@ -336,6 +488,10 @@ function defaultConfig(): BotConfig {
     humanTypingEnabled: true,
     humanAutoPacingEnabled: true,
     burstDebounceEnabled: true,
+    styleLearningEnabled: true,
+    smartEscalationEnabled: true,
+    conditionalVisionEnabled: true,
+    cognitiveReflectionEnabled: true,
     dailyReplyLimit: 120,
     antilinkGroups: { '120363041928374655@g.us': true },
     groupAiEnabled: false,
@@ -563,6 +719,22 @@ function normalizeConfig(raw: Partial<BotConfig>): BotConfig {
       typeof raw.burstDebounceEnabled === 'boolean'
         ? raw.burstDebounceEnabled
         : base.burstDebounceEnabled,
+    styleLearningEnabled:
+      typeof raw.styleLearningEnabled === 'boolean'
+        ? raw.styleLearningEnabled
+        : base.styleLearningEnabled,
+    smartEscalationEnabled:
+      typeof raw.smartEscalationEnabled === 'boolean'
+        ? raw.smartEscalationEnabled
+        : base.smartEscalationEnabled,
+    conditionalVisionEnabled:
+      typeof raw.conditionalVisionEnabled === 'boolean'
+        ? raw.conditionalVisionEnabled
+        : base.conditionalVisionEnabled,
+    cognitiveReflectionEnabled:
+      typeof raw.cognitiveReflectionEnabled === 'boolean'
+        ? raw.cognitiveReflectionEnabled
+        : base.cognitiveReflectionEnabled,
     dailyReplyLimit: Math.max(1, Math.min(5000, Math.round(rawDailyLimit))),
     antilinkGroups:
       raw.antilinkGroups && typeof raw.antilinkGroups === 'object'
@@ -1680,6 +1852,106 @@ async function executeGroupModerationAction(
   }
 }
 
+function buildAntiBanGuardsSnapshot() {
+  return {
+    delayedBlueTickEnabled: true,
+    gaussianJitterEnabled: true,
+    pendingReadReceipts: pendingReadReceiptTimers.size,
+    rateLimiter: outboundRateLimiter.getStats(),
+    similarityGuard: outboundSimilarityGuard.getStats(),
+    whisperVoice: {
+      available: groqReader.hasKeys(),
+      model: 'whisper-large-v3',
+      transcriptionsCount: whisperTranscriptionsCount,
+      lastLatencyMs: whisperLastLatencyMs,
+    },
+    deafSessionHealth: {
+      socketConnectedAtMs,
+      lastInboundEventAtMs,
+      inboundEventsCount,
+    },
+  };
+}
+
+function buildAdaptiveLearningSummary() {
+  const st = adaptiveEngine.getStatusSnapshot();
+  return {
+    styleLearningEnabled: botConfig.styleLearningEnabled !== false,
+    smartEscalationEnabled: botConfig.smartEscalationEnabled !== false,
+    observedOwnerMessages: st.globalVoice.observedMessages,
+    learnedContactsCount: st.learnedContactsCount,
+    correctionsCount: st.correctionsCount,
+    avgConfidence: st.metrics.avgConfidence,
+    overrideRatePct: st.metrics.overrideRatePct,
+    duplicateActionsBlocked: st.metrics.duplicateActionsBlocked,
+    escalationsTriggered: st.metrics.escalationsTriggered,
+  };
+}
+
+function buildCognitiveMemorySummary() {
+  return {
+    cognitiveReflectionEnabled: botConfig.cognitiveReflectionEnabled !== false,
+    ...cognitiveEngine.getStatusSnapshot(),
+    conditionalVision: {
+      enabled: botConfig.conditionalVisionEnabled !== false,
+      maxBytes: CONDITIONAL_VISION_MAX_BYTES,
+      analysesCount: visionAnalysesCount,
+      lastLatencyMs: visionLastLatencyMs,
+    },
+  };
+}
+
+function buildDailyOwnerBriefingText(): string {
+  const dailyStats = getDailyReplyStats();
+  const memoryRssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+  const takeovers = getActiveTakeovers();
+  const unread = inboxNotes.filter((n) => !n.resolved);
+  const openEpisodes = cognitiveEngine.listOpenEpisodesGlobal(5);
+  const schedules = realtimeHub.listScheduledMessages(false);
+  const learnSnap = adaptiveEngine.getStatusSnapshot();
+  const cogSnap = cognitiveEngine.getStatusSnapshot();
+
+  const silentMins =
+    lastInboundEventAtMs > 0 ? Math.round((Date.now() - lastInboundEventAtMs) / 60_000) : null;
+
+  const lines: string[] = [
+    '📋 *WaNexus Daily Owner Briefing (০ টোকেন)*',
+    `• WhatsApp: *${botStatus}* | RAM: *${memoryRssMb} MB*${silentMins !== null ? ` | সর্বশেষ ইনবাউন্ড: *${silentMins}মি আগে*` : ''}`,
+    `• আজকের রিপ্লাই: *${dailyStats.count}/${dailyStats.limit}* | টেকওভার পজ: *${takeovers.length}টি* | পেন্ডিং শিডিউল: *${schedules.length}টি*`,
+    `• লার্নিং KPI: গড় কনফিডেন্স *${learnSnap.metrics.avgConfidence}%* · এসকেলেশন *${learnSnap.metrics.escalationsTriggered}টি* · ওভাররাইড *${learnSnap.metrics.overrideRatePct}%*`,
+    `• ৪-লেয়ার মেমোরি: ট্র্যাকড *${cogSnap.trackedContactsCount}জন* · ওপেন এপিসোড *${cogSnap.openEpisodes}টি* · সক্রিয় ফ্যাক্ট *${cogSnap.activeFacts}টি*`,
+  ];
+
+  if (unread.length > 0) {
+    lines.push('', `📝 *আনরিড ইনবক্স নোট (${unread.length}টি):*`);
+    for (const n of unread.slice(0, 4)) {
+      lines.push(`• *${n.contactName || n.contactJid}* (${n.urgency}): ${n.summary.slice(0, 85)}`);
+    }
+  } else {
+    lines.push('', '📝 *আনরিড ইনবক্স নোট:* কোনো পেন্ডিং নোট নেই।');
+  }
+
+  if (openEpisodes.length > 0) {
+    lines.push('', `📌 *গুরুত্বপূর্ণ ওপেন এপিসোড (টাকা/কথা/কল/অভিযোগ):*`);
+    for (const ep of openEpisodes) {
+      lines.push(
+        `• [${ep.occurredAt.slice(0, 10)} · ${ep.category}${ep.amountHint ? ` · ${ep.amountHint}` : ''}] *${ep.contactName}*: ${ep.summary.slice(0, 85)} (ID: \`${ep.id}\`)`
+      );
+    }
+    lines.push(`💡 ক্লোজ করতে লিখুন: *"হিসাব ক্লিয়ার: [নাম অথবা ID]"*`);
+  }
+
+  if (schedules.length > 0) {
+    const nextSch = schedules[0];
+    lines.push(
+      '',
+      `⏰ *পরবর্তী শিডিউল:* *${nextSch.targetName}* (${formatDhakaDateTime(nextSch.scheduledAtMs)})`
+    );
+  }
+
+  return lines.join('\n');
+}
+
 async function executeZeroTokenSelfChatTurn(params: {
   incomingText: string;
   mediaInsight?: MediaInsight | null;
@@ -1836,6 +2108,17 @@ async function executeZeroTokenSelfChatTurn(params: {
     pendingDraft: pendingSelfChatDraft,
     outreach: outreachController || fallbackOutreach,
     realtimeHub,
+    adaptiveEngine,
+    cognitiveEngine,
+    runReflectionSweepNow: () =>
+      cognitiveEngine.runReflectionSweep(
+        Object.values(chatMemories).map((m) => ({
+          contactJid: m.contactJid,
+          contactName: m.contactName,
+          turns: m.turns || [],
+        }))
+      ),
+    getDailyBriefing: () => buildDailyOwnerBriefingText(),
     groupModerationAction: async (modParams) => executeGroupModerationAction(currentSocket, modParams),
     getHarnessDigest: () => harnessSuite.buildExecutiveDigest(),
     getHarnessSafeMode: () => harnessSuite.isSafeModeEnabled(),
@@ -2319,6 +2602,10 @@ function pruneRuntimeCaches() {
   clientBotManager.pruneCaches();
   harnessSuite.pruneCaches();
   realtimeHub.pruneCaches();
+  adaptiveEngine.pruneExpiredInternal();
+  cognitiveEngine.prune();
+  outboundRateLimiter.prune();
+  outboundSimilarityGuard.prune();
 }
 
 function enqueuePrivateReply(chatJid: string, task: () => Promise<void>) {
@@ -2605,7 +2892,33 @@ async function sendTrackedMessage(
     return undefined;
   }
 
-  const finalContent = { ...content, text: audit.text };
+  // Priority A Anti-Ban Guard: Dual rolling outbound rate limiter + similarity hash guard
+  // (Owner Self-Chat & explicit owner bypasses are never blocked.)
+  let outboundText = audit.text;
+  if (!isSelfChat && !options?.bypassHarnessApproval) {
+    const rate = outboundRateLimiter.checkAndRecord(jid);
+    if (!rate.allowed) {
+      pushLog(
+        'system',
+        'Anti-Ban Rate Guard',
+        `Throttled outbound (${rate.reason}, global60s=${rate.globalCount60s}, wait=${Math.round(rate.waitMs / 1000)}s).`,
+        'blocked'
+      );
+      return undefined;
+    }
+    const sim = outboundSimilarityGuard.inspectAndHumanize(jid, outboundText);
+    if (sim.duplicateAcrossRecipients) {
+      outboundText = sim.text;
+      pushLog(
+        'system',
+        'Anti-Ban Hash Guard',
+        `Applied subtle variation to repeated reply across ${sim.repeatCount} recipients.`,
+        'info'
+      );
+    }
+  }
+
+  const finalContent = { ...content, text: outboundText };
   try {
     const sent = await sock.sendMessage(jid, finalContent, options);
     const sentId = sent?.key?.id;
@@ -3004,6 +3317,15 @@ async function runExecutiveAssistantTurn(params: {
   }
 
   const relevantDictionary = await resolveRelevantDictionaryForText(params.incomingText);
+  const styleCtx = adaptiveEngine.buildStylePromptContext({
+    contactJid: params.contactJid,
+    contactName: params.contactName,
+    isGroup: false,
+  });
+  const cognitiveRecallBlock =
+    botConfig.cognitiveReflectionEnabled !== false
+      ? cognitiveEngine.buildCognitiveRecallBlock(params.contactJid, params.incomingText)
+      : '';
 
   try {
     const result = await generateExecutiveAssistantReply({
@@ -3027,6 +3349,8 @@ async function runExecutiveAssistantTurn(params: {
       contactName: params.contactName,
       dictionaryEntries: relevantDictionary,
       contactPolicy: params.contactPolicy,
+      learnedStyleBlock: styleCtx.promptBlock,
+      cognitiveRecallBlock,
     });
     replyText = result.replyText;
     detectedDistrict = result.detectedDistrict;
@@ -3070,6 +3394,8 @@ async function runExecutiveAssistantTurn(params: {
       contactName: params.contactName,
       dictionaryEntries: relevantDictionary,
       contactPolicy: params.contactPolicy,
+      learnedStyleBlock: styleCtx.promptBlock,
+      cognitiveRecallBlock,
     });
     replyText = fallbackResult.replyText;
     providerUsed = fallbackResult.providerUsed || 'offline_emotion';
@@ -3112,6 +3438,22 @@ async function runExecutiveAssistantTurn(params: {
 
   // Trigger OpenRouter silent background inbox reader without adding any latency to reply
   scheduleBackgroundSummaryRefresh(chatId);
+
+  // Zero-latency background cognitive reflection (Layer 3 episodes + Layer 4 bi-temporal facts)
+  if (botConfig.cognitiveReflectionEnabled !== false) {
+    setImmediate(() => {
+      try {
+        cognitiveEngine.reflectFromTurnDeterministic({
+          contactJid: params.contactJid,
+          contactName: params.contactName,
+          text: params.incomingText,
+          isGroup: false,
+        });
+      } catch {
+        // non-fatal
+      }
+    });
+  }
 
   if (noteSummary) {
     const noteId = sanitizeId(`note_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
@@ -3262,6 +3604,11 @@ async function runGroupCloneTurn(params: {
   }
 
   const relevantDictionary = await resolveRelevantDictionaryForText(params.incomingText);
+  const groupStyleCtx = adaptiveEngine.buildStylePromptContext({
+    contactJid: params.groupJid,
+    contactName: params.groupName,
+    isGroup: true,
+  });
 
   let result: GroupCloneResult;
   try {
@@ -3291,6 +3638,7 @@ async function runGroupCloneTurn(params: {
       isDirectlyAddressed: params.isDirectlyAddressed,
       canTextReply: params.canTextReply,
       dictionaryEntries: relevantDictionary,
+      learnedStyleBlock: groupStyleCtx.promptBlock,
     });
   } catch (err) {
     pushLog('autoreply', params.groupName, `Group clone fallback: ${(err as Error).message}`, 'error');
@@ -3376,6 +3724,36 @@ async function runGroupCloneTurn(params: {
   void pgSaveChatMemory(activeCloudOwnerId, updatedMemory, turnsToPersist);
   archiveTurnToCloud(chatId, incomingTurn);
   scheduleBackgroundSummaryRefresh(chatId);
+
+  const grpEval = adaptiveEngine.evaluatePreSendDecision({
+    contactJid: params.groupJid,
+    contactName: params.groupName,
+    incomingText: params.incomingText,
+    draftReplyText: result.replyText || '',
+    providerUsed: result.providerUsed || 'gemini',
+    usedFallback: result.providerUsed === 'offline_emotion',
+    hasPriorMemory: Boolean(memory?.turns?.length),
+    isGroup: true,
+    ownerName: botConfig.ownerName,
+  });
+  adaptiveEngine.recordDecisionAudit({
+    channel: 'group',
+    chatJid: params.groupJid,
+    label: params.groupName || params.senderName,
+    providerUsed: result.providerUsed || 'gemini',
+    latencyMs: turnLatencyMs,
+    stateBefore: grpEval.stateBefore,
+    stateAfter: grpEval.stateAfter,
+    priorityTier: grpEval.priorityTier,
+    slaScore: grpEval.slaScore,
+    confidenceScore: grpEval.confidenceScore,
+    escalationAction: 'send_normally',
+    pronounApplied: 'unknown',
+    styleHintsCount: groupStyleCtx.styleHintsCount,
+    correctionsAppliedCount: groupStyleCtx.correctionsAppliedCount,
+    decisionReason: result.reason || grpEval.reasons.join(', ') || result.action,
+    outcome: didSendText ? 'sent' : 'silent',
+  });
 
   return result;
 }
@@ -3521,7 +3899,7 @@ async function processStoryBroadcast(sock: WASocket, msg: WAMessage) {
   const insight = await readMediaMessageZeroToken(msg, sock);
 
   if (botConfig.humanTypingEnabled) {
-    void sock.readMessages([msg.key]).catch(() => {});
+    scheduleHumanReadReceipt(sock, msg.key, (insight.caption || '').length);
   }
 
   const cooldownKey = `story:${posterTargetJid}`;
@@ -3767,26 +4145,64 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       enqueuePrivateReply(remoteJid, async () => {
         if (currentSocket !== sock || botConfig.selfChatCopilotEnabled === false) return;
         let mediaInsight: MediaInsight | null = null;
+        let voiceTranscript: string | null = null;
+        let visionSummary: string | null = null;
         if (hasSelfMedia) {
           mediaInsight = await readMediaMessageZeroToken(msg, sock);
+          if (unwrappedMsg?.audioMessage) {
+            voiceTranscript = await tryTranscribeVoiceNoteWithGroq(msg, sock);
+            if (voiceTranscript && mediaInsight?.isMedia) {
+              mediaInsight = {
+                ...mediaInsight,
+                caption: voiceTranscript,
+                compactContextLine: `[ভয়েস কমান্ড ট্রান্সক্রিপ্ট]: "${voiceTranscript}"`,
+              };
+            }
+          } else if (
+            unwrappedMsg?.imageMessage &&
+            shouldTriggerConditionalVision({
+              isSelfChat: true,
+              caption: text || mediaInsight?.caption,
+              mediaKind: mediaInsight?.kind || 'photo',
+              enabled: botConfig.conditionalVisionEnabled !== false,
+            })
+          ) {
+            visionSummary = await tryAnalyzeImageWithConditionalVision(
+              msg,
+              sock,
+              true,
+              text || mediaInsight?.caption || ''
+            );
+            if (visionSummary && mediaInsight?.isMedia) {
+              mediaInsight = {
+                ...mediaInsight,
+                compactContextLine: `[ইমেজ ভিশন অ্যানালাইসিস]: ${visionSummary}`,
+              };
+            }
+          }
           if (mediaInsight?.isMedia) {
             realtimeHub.recordMediaVaultItem({
               sourceType: 'dm',
               chatJid: remoteJid,
               senderName: 'Owner (Self-Chat)',
               mediaKind: mediaInsight.kind,
-              summary: mediaInsight.banglaSceneLabel,
-              captionOrTranscript: text || mediaInsight.caption || mediaInsight.compactContextLine,
+              summary: visionSummary ? visionSummary.slice(0, 120) : mediaInsight.banglaSceneLabel,
+              captionOrTranscript: voiceTranscript || visionSummary || text || mediaInsight.caption || mediaInsight.compactContextLine,
               mimeType: '',
-              durationSec: 0,
+              durationSec: Number(unwrappedMsg?.audioMessage?.seconds || 0),
             });
           }
         }
-        const effectiveText = text || mediaInsight?.caption || '';
+        const effectiveText =
+          voiceTranscript ||
+          (visionSummary ? `${text ? `${text}\n` : ''}[ইমেজ ভিশন অ্যানালাইসিস]: ${visionSummary}` : '') ||
+          text ||
+          mediaInsight?.caption ||
+          '';
         if (!effectiveText && !mediaInsight?.isMedia) return;
 
         if (botConfig.humanTypingEnabled) {
-          void sock.readMessages([msg.key]).catch(() => {});
+          scheduleHumanReadReceipt(sock, msg.key, effectiveText.length);
           void sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
         }
         try {
@@ -3830,6 +4246,21 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         if (meta?.subject) chatDisplayName = meta.subject;
       }
       recordOwnerManualTurn(remoteJid, text, chatDisplayName);
+      const learnedRes = adaptiveEngine.observeOwnerHumanMessage({
+        contactJid: remoteJid,
+        contactName: chatDisplayName || undefined,
+        text,
+        isGroup,
+        learningEnabled: botConfig.styleLearningEnabled !== false,
+      });
+      if (learnedRes.capturedTakeoverCorrection) {
+        pushLog(
+          'autoreply',
+          chatDisplayName || extractDigits(remoteJid) || remoteJid,
+          'Learned takeover style correction (Do/Don\'t diff) for future replies.',
+          'success'
+        );
+      }
       if (botConfig.takeoverPauseMs > 0) {
         ownerTakeoverUntil.set(remoteJid, Date.now() + botConfig.takeoverPauseMs);
         pushLog(
@@ -4438,6 +4869,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       }
 
       let mediaInsight: MediaInsight | null = null;
+      let groupVoiceTranscript: string | null = null;
       if (hasNonTextMedia && botConfig.mediaIntelligenceEnabled) {
         mediaInsight = await readMediaMessageZeroToken(msg, sock);
         // Ignore reactions in groups unless the user specifically reacted to our own/owner message
@@ -4448,11 +4880,23 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         if (mediaInsight.kind === 'reaction' && !mediaInsight.reactionEmojiReceived) {
           return;
         }
+        if (unwrappedMsg?.audioMessage) {
+          groupVoiceTranscript = await tryTranscribeVoiceNoteWithGroq(msg, sock);
+          if (groupVoiceTranscript && mediaInsight.isMedia) {
+            mediaInsight = {
+              ...mediaInsight,
+              caption: groupVoiceTranscript,
+              compactContextLine: `[গ্রুপ ভয়েস নোট]: "${groupVoiceTranscript}"`,
+            };
+          }
+        }
       }
 
-      const effectiveIncomingText = mediaInsight?.isMedia
-        ? mediaInsight.compactContextLine
-        : text;
+      const effectiveIncomingText = groupVoiceTranscript
+        ? `[গ্রুপ ভয়েস নোট]: "${groupVoiceTranscript}"`
+        : mediaInsight?.isMedia
+          ? mediaInsight.compactContextLine
+          : text;
       if (!effectiveIncomingText) return;
 
       const metadata = await getCachedGroupMetadata(sock, remoteJid).catch(() => null);
@@ -4519,7 +4963,9 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       const canTextReply = Date.now() - lastGroupSent >= cooldownWindowMs;
 
       // Zero-Token Media Path for pure Stickers/Photos/Videos/Reactions in Group
+      // (Skipped when real Groq Whisper voice transcript was extracted!)
       if (
+        !groupVoiceTranscript &&
         mediaInsight?.isMedia &&
         !matchedTarget &&
         shouldUsePureZeroTokenMediaReply(mediaInsight, isDirectlyAddressed)
@@ -4847,17 +5293,59 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       burstCount = 1
     ) => {
       if (!botConfig.autoreply || currentSocket !== sock) return;
+      const inFlightKey = `dm:${remoteJid}`;
+      if (!adaptiveEngine.acquireInFlightLock(inFlightKey, 30_000)) return;
+      try {
 
       let mediaInsight: MediaInsight | null = null;
+      let dmVoiceTranscript: string | null = null;
+      let dmVisionSummary: string | null = null;
       const msgHasMedia = activeMsg === msg && hasNonTextMedia;
       if (msgHasMedia && botConfig.mediaIntelligenceEnabled) {
         mediaInsight = await readMediaMessageZeroToken(activeMsg, sock);
         if (mediaInsight.kind === 'reaction' && (!mediaInsight.reactionTargetFromMe || !mediaInsight.reactionEmojiReceived)) {
           return;
         }
+        if (unwrappedMsg?.audioMessage) {
+          dmVoiceTranscript = await tryTranscribeVoiceNoteWithGroq(activeMsg, sock);
+          if (dmVoiceTranscript && mediaInsight.isMedia) {
+            mediaInsight = {
+              ...mediaInsight,
+              caption: dmVoiceTranscript,
+              compactContextLine: `[ভয়েস নোট ট্রান্সক্রিপ্ট]: "${dmVoiceTranscript}"`,
+            };
+          }
+        } else if (
+          unwrappedMsg?.imageMessage &&
+          shouldTriggerConditionalVision({
+            isSelfChat: false,
+            caption: activeText || mediaInsight.caption,
+            mediaKind: mediaInsight.kind,
+            enabled: botConfig.conditionalVisionEnabled !== false,
+          })
+        ) {
+          dmVisionSummary = await tryAnalyzeImageWithConditionalVision(
+            activeMsg,
+            sock,
+            false,
+            activeText || mediaInsight.caption || ''
+          );
+          if (dmVisionSummary && mediaInsight.isMedia) {
+            mediaInsight = {
+              ...mediaInsight,
+              compactContextLine: `[ইমেজ/স্ক্রিনশট ভিশন OCR]: ${dmVisionSummary}`,
+            };
+          }
+        }
       }
 
-      const effectiveIncomingText = mediaInsight?.isMedia ? mediaInsight.compactContextLine : activeText;
+      const effectiveIncomingText = dmVoiceTranscript
+        ? `[ভয়েস নোট ট্রান্সক্রিপ্ট]: "${dmVoiceTranscript}"`
+        : dmVisionSummary
+          ? `${activeText ? `${activeText}\n` : ''}[ইমেজ/স্ক্রিনশট ভিশন OCR]: ${dmVisionSummary}`
+          : mediaInsight?.isMedia
+            ? mediaInsight.compactContextLine
+            : activeText;
       if (!effectiveIncomingText) return;
 
       const latestPausedUntil = ownerTakeoverUntil.get(remoteJid) || 0;
@@ -4882,15 +5370,15 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         autoReplyCooldowns.set(remoteJid, Date.now());
       }
 
-      // Fire read receipt & typing indicator in parallel so they add 0ms to reply latency
+      // Humanized delayed blue-tick (1.5s–6.0s Gaussian) + live typing presence
       if (botConfig.humanTypingEnabled) {
-        void sock.readMessages([activeMsg.key]).catch(() => {});
+        scheduleHumanReadReceipt(sock, activeMsg.key, effectiveIncomingText.length);
         void sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
       }
 
       try {
-        // Pure Zero-Token DM Media Path
-        if (mediaInsight?.isMedia && shouldUsePureZeroTokenMediaReply(mediaInsight, false)) {
+        // Pure Zero-Token DM Media Path (skipped when Whisper transcript or Conditional Vision OCR was extracted!)
+        if (!dmVoiceTranscript && !dmVisionSummary && mediaInsight?.isMedia && shouldUsePureZeroTokenMediaReply(mediaInsight, false)) {
           const mediaStartAt = Date.now();
           const generated = generateZeroTokenMediaReply({
             insight: mediaInsight,
@@ -5078,9 +5566,59 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           });
         }
 
+        const styleCtxForAudit = adaptiveEngine.buildStylePromptContext({
+          contactJid: remoteJid,
+          contactName: activeContactName,
+          isGroup: false,
+        });
+        const dmPriorMem = chatMemories[sanitizeId(remoteJid)];
+        const decisionEval = adaptiveEngine.evaluatePreSendDecision({
+          contactJid: remoteJid,
+          contactName: activeContactName,
+          incomingText: effectiveIncomingText,
+          draftReplyText: replyText,
+          providerUsed,
+          usedFallback,
+          hasPriorMemory: Boolean(dmPriorMem && dmPriorMem.turns.length > 2),
+          isGroup: false,
+          ownerName: botConfig.ownerName,
+          isFirstTimeUnknown: !dmPriorMem || dmPriorMem.turns.length <= 2,
+        });
+
+        let finalReplyText = replyText;
+        let auditOutcome: 'sent' | 'holding' | 'escalated' = 'sent';
+        if (
+          botConfig.smartEscalationEnabled !== false &&
+          decisionEval.escalationAction === 'escalate_to_self_chat' &&
+          decisionEval.safeHoldingReply
+        ) {
+          finalReplyText = decisionEval.safeHoldingReply;
+          auditOutcome = 'escalated';
+          const ownerSelfJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+          if (
+            ownerSelfJid &&
+            decisionEval.escalationAlertText &&
+            adaptiveEngine.tryAcquireIdempotencyKey('escalation_alert', remoteJid, 10 * 60_000)
+          ) {
+            void sendTrackedMessage(
+              sock,
+              ownerSelfJid,
+              { text: decisionEval.escalationAlertText },
+              { bypassHarnessApproval: true }
+            ).catch(() => {});
+          }
+        } else if (
+          botConfig.smartEscalationEnabled !== false &&
+          decisionEval.escalationAction === 'send_safe_holding' &&
+          decisionEval.safeHoldingReply
+        ) {
+          finalReplyText = decisionEval.safeHoldingReply;
+          auditOutcome = 'holding';
+        }
+
         const adaptiveDmDelay = computeAdaptiveReplyDelayMs({
           incomingText: effectiveIncomingText,
-          replyText,
+          replyText: finalReplyText,
           elapsedGenerationMs: Date.now() - startedAt,
           manualReplyDelayMs: botConfig.replyDelayMs || 0,
           autoPacingEnabled: botConfig.humanAutoPacingEnabled !== false,
@@ -5092,28 +5630,55 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         await sendTrackedMessage(
           sock,
           remoteJid,
-          { text: replyText },
+          { text: finalReplyText },
           shouldQuote ? { quoted: activeMsg } : undefined
         );
 
+        adaptiveEngine.recordBotReplyForDiffWatch(remoteJid, activeContactName, finalReplyText);
+
         const elapsedMs = Date.now() - startedAt;
         dailyReplyCount += 1;
+        adaptiveEngine.recordDecisionAudit({
+          channel: 'dm',
+          chatJid: remoteJid,
+          label: activeContactName,
+          providerUsed,
+          latencyMs: elapsedMs,
+          stateBefore: decisionEval.stateBefore,
+          stateAfter: decisionEval.stateAfter,
+          priorityTier: decisionEval.priorityTier,
+          slaScore: decisionEval.slaScore,
+          confidenceScore: decisionEval.confidenceScore,
+          escalationAction: botConfig.smartEscalationEnabled !== false ? decisionEval.escalationAction : 'send_normally',
+          pronounApplied: styleCtxForAudit.pronounApplied,
+          styleHintsCount: styleCtxForAudit.styleHintsCount,
+          correctionsAppliedCount: styleCtxForAudit.correctionsAppliedCount,
+          decisionReason:
+            (decisionEval.reasons.length > 0 ? decisionEval.reasons.join(', ') : 'normal_dm') +
+            (burstCount > 1 ? ` · batched_${burstCount}` : ''),
+          outcome: auditOutcome,
+        });
+
         const burstTag = burstCount > 1 ? ` · Batched ${burstCount} SMS` : '';
+        const escTag = auditOutcome === 'escalated' ? ' · Escalated' : auditOutcome === 'holding' ? ' · Safe Hold' : '';
         const summaryLabel =
           providerUsed === 'groq'
-            ? `Groq Auto Failover (${detectedDistrict}${burstTag} · ${elapsedMs}ms)`
+            ? `Groq Auto Failover (${detectedDistrict}${burstTag}${escTag} · ${elapsedMs}ms)`
             : providerUsed === 'openrouter'
-              ? `OpenRouter Failover (${detectedDistrict}${burstTag} · ${elapsedMs}ms)`
+              ? `OpenRouter Failover (${detectedDistrict}${burstTag}${escTag} · ${elapsedMs}ms)`
               : providerUsed === 'huggingface'
-                ? `HuggingFace Auto Failover (${detectedDistrict}${burstTag} · ${elapsedMs}ms)`
+                ? `HuggingFace Auto Failover (${detectedDistrict}${burstTag}${escTag} · ${elapsedMs}ms)`
                 : usedFallback || providerUsed === 'offline_emotion'
-                  ? `Offline Emotion Engine (${fallbackReason || 'Static/Offline'}${burstTag} · ${elapsedMs}ms)`
-                  : `Gemini Key #${keySlotUsed || 1} (${detectedDistrict}${burstTag} · ${elapsedMs}ms)`;
+                  ? `Offline Emotion Engine (${fallbackReason || 'Static/Offline'}${burstTag}${escTag} · ${elapsedMs}ms)`
+                  : `Gemini Key #${keySlotUsed || 1} (${detectedDistrict}${burstTag}${escTag} · ${elapsedMs}ms)`;
         pushLog('autoreply', activeContactName, summaryLabel, usedFallback ? 'info' : 'success');
       } finally {
         if (botConfig.humanTypingEnabled) {
           void sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
         }
+      }
+      } finally {
+        adaptiveEngine.releaseInFlightLock(inFlightKey);
       }
     };
 
@@ -5329,11 +5894,13 @@ async function startBaileysConnection(phoneNumber?: string): Promise<{ pairingCo
       reconnectAttempts = 0;
       currentPairingCode = null;
       lastBotError = null;
+      socketConnectedAtMs = Date.now();
       await backupCredsToCloud();
       pushLog('pairing', sock.user?.id || 'WhatsApp', 'WhatsApp device linked and online.', 'success');
     }
 
     if (connection === 'close') {
+      socketConnectedAtMs = 0;
       const errObj = lastDisconnect?.error as
         | { output?: { statusCode?: number }; statusCode?: number; message?: string }
         | undefined;
@@ -5532,20 +6099,38 @@ async function startBaileysConnection(phoneNumber?: string): Promise<{ pairingCo
   // #055 Incoming Call Auto-Handler
   sock.ev.on('call', async (calls) => {
     if (currentSocket !== sock || isShuttingDown || !Array.isArray(calls)) return;
+    lastInboundEventAtMs = Date.now();
+    inboundEventsCount += 1;
     for (const c of calls) {
       if (c.status !== 'offer' || !c.from) continue;
       const decision = harnessSuite.recordIncomingCall(c.from, Boolean(c.isVideo));
+      const callerDigits = extractDigits(c.from) || c.from;
       pushLog(
         'system',
-        extractDigits(c.from) || c.from,
+        callerDigits,
         `Incoming ${c.isVideo ? 'video' : 'voice'} call (#055): ${decision.shouldAutoReply ? 'auto-reply queued' : 'logged only'}.`,
         'info'
       );
-      if (decision.shouldAutoReply && !isJidGroup(c.from)) {
-        try {
-          await sendTrackedMessage(sock, c.from, { text: decision.replyText }, { bypassHarnessApproval: true });
-        } catch {
-          // ignore send errors on call busy notice
+      if (!isJidGroup(c.from)) {
+        if (botConfig.cognitiveReflectionEnabled !== false) {
+          const dirMatch = collectDirectoryContacts().find(
+            (d) => d.jid === c.from || (callerDigits.length >= 6 && d.phone.endsWith(callerDigits.slice(-10)))
+          );
+          const callerName = chatMemories[c.from]?.contactName || dirMatch?.name || callerDigits;
+          cognitiveEngine.recordEpisode({
+            contactJid: c.from,
+            contactName: callerName,
+            category: 'meeting_schedule',
+            summary: `${callerName} একটু আগে ${c.isVideo ? 'ভিডিও কল' : 'ভয়েস কল'} দিয়েছিলেন (${decision.shouldAutoReply ? 'অটো-রিপ্লাই পাঠানো হয়েছে' : 'মিসড কল লগড'})।`,
+            importance: 6,
+          });
+        }
+        if (decision.shouldAutoReply) {
+          try {
+            await sendTrackedMessage(sock, c.from, { text: decision.replyText }, { bypassHarnessApproval: true });
+          } catch {
+            // ignore send errors on call busy notice
+          }
         }
       }
     }
@@ -5575,6 +6160,8 @@ async function startBaileysConnection(phoneNumber?: string): Promise<{ pairingCo
   // #054 Reaction Event Interpreter
   sock.ev.on('messages.reaction', (reactions) => {
     if (currentSocket !== sock || isShuttingDown || !Array.isArray(reactions)) return;
+    lastInboundEventAtMs = Date.now();
+    inboundEventsCount += 1;
     for (const r of reactions) {
       const emoji = r.reaction?.text || '';
       const chatJid = r.key?.remoteJid || '';
@@ -5586,6 +6173,8 @@ async function startBaileysConnection(phoneNumber?: string): Promise<{ pairingCo
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (currentSocket !== sock || isShuttingDown) return;
+    lastInboundEventAtMs = Date.now();
+    inboundEventsCount += 1;
     const nowSec = Math.floor(Date.now() / 1000);
     for (const msg of messages) {
       const rawTs = Number(msg.messageTimestamp || 0);
@@ -6352,6 +6941,26 @@ async function bootstrap() {
     triggerWhatsAppReconnect: async () => {
       await startBaileysConnection(currentPairingPhone || undefined);
     },
+    getInboundEventHealth: () => ({
+      connectedAtMs: socketConnectedAtMs,
+      lastInboundAtMs: lastInboundEventAtMs,
+      inboundEventsCount,
+      deafThresholdMs: 6 * 60 * 60 * 1000,
+    }),
+    forceResetDeafSocket: async (reason) => {
+      pushLog('system', 'Deaf-Session Guard', `Resetting silent socket: ${reason}`, 'info');
+      clearPendingReadReceiptTimers();
+      if (currentSocket) {
+        try {
+          currentSocket.end(undefined);
+        } catch {
+          // ignore
+        }
+        currentSocket = null;
+      }
+      botStatus = 'disconnected';
+      await startBaileysConnection(currentPairingPhone || undefined);
+    },
     healStuckQueuesAndAgents: () => {
       const actions: string[] = [];
       const offloadHealed = mobileOffloadQueue.pruneStuckJobs();
@@ -6422,6 +7031,138 @@ async function bootstrap() {
   app.delete('/api/realtime-hub/schedules/:id', requireOwnerAuth, (req, res) => {
     const cancelled = realtimeHub.cancelScheduledMessage(String(req.params.id || ''));
     res.json({ ok: true, cancelled });
+  });
+
+  // Adaptive Self-Learning Style Memory & Decision Audit Endpoints (Owner Only)
+  app.get('/api/learning/status', requireOwnerAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      styleLearningEnabled: botConfig.styleLearningEnabled !== false,
+      smartEscalationEnabled: botConfig.smartEscalationEnabled !== false,
+      ...adaptiveEngine.getStatusSnapshot(),
+    });
+  });
+
+  app.get('/api/learning/audits', requireOwnerAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const limit = Math.max(1, Math.min(200, Number(req.query?.limit || 40)));
+    const localAudits = adaptiveEngine.getAuditLogs(limit);
+    const pgAudits =
+      localAudits.length === 0 && isPostgresConfigured()
+        ? await pgLoadRecentDecisionAudits(activeCloudOwnerId, limit).catch(() => [])
+        : [];
+    res.json({ ok: true, audits: localAudits.length > 0 ? localAudits : pgAudits });
+  });
+
+  app.post('/api/learning/correction', requireOwnerAuth, (req, res) => {
+    const body = (req.body || {}) as {
+      scope?: 'global' | 'contact';
+      contactJid?: string;
+      contactLabel?: string;
+      badExample?: string;
+      preferredStyle?: string;
+    };
+    const pref = String(body.preferredStyle || '').trim();
+    if (!pref) {
+      res.status(400).json({ error: 'preferredStyle is required.' });
+      return;
+    }
+    const rule = adaptiveEngine.addCorrectionRule({
+      scope: body.scope === 'contact' && body.contactJid ? 'contact' : 'global',
+      chatId: body.contactJid ? body.contactJid.replace(/[^a-zA-Z0-9._@-]/g, '_').slice(0, 96) : undefined,
+      contactLabel: body.contactLabel ? String(body.contactLabel).slice(0, 60) : undefined,
+      source: 'self_chat_explicit',
+      badExample: String(body.badExample || ''),
+      preferredStyle: pref,
+    });
+    res.json({ ok: true, rule });
+  });
+
+  app.post('/api/learning/contact-persona', requireOwnerAuth, (req, res) => {
+    const body = (req.body || {}) as {
+      contactJid?: string;
+      displayName?: string;
+      relationshipTier?: RelationshipTier;
+      preferredPronoun?: PronounRegister;
+      customOwnerNote?: string;
+    };
+    if (!body.contactJid) {
+      res.status(400).json({ error: 'contactJid is required.' });
+      return;
+    }
+    const card = adaptiveEngine.setContactPersonaOverride({
+      contactJid: String(body.contactJid),
+      displayName: body.displayName,
+      relationshipTier: body.relationshipTier,
+      preferredPronoun: body.preferredPronoun,
+      customOwnerNote: body.customOwnerNote,
+    });
+    res.json({ ok: true, card });
+  });
+
+  app.post('/api/learning/reset', requireOwnerAuth, (req, res) => {
+    const targetChatId = req.body?.contactJid ? String(req.body.contactJid) : undefined;
+    const message = adaptiveEngine.resetLearningProfile(targetChatId);
+    res.json({ ok: true, message });
+  });
+
+  // 4-Layer Cognitive Memory, Bi-Temporal Facts & Background Reflection Endpoints (Owner Only)
+  app.get('/api/cognitive/status', requireOwnerAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      conditionalVisionEnabled: botConfig.conditionalVisionEnabled !== false,
+      cognitiveReflectionEnabled: botConfig.cognitiveReflectionEnabled !== false,
+      visionAnalysesCount,
+      visionLastLatencyMs,
+      ...cognitiveEngine.getStatusSnapshot(),
+      contacts: cognitiveEngine.listTrackedContactSnapshots(30),
+      openEpisodesList: cognitiveEngine.listOpenEpisodesGlobal(25),
+    });
+  });
+
+  app.get('/api/cognitive/briefing', requireOwnerAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      briefing: buildDailyOwnerBriefingText(),
+      generatedAt: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/cognitive/contact/:jid', requireOwnerAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const jid = decodeURIComponent(String(req.params.jid || '')).trim();
+    if (!jid) {
+      res.status(400).json({ error: 'contact jid is required.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      ...cognitiveEngine.getContactMemorySnapshot(jid),
+    });
+  });
+
+  app.post('/api/cognitive/reflect', requireOwnerAuth, (_req, res) => {
+    const result = cognitiveEngine.runReflectionSweep(
+      Object.values(chatMemories).map((m) => ({
+        contactJid: m.contactJid,
+        contactName: m.contactName,
+        turns: m.turns || [],
+      }))
+    );
+    res.json({ ok: true, result });
+  });
+
+  app.post('/api/cognitive/resolve-episode', requireOwnerAuth, (req, res) => {
+    const episodeId = String(req.body?.episodeId || '').trim();
+    if (!episodeId) {
+      res.status(400).json({ error: 'episodeId is required.' });
+      return;
+    }
+    const resolved = cognitiveEngine.resolveEpisode(episodeId);
+    res.json({ ok: true, resolved });
   });
 
   const telegramBotController = new TelegramBotController({
@@ -6561,6 +7302,14 @@ async function bootstrap() {
       humanTypingEnabled: botConfig.humanTypingEnabled,
       dailyReplyLimit: botConfig.dailyReplyLimit,
       markOnlineOnConnect: false,
+      humanPacing: {
+        autoPacingEnabled: botConfig.humanAutoPacingEnabled !== false,
+        burstDebounceEnabled: botConfig.burstDebounceEnabled !== false,
+        pendingBurstsCount: dmBurstDebouncer.size(),
+      },
+      antiBanGuards: buildAntiBanGuardsSnapshot(),
+      adaptiveLearning: buildAdaptiveLearningSummary(),
+      cognitiveMemory: buildCognitiveMemorySummary(),
     });
   });
 
@@ -6790,6 +7539,9 @@ async function bootstrap() {
       unreadNotesCount: inboxNotes.filter((n) => !n.resolved).length,
       dailyReplyStats: dailyStats,
       activeTakeoversCount: getActiveTakeovers().length,
+      antiBanGuards: buildAntiBanGuardsSnapshot(),
+      adaptiveLearning: buildAdaptiveLearningSummary(),
+      cognitiveMemory: buildCognitiveMemorySummary(),
     });
   });
 
@@ -8638,6 +9390,50 @@ async function bootstrap() {
         burstDebounceEnabled: botConfig.burstDebounceEnabled !== false,
         pendingBurstsCount: dmBurstDebouncer.size(),
       },
+      antiBanGuards: {
+        delayedBlueTickEnabled: true,
+        gaussianJitterEnabled: true,
+        pendingReadReceipts: pendingReadReceiptTimers.size,
+        rateLimiter: outboundRateLimiter.getStats(),
+        similarityGuard: outboundSimilarityGuard.getStats(),
+        whisperVoice: {
+          available: groqReader.hasKeys(),
+          model: 'whisper-large-v3',
+          transcriptionsCount: whisperTranscriptionsCount,
+          lastLatencyMs: whisperLastLatencyMs,
+        },
+        deafSessionHealth: {
+          socketConnectedAtMs,
+          lastInboundEventAtMs,
+          inboundEventsCount,
+        },
+      },
+      adaptiveLearning: {
+        styleLearningEnabled: botConfig.styleLearningEnabled !== false,
+        smartEscalationEnabled: botConfig.smartEscalationEnabled !== false,
+        ...(() => {
+          const st = adaptiveEngine.getStatusSnapshot();
+          return {
+            observedOwnerMessages: st.globalVoice.observedMessages,
+            learnedContactsCount: st.learnedContactsCount,
+            correctionsCount: st.correctionsCount,
+            avgConfidence: st.metrics.avgConfidence,
+            overrideRatePct: st.metrics.overrideRatePct,
+            duplicateActionsBlocked: st.metrics.duplicateActionsBlocked,
+            escalationsTriggered: st.metrics.escalationsTriggered,
+          };
+        })(),
+      },
+      cognitiveMemory: {
+        cognitiveReflectionEnabled: botConfig.cognitiveReflectionEnabled !== false,
+        ...cognitiveEngine.getStatusSnapshot(),
+        conditionalVision: {
+          enabled: botConfig.conditionalVisionEnabled !== false,
+          maxBytes: CONDITIONAL_VISION_MAX_BYTES,
+          analysesCount: visionAnalysesCount,
+          lastLatencyMs: visionLastLatencyMs,
+        },
+      },
       postgres: getPostgresStatus(),
       firestore: getFirestoreAdminDiagnostics(),
       clientBots: clientBotManager.getSummaryCounts(),
@@ -8694,6 +9490,23 @@ async function bootstrap() {
   const cleanupTimer = setInterval(pruneRuntimeCaches, 10 * 60 * 1000);
   cleanupTimer.unref?.();
 
+  // Background cognitive reflection consolidation every 6 hours (0 tokens)
+  const cognitiveReflectionTimer = setInterval(() => {
+    if (isShuttingDown || botConfig.cognitiveReflectionEnabled === false) return;
+    try {
+      cognitiveEngine.runReflectionSweep(
+        Object.values(chatMemories).map((m) => ({
+          contactJid: m.contactJid,
+          contactName: m.contactName,
+          turns: m.turns || [],
+        }))
+      );
+    } catch {
+      // non-fatal
+    }
+  }, 6 * 60 * 60 * 1000);
+  cognitiveReflectionTimer.unref?.();
+
   let isDispatchingSchedules = false;
   const scheduleDispatcherTimer = setInterval(() => {
     if (isDispatchingSchedules || isShuttingDown || !currentSocket || botStatus !== 'connected') return;
@@ -8704,7 +9517,30 @@ async function bootstrap() {
       try {
         for (const item of due.slice(0, 5)) {
           if (isShuttingDown || !currentSocket || botStatus !== 'connected') break;
+          const idemKey = `${item.id}_${item.scheduledAtMs}`;
+          if (!adaptiveEngine.tryAcquireIdempotencyKey('schedule', idemKey, 12 * 60 * 60_000)) {
+            adaptiveEngine.recordDecisionAudit({
+              channel: 'schedule',
+              chatJid: item.targetJid,
+              label: item.targetName,
+              providerUsed: 'scheduler_idempotency',
+              latencyMs: 0,
+              stateBefore: 'idle',
+              stateAfter: 'idle',
+              priorityTier: 'normal',
+              slaScore: 40,
+              confidenceScore: 100,
+              escalationAction: 'send_normally',
+              pronounApplied: 'unknown',
+              styleHintsCount: 0,
+              correctionsAppliedCount: 0,
+              decisionReason: `Duplicate schedule blocked (#${item.id})`,
+              outcome: 'dedup_blocked',
+            });
+            continue;
+          }
           try {
+            const schedStart = Date.now();
             await sendTrackedMessage(
               currentSocket,
               item.targetJid,
@@ -8713,6 +9549,24 @@ async function bootstrap() {
             );
             realtimeHub.markScheduledSent(item.id, true);
             dailyReplyCount += 1;
+            adaptiveEngine.recordDecisionAudit({
+              channel: 'schedule',
+              chatJid: item.targetJid,
+              label: item.targetName,
+              providerUsed: 'scheduler',
+              latencyMs: Date.now() - schedStart,
+              stateBefore: 'idle',
+              stateAfter: 'idle',
+              priorityTier: 'normal',
+              slaScore: 50,
+              confidenceScore: 98,
+              escalationAction: 'send_normally',
+              pronounApplied: 'unknown',
+              styleHintsCount: 0,
+              correctionsAppliedCount: 0,
+              decisionReason: `Scheduled message sent (#${item.id})`,
+              outcome: 'sent',
+            });
             pushLog(
               'autoreply',
               `Schedule · ${item.targetName}`,
@@ -8720,6 +9574,7 @@ async function bootstrap() {
               'success'
             );
           } catch (err) {
+            adaptiveEngine.releaseIdempotencyKey('schedule', idemKey);
             const errMsg = (err as Error).message || 'send failed';
             realtimeHub.markScheduledSent(item.id, false, errMsg);
             pushLog('autoreply', `Schedule · ${item.targetName}`, `Failed (#${item.id}): ${errMsg}`, 'error');
@@ -8747,6 +9602,31 @@ async function bootstrap() {
       `Verified ${bootAudit.uniqueIds}/${bootAudit.total} harnesses (${bootAudit.phasesCovered} phases, gaps=${bootAudit.missingNumbers.length}).`,
       bootAudit.ok ? 'success' : 'error'
     );
+
+    // Connect Adaptive Self-Learning Engine to PostgreSQL (optional) & hydrate saved style brain
+    adaptiveEngine.setPersistenceHooks({
+      saveStateSnapshot: (snap) => pgSaveLearningState(activeCloudOwnerId, snap),
+      appendAuditEntry: (entry) => pgAppendDecisionAudit(activeCloudOwnerId, entry),
+    });
+    if (isPostgresConfigured()) {
+      void pgLoadLearningState(activeCloudOwnerId)
+        .then((ext) => {
+          if (ext) adaptiveEngine.hydrateFromExternalState(ext);
+        })
+        .catch(() => {});
+    }
+
+    // Connect 4-Layer Cognitive Memory Engine to PostgreSQL (optional) & hydrate saved timeline/facts
+    cognitiveEngine.setPersistenceHooks({
+      saveSnapshot: (snap) => pgSaveCognitiveState(activeCloudOwnerId, snap),
+    });
+    if (isPostgresConfigured()) {
+      void pgLoadCognitiveState(activeCloudOwnerId)
+        .then((ext) => {
+          if (ext) cognitiveEngine.hydrateFromExternalState(ext);
+        })
+        .catch(() => {});
+    }
 
     // Start 4-minute Forever Keep-Alive Self-Ping so Render / Cloud instance stays awake 24/7
     if (selfPingEnabled) {
@@ -8805,8 +9685,10 @@ async function bootstrap() {
     autonomousAgentEngine?.stopScheduler();
     selfHealingWatchdog?.stop();
     clearInterval(cleanupTimer);
+    clearInterval(cognitiveReflectionTimer);
     clearInterval(scheduleDispatcherTimer);
     dmBurstDebouncer.clearAll();
+    clearPendingReadReceiptTimers();
 
     if (currentSocket) {
       try {
@@ -8820,6 +9702,8 @@ async function bootstrap() {
     clientBotManager.shutdown();
     harnessSuite.persistNow();
     realtimeHub.persistNow();
+    adaptiveEngine.stop();
+    cognitiveEngine.stop();
     void pgClosePool();
     httpServer.close(() => process.exit(0));
     const forceExit = setTimeout(() => process.exit(0), 3000);

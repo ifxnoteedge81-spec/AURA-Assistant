@@ -139,6 +139,14 @@ export interface BotConfig {
   fastReplyMode?: boolean;
   telegramInlineInstantMode?: boolean;
   telegramAntilinkDefault?: boolean;
+  replyDelayMs?: number;
+  dmReactionEnabled?: boolean;
+  humanAutoPacingEnabled?: boolean;
+  burstDebounceEnabled?: boolean;
+  styleLearningEnabled?: boolean;
+  smartEscalationEnabled?: boolean;
+  conditionalVisionEnabled?: boolean;
+  cognitiveReflectionEnabled?: boolean;
   configUpdatedAt?: string;
 }
 
@@ -345,6 +353,189 @@ export interface BotStatusResponse {
   unreadNotesCount?: number;
   dailyReplyStats?: DailyReplyStats;
   activeTakeoversCount?: number;
+  antiBanGuards?: AntiBanGuardsSnapshot;
+  adaptiveLearning?: AdaptiveLearningSummary;
+  cognitiveMemory?: CognitiveMemorySummary;
+}
+
+export interface AntiBanGuardsSnapshot {
+  delayedBlueTickEnabled: boolean;
+  gaussianJitterEnabled: boolean;
+  pendingReadReceipts: number;
+  rateLimiter: {
+    globalCount60s: number;
+    globalMax60s: number;
+    perChatMax10s: number;
+    activeChatsTracked: number;
+    blockedCount: number;
+  };
+  similarityGuard: {
+    trackedRecentOutbound: number;
+    variationsApplied: number;
+  };
+  whisperVoice: {
+    available: boolean;
+    model: string;
+    transcriptionsCount: number;
+    lastLatencyMs: number;
+  };
+  deafSessionHealth: {
+    socketConnectedAtMs: number;
+    lastInboundEventAtMs: number;
+    inboundEventsCount: number;
+  };
+}
+
+export interface AdaptiveLearningSummary {
+  styleLearningEnabled: boolean;
+  smartEscalationEnabled: boolean;
+  observedOwnerMessages: number;
+  learnedContactsCount: number;
+  correctionsCount: number;
+  avgConfidence: number;
+  overrideRatePct: number;
+  duplicateActionsBlocked: number;
+  escalationsTriggered: number;
+}
+
+export interface CognitiveMemorySummary {
+  cognitiveReflectionEnabled: boolean;
+  trackedContactsCount: number;
+  totalEpisodes: number;
+  openEpisodes: number;
+  activeFacts: number;
+  supersededFacts: number;
+  reflectionRunsCount: number;
+  lastReflectionAt: string | null;
+  synonymClustersCount: number;
+  conditionalVision?: {
+    enabled: boolean;
+    maxBytes: number;
+    analysesCount: number;
+    lastLatencyMs: number;
+  };
+}
+
+export interface EpisodicEventItem {
+  id: string;
+  chatId: string;
+  contactJid: string;
+  contactName: string;
+  category:
+    | 'money_loan'
+    | 'promise_commitment'
+    | 'meeting_schedule'
+    | 'complaint_issue'
+    | 'personal_milestone'
+    | 'general_event';
+  summary: string;
+  amountHint?: string;
+  status: 'open' | 'resolved' | 'superseded';
+  importance: number;
+  occurredAt: string;
+  updatedAt: string;
+}
+
+export interface SemanticFactItem {
+  id: string;
+  chatId: string;
+  contactJid: string;
+  factKey: string;
+  factValue: string;
+  confidence: number;
+  validFrom: string;
+  invalidatedAt: string | null;
+  supersededById?: string;
+  source: 'deterministic_reflection' | 'ai_reflection' | 'owner_explicit';
+}
+
+export interface CognitiveContactSnapshot {
+  chatId: string;
+  contactJid: string;
+  contactName: string;
+  activeFacts: SemanticFactItem[];
+  supersededFactsCount: number;
+  openEpisodesCount: number;
+  episodes: EpisodicEventItem[];
+}
+
+export interface CognitiveStatusResponse extends CognitiveMemorySummary {
+  ok: boolean;
+  conditionalVisionEnabled: boolean;
+  visionAnalysesCount: number;
+  visionLastLatencyMs: number;
+  contacts: CognitiveContactSnapshot[];
+  openEpisodesList: EpisodicEventItem[];
+}
+
+export interface CorrectionRuleItem {
+  id: string;
+  scope: 'global' | 'contact';
+  chatId?: string;
+  contactLabel?: string;
+  source: 'owner_takeover_diff' | 'self_chat_explicit';
+  badExample: string;
+  preferredStyle: string;
+  createdAt: string;
+  hitCount: number;
+}
+
+export interface DecisionAuditItem {
+  id: string;
+  timestamp: string;
+  channel: 'dm' | 'group' | 'story' | 'self' | 'schedule' | 'action';
+  chatHash: string;
+  label: string;
+  providerUsed: string;
+  latencyMs: number;
+  stateBefore: string;
+  stateAfter: string;
+  priorityTier: 'critical' | 'high' | 'normal' | 'low';
+  slaScore: number;
+  confidenceScore: number;
+  escalationAction: 'send_normally' | 'send_safe_holding' | 'escalate_to_self_chat';
+  pronounApplied: 'tui' | 'tumi' | 'apni' | 'mixed' | 'unknown';
+  styleHintsCount: number;
+  correctionsAppliedCount: number;
+  decisionReason: string;
+  outcome: 'sent' | 'holding' | 'escalated' | 'dedup_blocked' | 'silent' | 'failed';
+}
+
+export interface LearningStatusResponse {
+  ok: boolean;
+  styleLearningEnabled: boolean;
+  smartEscalationEnabled: boolean;
+  globalVoice: {
+    observedMessages: number;
+    avgWordsPerReply: number;
+    topEmojis: string[];
+    promotedPhrases: string[];
+    languageMix: {
+      bangla: number;
+      banglish: number;
+      english: number;
+    };
+    lastObservedAt: string | null;
+  };
+  learnedContactsCount: number;
+  correctionsCount: number;
+  activeStatesCount: number;
+  auditLogsCount: number;
+  metrics: {
+    totalDecisions: number;
+    autoRepliesSent: number;
+    holdingRepliesSent: number;
+    escalationsTriggered: number;
+    ownerTakeoverCorrections: number;
+    explicitCorrectionsLearned: number;
+    duplicateActionsBlocked: number;
+    idempotencyHits: number;
+    avgConfidence: number;
+    avgLatencyMs: number;
+    overrideRatePct: number;
+  };
+  recentCorrections: CorrectionRuleItem[];
+  recentAudits: DecisionAuditItem[];
 }
 
 export interface SourceFileItem {
