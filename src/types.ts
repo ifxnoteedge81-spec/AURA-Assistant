@@ -1,6 +1,7 @@
 export type NavSection =
   | 'overview'
   | 'assistant'
+  | 'scanner'
   | 'inbox'
   | 'simulator'
   | 'rules'
@@ -139,6 +140,9 @@ export interface BotConfig {
   storyAllowedContacts?: StoryWhitelistContact[];
   selfChatCopilotEnabled?: boolean;
   selfChatZeroTokenOnly?: boolean;
+  agentModeEnabled?: boolean;
+  agentMaxSteps?: number;
+  agentRequireApproval?: boolean;
   contactPolicies?: ContactPolicyEntry[];
   fastReplyMode?: boolean;
   telegramInlineInstantMode?: boolean;
@@ -1052,3 +1056,147 @@ export interface ChromeStatusSnapshot {
   accounts: ChromeSavedAccount[];
   identity: ChromeSignupIdentity;
 }
+
+export type ScannedChatBoxKind = 'private' | 'group' | 'self';
+export type ScannedMediaKind =
+  | 'text'
+  | 'photo'
+  | 'video'
+  | 'voice'
+  | 'sticker'
+  | 'document'
+  | 'link'
+  | 'reaction';
+
+export interface ScannedChatSummaryItem {
+  chatId: string;
+  contactJid: string;
+  name: string;
+  phone: string;
+  kind: ScannedChatBoxKind;
+  totalMessages: number;
+  ownerMessages: number;
+  otherMessages: number;
+  assistantMessages: number;
+  uniqueSpeakersCount: number;
+  topSpeakers: Array<{ name: string; count: number }>;
+  mediaCounts: Record<ScannedMediaKind, number>;
+  lastMessagePreview: string;
+  lastMessageSpeaker: string;
+  firstMessageAt: string | null;
+  lastMessageAt: string | null;
+  canPullDeeper: boolean;
+  hasArchive: boolean;
+  lastSummary: string;
+  detectedDistrict: string;
+}
+
+export interface ScannedChatsListResponse {
+  ok: boolean;
+  connected: boolean;
+  anchorsCount: number;
+  totals: {
+    totalChats: number;
+    privateChats: number;
+    groupChats: number;
+    selfChats: number;
+    totalMessages: number;
+  };
+  chats: ScannedChatSummaryItem[];
+}
+
+export interface ScannedMessageItem {
+  id: string;
+  role: 'owner' | 'assistant' | 'other' | 'member';
+  speaker: string;
+  rawText: string;
+  text: string;
+  timestamp: string;
+  timestampMs: number;
+  dhakaTime: string;
+  mediaKind: ScannedMediaKind;
+  hasLink: boolean;
+  links: string[];
+  source: 'memory' | 'archive' | 'postgres' | 'firestore' | 'realtime' | 'self_chat';
+}
+
+export interface ScannedSpeakerStat {
+  name: string;
+  role: 'owner' | 'assistant' | 'other' | 'member';
+  count: number;
+  percentage: number;
+  wordCount: number;
+  firstSeen: string;
+  lastSeen: string;
+}
+
+export interface ScannedPairwiseSummary {
+  speakerA: string;
+  speakerB: string;
+  speakerACount: number;
+  speakerBCount: number;
+  totalMatched: number;
+  backAndForthTurns: number;
+}
+
+export interface ScannedChatReportResponse {
+  ok: boolean;
+  connected: boolean;
+  chatId: string;
+  contactJid: string;
+  name: string;
+  phone: string;
+  kind: ScannedChatBoxKind;
+  totalMessagesRaw: number;
+  totalMessagesFiltered: number;
+  ownerMessages: number;
+  otherMessages: number;
+  assistantMessages: number;
+  mediaCounts: Record<ScannedMediaKind, number>;
+  firstMessageAt: string | null;
+  lastMessageAt: string | null;
+  activeDaysCount: number;
+  peakHourDhaka: string | null;
+  bySpeaker: ScannedSpeakerStat[];
+  allSpeakers: string[];
+  dailyActivity: Array<{ date: string; count: number }>;
+  extractedLinks: string[];
+  extractedPhones: string[];
+  extractedAmounts: string[];
+  topKeywords: Array<{ word: string; count: number }>;
+  sourcesUsed: string[];
+  canPullDeeper: boolean;
+  lastSummary: string;
+  detectedDistrict: string;
+  pairwise: ScannedPairwiseSummary | null;
+  messages: ScannedMessageItem[];
+  truncated: boolean;
+  cognitiveFacts: Array<{
+    id: string;
+    factKey: string;
+    factValue: string;
+    confidence: number;
+    validFrom: string;
+  }>;
+  cognitiveEpisodes: Array<{
+    id: string;
+    category: string;
+    summary: string;
+    amountHint?: string;
+    status: string;
+    occurredAt: string;
+  }>;
+}
+
+export interface GlobalScanSearchHit {
+  chatId: string;
+  chatName: string;
+  kind: ScannedChatBoxKind;
+  speaker: string;
+  role: 'owner' | 'assistant' | 'other' | 'member';
+  text: string;
+  timestamp: string;
+  dhakaTime: string;
+  mediaKind: ScannedMediaKind;
+}
+

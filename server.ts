@@ -91,6 +91,7 @@ import {
 import {
   appendArchiveTurn,
   clearArchiveTurns,
+  getAllArchivedChatIds,
   getArchiveCount,
   getArchiveTurns,
   recallRelevantOlderTurns,
@@ -100,6 +101,7 @@ import {
   adminDeleteDocument,
   adminLoadCollection,
   adminLoadDocument,
+  adminLoadSubCollection,
   adminSaveDocument,
   adminSaveSubDocument,
   getAdminFirestore,
@@ -198,11 +200,25 @@ import {
   type RelationshipTier,
 } from './server/adaptiveAlgorithmEngine.ts';
 import { CognitiveMemoryEngine } from './server/cognitiveMemoryEngine.ts';
+import {
+  ChatScannerAnchorStore,
+  buildChatSummaryRow,
+  buildScannedChatReport,
+  detectChatBoxKind,
+  formatReportAsCsv,
+  formatReportAsTxt,
+  parseRawTurnToScannedMessage,
+  type ChatTurnWithSource,
+  type GlobalScanSearchHit,
+  type ScannedMediaKind,
+} from './server/chatScannerEngine.ts';
+import { LiquidControlEngine } from './server/liquidControlEngine.ts';
 
 const harnessSuite = new HarnessSuite104();
 const realtimeHub = new WhatsappRealtimeHub();
 const adaptiveEngine = new AdaptiveAlgorithmEngine('./bot-learning-brain.json');
 const cognitiveEngine = new CognitiveMemoryEngine('./bot-cognitive-memory.json');
+const chatScannerAnchors = new ChatScannerAnchorStore();
 
 const PORT = Number(process.env.PORT || (process.env.SPACE_ID || process.env.SPACE_HOST ? 7860 : 3000));
 const PREFIX = '.';
@@ -299,6 +315,9 @@ interface BotConfig {
   selfPingEnabled?: boolean;
   selfPingIntervalMs?: number;
   selfPingCustomUrl?: string;
+  agentModeEnabled?: boolean;
+  agentMaxSteps?: number;
+  agentRequireApproval?: boolean;
   configUpdatedAt: string;
 }
 
@@ -549,6 +568,9 @@ function defaultConfig(): BotConfig {
     selfPingEnabled: true,
     selfPingIntervalMs: 150_000,
     selfPingCustomUrl: '',
+    agentModeEnabled: true,
+    agentMaxSteps: 5,
+    agentRequireApproval: true,
     configUpdatedAt: '',
   };
 }
@@ -853,6 +875,18 @@ function normalizeConfig(raw: Partial<BotConfig>): BotConfig {
       typeof raw.callAutoReplyEnabled === 'boolean'
         ? raw.callAutoReplyEnabled
         : base.callAutoReplyEnabled,
+    agentModeEnabled:
+      typeof raw.agentModeEnabled === 'boolean'
+        ? raw.agentModeEnabled
+        : base.agentModeEnabled !== false,
+    agentMaxSteps:
+      typeof raw.agentMaxSteps === 'number' && Number.isFinite(raw.agentMaxSteps)
+        ? Math.max(2, Math.min(6, Math.round(raw.agentMaxSteps)))
+        : base.agentMaxSteps ?? 5,
+    agentRequireApproval:
+      typeof raw.agentRequireApproval === 'boolean'
+        ? raw.agentRequireApproval
+        : base.agentRequireApproval !== false,
     fastReplyMode: typeof raw.fastReplyMode === 'boolean' ? raw.fastReplyMode : base.fastReplyMode,
     telegramInlineInstantMode:
       typeof raw.telegramInlineInstantMode === 'boolean'
@@ -904,6 +938,7 @@ let pendingSelfChatDraft: SelfChatPendingDraft | null = null;
 let outreachController: WebOutreachController | null = null;
 const mobileOffloadQueue = new MobileOffloadQueueManager();
 let autonomousAgentEngine: AutonomousAgentEngine | null = null;
+const liquidControlEngine = new LiquidControlEngine();
 let selfHealingWatchdog: SelfHealingWatchdog | null = null;
 let selfPingEngine: SelfPingEngine | null = null;
 let cloudLearnedPublicBaseUrl = '';
@@ -2967,6 +3002,27 @@ async function executeZeroTokenSelfChatTurn(params: {
     },
     scanDirectoryNow: async () => runRealtimeDirectoryScan(currentSocket, 'self_chat'),
     saveAndStartContact: async (saveParams) => saveUnsavedContactAndStartChat(saveParams),
+    getPendingApprovals: () => harnessSuite.getApprovals(),
+    resolveApproval: async (id: string, approve: boolean) => {
+      const resolved = harnessSuite.resolveApproval(id, approve);
+      if (!resolved) {
+        return { ok: false, message: `⚠️ অ্যাপ্রুভাল আইডি "${id}" খুঁজে পাওয়া যায়নি।` };
+      }
+      if (!approve) {
+        return { ok: true, message: `🛑 *বাতিল করা হয়েছে:* ${resolved.id} (${resolved.contactName})` };
+      }
+      if (resolved.jid.startsWith('agent:')) {
+        return {
+          ok: true,
+          message: `✅ *অনুমোদিত হয়েছে (${resolved.id}):* ${resolved.contactName}\n_${resolved.draftText.slice(0, 140)}_`,
+        };
+      }
+      if (currentSocket && botStatus === 'connected') {
+        await sendTrackedMessage(currentSocket, resolved.jid, { text: resolved.draftText }, { bypassHarnessApproval: true });
+        return { ok: true, message: `✅ *অনুমোদিত ও পাঠানো হয়েছে (${resolved.id})* → ${resolved.contactName}` };
+      }
+      return { ok: true, message: `✅ *অনুমোদিত হয়েছে (${resolved.id}):* WhatsApp কানেক্ট না থাকায় পাঠানো যায়নি।` };
+    },
   });
 
   pendingSelfChatDraft = copilotRes.nextPendingDraft;
@@ -3610,15 +3666,38 @@ function ingestHistoryMessages(messages: WAMessage[]) {
     const isPrivate = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
     if (!isPrivate && !isGroup) continue;
 
-    const text = extractMessageText(msg.message);
-    if (!text || text.startsWith(PREFIX)) continue;
-
     const chatId = sanitizeId(remoteJid);
+    const msgTsIso = toTimestampIso(msg.messageTimestamp);
+    const msgTsMs = Date.parse(msgTsIso) || 0;
+    chatScannerAnchors.recordOldestAnchor({
+      chatId,
+      remoteJid,
+      id: msg.key?.id,
+      fromMe: msg.key?.fromMe,
+      participant: msg.key?.participant,
+      timestampMs: msgTsMs,
+    });
+
+    const rawText = extractMessageText(msg.message);
+    if (rawText.startsWith(PREFIX)) continue;
+    let text = rawText;
+    if (!text) {
+      const unwrapped = unwrapBaileysMessageContent(msg.message).unwrapped;
+      if (unwrapped?.imageMessage) text = '[Photo]';
+      else if (unwrapped?.videoMessage) text = '[Video]';
+      else if (unwrapped?.audioMessage) text = unwrapped.audioMessage.ptt ? '[Voice Note]' : '[Audio]';
+      else if (unwrapped?.stickerMessage) text = '[Sticker]';
+      else if (unwrapped?.documentMessage) {
+        const docName = unwrapped.documentMessage.fileName || 'File';
+        text = `[Document: ${docName}]`;
+      } else continue;
+    }
+
     const bucket = grouped.get(chatId) || {
       contactJid: remoteJid,
       contactName: isGroup
         ? chatMemories[chatId]?.contactName || extractDigits(remoteJid) || 'WhatsApp Group'
-        : msg.pushName || extractDigits(remoteJid) || 'Contact',
+        : msg.pushName || extractDigits(msg.key?.remoteJidAlt || remoteJid) || 'Contact',
       items: [],
     };
     if (!isGroup && msg.pushName && !msg.key.fromMe) {
@@ -3628,7 +3707,7 @@ function ingestHistoryMessages(messages: WAMessage[]) {
     bucket.items.push({
       role: msg.key.fromMe ? 'assistant' : 'user',
       text: msg.key.fromMe ? `[Sir (নিজে)]: ${text}` : isGroup ? `[${senderLabel}]: ${text}` : text,
-      timestamp: toTimestampIso(msg.messageTimestamp),
+      timestamp: msgTsIso,
     });
     grouped.set(chatId, bucket);
   }
@@ -4536,6 +4615,14 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
   }
 
   const isGroup = isJidGroup(remoteJid) ?? false;
+  chatScannerAnchors.recordOldestAnchor({
+    chatId: sanitizeId(remoteJid),
+    remoteJid,
+    id: msg.key?.id,
+    fromMe: msg.key?.fromMe,
+    participant: msg.key?.participant,
+    timestampMs: Date.parse(toTimestampIso(msg.messageTimestamp)) || Date.now(),
+  });
   const text = extractMessageText(msg.message);
   const unwrappedMsg = unwrapBaileysMessageContent(msg.message).unwrapped;
   const isIncomingReaction = Boolean(unwrappedMsg?.reactionMessage);
@@ -4653,6 +4740,9 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           void sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
         }
         try {
+          if (msg.key?.id && remoteJid) {
+            void sock.sendMessage(remoteJid, { react: { text: '👀', key: msg.key } }).catch(() => {});
+          }
           const copilotRes = await executeZeroTokenSelfChatTurn({
             incomingText: effectiveText,
             mediaInsight,
@@ -4666,6 +4756,9 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           }
 
           await sendTrackedMessage(sock, remoteJid, { text: copilotRes.replyText }, { quoted: msg });
+          if (msg.key?.id && remoteJid) {
+            void sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+          }
           pushLog(
             'autoreply',
             'Self-Chat Copilot',
@@ -7711,9 +7804,45 @@ async function bootstrap() {
   });
 
   // Autonomous Action Agent Engine ("Brain + Hands & Feet") & 5-Min Self-Healing Watchdog
+  const agentLiveBridge: {
+    checkAllAiProvidersLive?: () => Promise<Record<string, unknown>>;
+    scanContactOrChat?: (params: {
+      query: string;
+      speakerA?: string;
+      speakerB?: string;
+      searchText?: string;
+    }) => Promise<{
+      found: boolean;
+      chatId?: string;
+      chatName?: string;
+      phone?: string;
+      kind?: string;
+      totalMessages?: number;
+      ownerMessages?: number;
+      otherMessages?: number;
+      speakers?: Array<{ name: string; count: number; percentage: number }>;
+      sampleMessages?: Array<{ speaker: string; text: string; dhakaTime: string }>;
+      links?: string[];
+      amounts?: string[];
+      phones?: string[];
+      pairwiseSummary?: string;
+      reason?: string;
+    }>;
+    listAllScannedChats?: () => Promise<{
+      totalChats: number;
+      privateChats: number;
+      groupChats: number;
+      totalMessages: number;
+      topChats: Array<{ name: string; phone: string; kind: string; totalMessages: number }>;
+    }>;
+  } = {};
+
   autonomousAgentEngine = new AutonomousAgentEngine({
     geminiPool,
     openRouterReader,
+    groqReader,
+    huggingFaceReader,
+    liquidControl: liquidControlEngine,
     tokenTelemetry,
     outreach: outreachController,
     offloadQueue: mobileOffloadQueue,
@@ -7739,6 +7868,24 @@ async function bootstrap() {
         .slice(0, 12),
     getUnreadNotes: () => inboxNotes.filter((n) => !n.resolved).slice(0, 12),
     getSelfPingStats: () => getRuntimeSelfPingSnapshot(),
+    scanContactOrChat: async (params) => {
+      if (!agentLiveBridge.scanContactOrChat) {
+        return { found: false, reason: 'Scanner engine initializing.' };
+      }
+      return agentLiveBridge.scanContactOrChat(params);
+    },
+    listAllScannedChats: async () => {
+      if (!agentLiveBridge.listAllScannedChats) {
+        return { totalChats: 0, privateChats: 0, groupChats: 0, totalMessages: 0, topChats: [] };
+      }
+      return agentLiveBridge.listAllScannedChats();
+    },
+    checkAllAiProvidersLive: async () => {
+      if (!agentLiveBridge.checkAllAiProvidersLive) {
+        return { error: 'Provider health checker initializing.' };
+      }
+      return agentLiveBridge.checkAllAiProvidersLive();
+    },
     dispatchDirectDm: async ({ targets, messageText, originalInstruction }) => {
       let deliveredCount = 0;
       let draftCount = 0;
@@ -7824,6 +7971,13 @@ async function bootstrap() {
       botConfig = normalizeConfig({ ...botConfig, ...(patch as Partial<BotConfig>), configUpdatedAt: new Date().toISOString() });
       persistConfig(true);
     },
+    restoreBotConfig: async (snapshotConfig) => {
+      botConfig = normalizeConfig({
+        ...(snapshotConfig as Partial<BotConfig>),
+        configUpdatedAt: new Date().toISOString(),
+      });
+      persistConfig(true);
+    },
     sendOwnerSelfChatReport: async (text: string) => {
       if (!currentSocket || botStatus !== 'connected') return false;
       const myPn = normalizePhoneForWa(currentSocket.user?.id || currentPairingPhone);
@@ -7831,6 +7985,153 @@ async function bootstrap() {
       await sendTrackedMessage(currentSocket, `${myPn}@s.whatsapp.net`, { text });
       recordSelfChatTurn({ role: 'assistant', text, actionSummary: 'Scheduled Autonomous Agent Report' });
       return true;
+    },
+    enqueueApproval: (jid, contactName, draftText, reason) =>
+      harnessSuite.enqueueApproval(jid, contactName, draftText, reason),
+    getPendingApprovals: () => harnessSuite.getApprovals(),
+    tryAcquireActionLock: (scope, key, ttlMs) =>
+      adaptiveEngine.tryAcquireIdempotencyKey(scope, key, ttlMs),
+    releaseActionLock: (scope, key) => adaptiveEngine.releaseIdempotencyKey(scope, key),
+    getAlgoStatus: () => adaptiveEngine.getStatusSnapshot() as unknown as Record<string, unknown>,
+    resetSafeDefaults: async () => {
+      const defaults = defaultConfig();
+      const snapshotId = liquidControlEngine.captureSnapshot(
+        botConfig as unknown as Record<string, unknown>,
+        'Safe defaults reset (contacts/schedules/groups preserved)',
+        ['Safe Defaults Reset']
+      );
+      const preserved = {
+        contactPolicies: botConfig.contactPolicies,
+        antilinkGroups: botConfig.antilinkGroups,
+        groupAiGroups: botConfig.groupAiGroups,
+        groupDirectives: botConfig.groupDirectives,
+        storyAllowedContacts: botConfig.storyAllowedContacts,
+        ownerName: botConfig.ownerName,
+        ownerProfession: botConfig.ownerProfession,
+        ownerLocation: botConfig.ownerLocation,
+        ownerBio: botConfig.ownerBio,
+        ownerBoundaries: botConfig.ownerBoundaries,
+        strictLogicRules: botConfig.strictLogicRules,
+      };
+      botConfig = normalizeConfig({
+        ...defaults,
+        ...preserved,
+        configUpdatedAt: new Date().toISOString(),
+      });
+      persistConfig(true);
+      return {
+        changedLabels: [
+          'replyDelayMs',
+          'cooldownMs',
+          'groupCooldownMs',
+          'humanTypingEnabled',
+          'humanAutoPacingEnabled',
+          'fastReplyMode',
+          'agentModeEnabled',
+          'agentMaxSteps',
+          'agentRequireApproval',
+        ],
+        snapshotId,
+      };
+    },
+    generateAndSendImage: async ({ prompt, sendToSelfChat = true }) => {
+      const cleanPrompt = String(prompt || '').trim().slice(0, 600);
+      if (!cleanPrompt) {
+        return { ok: false, provider: 'none', sentToSelfChat: false, message: 'Image prompt is empty.' };
+      }
+      const hfToken = String(process.env.HF_TOKEN || '')
+        .trim()
+        .replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '')
+        .replace(/^bearer\s+/i, '')
+        .replace(/[^\x21-\x7E]/g, '');
+      let imgBuffer: Buffer | null = null;
+      let provider = '';
+      if (hfToken && !hfToken.startsWith('YOUR_')) {
+        try {
+          const hfResp = await fetch(
+            'https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${hfToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ inputs: cleanPrompt }),
+              signal: AbortSignal.timeout(25_000),
+            }
+          );
+          if (hfResp.ok) {
+            const arr = await hfResp.arrayBuffer();
+            if (arr.byteLength > 1000) {
+              imgBuffer = Buffer.from(arr);
+              provider = 'HuggingFace FLUX.1-schnell';
+            }
+          }
+        } catch {
+          // fallback below
+        }
+      }
+      if (!imgBuffer) {
+        const seed = Math.floor(Math.random() * 999_999);
+        const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=1024&height=1024&nologo=true&seed=${seed}`;
+        const resp = await fetch(url, {
+          method: 'GET',
+          signal: AbortSignal.timeout(25_000),
+          headers: { 'User-Agent': 'WaNexus-Liquid-Agent/1.0' },
+        });
+        if (!resp.ok) {
+          return {
+            ok: false,
+            provider: 'failed',
+            sentToSelfChat: false,
+            message: `Image generation HTTP ${resp.status}. Configure HF_TOKEN for FLUX.1-schnell.`,
+          };
+        }
+        const buf = Buffer.from(await resp.arrayBuffer());
+        if (buf.byteLength < 800) {
+          return { ok: false, provider: 'failed', sentToSelfChat: false, message: 'Image response was empty.' };
+        }
+        imgBuffer = buf;
+        provider = 'Pollinations Free AI';
+      }
+      let sent = false;
+      if (sendToSelfChat && currentSocket && botStatus === 'connected') {
+        const myPn = normalizePhoneForWa(currentSocket.user?.id || currentPairingPhone);
+        if (myPn) {
+          const selfJid = `${myPn}@s.whatsapp.net`;
+          const caption = `🎨 *${provider}*\nPrompt: ${cleanPrompt.slice(0, 180)}`;
+          recentSelfBotTextCache.set(`${selfJid}|${caption.slice(0, 80)}`, Date.now() + 25_000);
+          const sentImg = await currentSocket.sendMessage(selfJid, {
+            image: imgBuffer,
+            caption,
+          });
+          const sentId = sentImg?.key?.id;
+          if (sentId) {
+            botSentMessageIds.add(sentId);
+            if (botSentMessageIds.size > 500) {
+              const first = botSentMessageIds.values().next().value;
+              if (first) botSentMessageIds.delete(first);
+            }
+          }
+          sent = true;
+        }
+      }
+      return {
+        ok: true,
+        provider,
+        sentToSelfChat: sent,
+        message: sent
+          ? `Image generated via ${provider} and sent to Self-Chat.`
+          : `Image generated via ${provider} (WhatsApp not connected for Self-Chat send).`,
+      };
+    },
+    onStepTrace: (trace) => {
+      pushLog(
+        'system',
+        `Agent Step #${trace.stepNumber}`,
+        `[${trace.riskLevel}] ${trace.toolName} (${trace.latencyMs}ms) -> ${trace.summary.slice(0, 90)}`,
+        trace.outcome === 'ok' ? 'success' : 'error'
+      );
     },
     pushLog,
   });
@@ -7890,6 +8191,144 @@ async function bootstrap() {
   selfHealingWatchdog.start();
 
   registerAutonomousAgentRoutes(app, autonomousAgentEngine, () => selfHealingWatchdog);
+
+  const getLiquidAvailability = () => ({
+    gemini: geminiPool.hasKeys(),
+    openrouter: openRouterReader.hasKeys(),
+    groq: groqReader.hasKeys(),
+    huggingface: huggingFaceReader.hasKeys(),
+  });
+
+  const buildLiquidStatusPayload = () => ({
+    ...liquidControlEngine.getStatusSnapshot(getLiquidAvailability()),
+    agentConfig: {
+      agentModeEnabled: botConfig.agentModeEnabled !== false,
+      agentMaxSteps: botConfig.agentMaxSteps ?? 5,
+      agentRequireApproval: botConfig.agentRequireApproval !== false,
+    },
+    pendingApprovals: harnessSuite.getApprovals().filter((a) => a.status === 'pending').slice(0, 15),
+    pendingApprovalsCount: harnessSuite.getApprovals().filter((a) => a.status === 'pending').length,
+  });
+
+  app.get('/api/liquid/status', requireOwnerAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildLiquidStatusPayload());
+  });
+
+  app.get('/api/agent/status', requireOwnerAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const snap = autonomousAgentEngine ? autonomousAgentEngine.getSnapshot() : null;
+    res.json({
+      agentConfig: {
+        agentModeEnabled: botConfig.agentModeEnabled !== false,
+        agentMaxSteps: botConfig.agentMaxSteps ?? 5,
+        agentRequireApproval: botConfig.agentRequireApproval !== false,
+      },
+      latestRun: snap?.runs?.[0] || null,
+      runsCount: snap?.runs?.length || 0,
+      schedulesCount: snap?.schedules?.length || 0,
+      pendingApprovals: harnessSuite.getApprovals().filter((a) => a.status === 'pending').slice(0, 15),
+      pendingApprovalsCount: harnessSuite.getApprovals().filter((a) => a.status === 'pending').length,
+    });
+  });
+
+  app.post('/api/liquid/rollback', requireOwnerAuth, (req, res) => {
+    const snapshotId =
+      typeof req.body?.snapshotId === 'string' ? req.body.snapshotId.trim() : '';
+    const restored = snapshotId
+      ? liquidControlEngine.rollbackTo(snapshotId)
+      : liquidControlEngine.rollbackLast();
+    if (!restored) {
+      res.status(404).json({
+        ok: false,
+        error: 'কোনো রোলব্যাক স্ন্যাপশট পাওয়া যায়নি।',
+        liquidStatus: liquidControlEngine.getStatusSnapshot(getLiquidAvailability()),
+      });
+      return;
+    }
+    botConfig = normalizeConfig({
+      ...(restored.config as Partial<BotConfig>),
+      configUpdatedAt: new Date().toISOString(),
+    });
+    persistConfig(true);
+    liquidControlEngine.recordAudit({
+      source: 'dashboard',
+      goal: snapshotId ? `Restore snapshot ${snapshotId}` : 'Undo last change',
+      providerUsed: 'zero_token',
+      modelUsed: 'snapshot_rollback',
+      latencyMs: 1,
+      toolsUsed: ['rollback_settings'],
+      snapshotId: restored.snapshot.id,
+      status: 'completed',
+      summary: `Restored: ${restored.snapshot.reason}`,
+    });
+    res.json({
+      ok: true,
+      restored: restored.snapshot,
+      config: botConfig,
+      liquidStatus: buildLiquidStatusPayload(),
+    });
+  });
+
+  app.post('/api/liquid/command', requireOwnerAuth, async (req, res) => {
+    const goal = String(req.body?.goal || '').trim();
+    if (!goal || goal.length < 2) {
+      res.status(400).json({ ok: false, error: 'দয়া করে একটি কমান্ড বা নির্দেশনা লিখুন।' });
+      return;
+    }
+    if (!autonomousAgentEngine) {
+      res.status(503).json({ ok: false, error: 'Dynamic Liquid Engine এখনো প্রস্তুত নয়।' });
+      return;
+    }
+    const source = req.body?.source === 'self_chat' ? 'self_chat' : 'dashboard';
+    const run = await autonomousAgentEngine.executeMission({ goal, source });
+    res.json({
+      ok: run.status === 'completed',
+      run,
+      liquidStatus: buildLiquidStatusPayload(),
+    });
+  });
+
+  app.post('/api/liquid/approvals/:id/resolve', requireOwnerAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const approve = Boolean(req.body?.approve);
+    const resolved = harnessSuite.resolveApproval(id, approve);
+    if (!resolved) {
+      res.status(404).json({ ok: false, error: 'অ্যাপ্রুভাল আইটেম পাওয়া যায়নি।' });
+      return;
+    }
+    let delivered = false;
+    if (approve && !resolved.jid.startsWith('agent:') && currentSocket && botStatus === 'connected') {
+      try {
+        await sendTrackedMessage(
+          currentSocket,
+          resolved.jid,
+          { text: resolved.draftText },
+          { bypassHarnessApproval: true }
+        );
+        delivered = true;
+      } catch {
+        delivered = false;
+      }
+    }
+    liquidControlEngine.recordAudit({
+      source: 'dashboard',
+      goal: `${approve ? 'Approve' : 'Reject'} ${id}`,
+      providerUsed: 'zero_token',
+      modelUsed: 'approval_gate_101',
+      latencyMs: 1,
+      toolsUsed: ['approval_resolve'],
+      snapshotId: null,
+      status: 'completed',
+      summary: `${approve ? 'Approved' : 'Rejected'} ${resolved.contactName}${delivered ? ' (sent)' : ''}`,
+    });
+    res.json({
+      ok: true,
+      approval: resolved,
+      delivered,
+      liquidStatus: buildLiquidStatusPayload(),
+    });
+  });
   registerHarnessRoutes(app, harnessSuite, {
     sendText: async (jid: string, text: string) => {
       if (!currentSocket || botStatus !== 'connected') return false;
@@ -8419,7 +8858,7 @@ async function bootstrap() {
     });
   });
 
-  app.post('/api/ai/test-providers', requireOwnerAuth, async (_req, res) => {
+  const runLiveAiProvidersHealthCheck = async () => {
     const testGeminiLive = async () => {
       const started = Date.now();
       const stats = geminiPool.getStats();
@@ -8478,7 +8917,7 @@ async function bootstrap() {
       openRouterReader.testHealth(),
       huggingFaceReader.testHealth(),
     ]);
-    res.json({
+    return {
       testedAt: new Date().toISOString(),
       gemini: geminiHealth,
       groq: groqHealth,
@@ -8490,7 +8929,12 @@ async function bootstrap() {
         openRouter: openRouterReader.getStats(),
         huggingFace: huggingFaceReader.getStats(),
       },
-    });
+    };
+  };
+  agentLiveBridge.checkAllAiProvidersLive = runLiveAiProvidersHealthCheck;
+
+  app.post('/api/ai/test-providers', requireOwnerAuth, async (_req, res) => {
+    res.json(await runLiveAiProvidersHealthCheck());
   });
 
   app.get('/api/bot/status', (_req, res) => {
@@ -9168,6 +9612,717 @@ async function bootstrap() {
     void pgDeleteChatMemory(chatId);
     res.json({ ok: true });
   });
+
+  // --------------------------------------------------------------------------
+  // Deep Chat Box Scanner Endpoints (Owner Only — Private + Group + Self-Chat)
+  // --------------------------------------------------------------------------
+  const resolveScannerChatMeta = (chatId: string) => {
+    if (chatId === '__self_chat__') {
+      return {
+        chatId: '__self_chat__',
+        contactJid: '__self_chat__',
+        name: 'Self-Chat (Message Yourself)',
+        phone: extractDigits(currentSocket?.user?.id || currentPairingPhone || ''),
+        lastSummary: 'Owner private copilot & direct command thread',
+        detectedDistrict: 'Standard',
+      };
+    }
+    const mem = chatMemories[chatId];
+    let contactJid = mem?.contactJid || '';
+    let name = mem?.contactName || '';
+    let phone = '';
+
+    // Match group metadata if missing in chatMemories
+    if (!contactJid) {
+      for (const g of Object.values(knownGroupsMeta)) {
+        if (sanitizeId(g.jid) === chatId) {
+          contactJid = g.jid;
+          name = name || g.name;
+          break;
+        }
+      }
+    }
+    // Match known contacts if missing in chatMemories
+    if (!contactJid) {
+      for (const c of Object.values(knownContacts)) {
+        const candJid = c.jid || '';
+        if (candJid && sanitizeId(candJid) === chatId) {
+          contactJid = candJid;
+          name = name || c.name;
+          phone = c.phone || '';
+          break;
+        }
+      }
+    }
+    if (!contactJid) {
+      contactJid = chatId;
+    }
+    const isGrp = detectChatBoxKind(chatId, contactJid) === 'group';
+    if (isGrp) {
+      const grpMeta = knownGroupsMeta[contactJid];
+      if (grpMeta?.name && grpMeta.name !== contactJid) name = grpMeta.name;
+      if (!name) name = extractDigits(contactJid) || 'WhatsApp Group';
+    } else {
+      const digits = phone || extractPhoneDigitsOnly(contactJid);
+      phone = digits;
+      const dirMatch = collectDirectoryContacts().find(
+        (c) => sanitizeId(c.jid) === chatId || (digits && c.phone === digits)
+      );
+      if (dirMatch?.name && !/^\+?\d+$/.test(dirMatch.name.replace(/\s+/g, ''))) {
+        name = dirMatch.name;
+      } else if (!name) {
+        name = dirMatch?.name || (digits ? `+${digits}` : contactJid.split('@')[0]);
+      }
+    }
+
+    return {
+      chatId,
+      contactJid,
+      name: name || chatId,
+      phone,
+      lastSummary: mem?.lastSummary || '',
+      detectedDistrict: mem?.detectedDistrict || 'Standard',
+    };
+  };
+
+  const collectLocalTurnsForScanner = (chatId: string, contactJid: string): ChatTurnWithSource[] => {
+    const out: ChatTurnWithSource[] = [];
+    if (chatId === '__self_chat__') {
+      for (const s of selfChatHistory) {
+        out.push({
+          role: s.role === 'owner' ? 'user' : 'assistant',
+          text: s.text,
+          timestamp: s.timestamp,
+          source: 'self_chat',
+        });
+      }
+      return out;
+    }
+    const mem = chatMemories[chatId];
+    if (mem?.turns?.length) {
+      for (const t of mem.turns) {
+        out.push({ ...t, source: 'memory' });
+      }
+    }
+    const arch = getArchiveTurns(chatId);
+    if (arch.length) {
+      for (const t of arch) {
+        out.push({ ...t, source: 'archive' });
+      }
+    }
+    const rtFeed = realtimeHub.getRealtimeFeed(180);
+    for (const ev of rtFeed) {
+      if (ev.chatJid === contactJid || sanitizeId(ev.chatJid) === chatId) {
+        const isGroupEvt = ev.sourceType === 'group';
+        const formatted = isGroupEvt ? `[${ev.senderName}]: ${ev.contentText}` : ev.contentText;
+        out.push({
+          role: 'user',
+          text: formatted,
+          timestamp: new Date(ev.eventAtMs).toISOString(),
+          source: 'realtime',
+        });
+      }
+    }
+    return out;
+  };
+
+  const collectAllScannerChatIds = (): string[] => {
+    const ids = new Set<string>();
+    ids.add('__self_chat__');
+    for (const id of Object.keys(chatMemories)) ids.add(id);
+    for (const id of getAllArchivedChatIds()) ids.add(id);
+    for (const g of Object.values(knownGroupsMeta)) {
+      if (g.jid) ids.add(sanitizeId(g.jid));
+    }
+    for (const c of Object.values(knownContacts)) {
+      if (c.jid && !c.jid.endsWith('@broadcast') && !c.jid.endsWith('@newsletter')) {
+        ids.add(sanitizeId(c.jid));
+      }
+    }
+    return Array.from(ids);
+  };
+
+  app.get('/api/scanner/chats', requireOwnerAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const chatIds = collectAllScannerChatIds();
+    const summaries = chatIds.map((chatId) => {
+      const meta = resolveScannerChatMeta(chatId);
+      const turns = collectLocalTurnsForScanner(chatId, meta.contactJid);
+      return buildChatSummaryRow({
+        ...meta,
+        canPullDeeper:
+          chatId !== '__self_chat__' &&
+          botStatus === 'connected' &&
+          Boolean(currentSocket) &&
+          Boolean(chatScannerAnchors.getAnchor(chatId)),
+        turns,
+      });
+    });
+
+    summaries.sort((a, b) => {
+      if (b.totalMessages !== a.totalMessages) return b.totalMessages - a.totalMessages;
+      const bTs = b.lastMessageAt ? Date.parse(b.lastMessageAt) : 0;
+      const aTs = a.lastMessageAt ? Date.parse(a.lastMessageAt) : 0;
+      return bTs - aTs;
+    });
+
+    const totals = summaries.reduce(
+      (acc, s) => {
+        acc.totalChats += 1;
+        if (s.kind === 'private') acc.privateChats += 1;
+        else if (s.kind === 'group') acc.groupChats += 1;
+        else acc.selfChats += 1;
+        acc.totalMessages += s.totalMessages;
+        return acc;
+      },
+      { totalChats: 0, privateChats: 0, groupChats: 0, selfChats: 0, totalMessages: 0 }
+    );
+
+    res.json({
+      ok: true,
+      connected: botStatus === 'connected',
+      anchorsCount: chatScannerAnchors.getCount(),
+      totals,
+      chats: summaries,
+    });
+  });
+
+  app.get('/api/scanner/search', requireOwnerAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const q = String(req.query?.q || '').trim().toLowerCase();
+    const kindFilter = String(req.query?.kind || 'all').toLowerCase();
+    const limit = Math.min(200, Math.max(10, Number(req.query?.limit || 80)));
+    if (!q || q.length < 2) {
+      res.json({ ok: true, query: q, totalHits: 0, hits: [] });
+      return;
+    }
+
+    const hits: GlobalScanSearchHit[] = [];
+    for (const chatId of collectAllScannerChatIds()) {
+      const meta = resolveScannerChatMeta(chatId);
+      const kind = detectChatBoxKind(chatId, meta.contactJid);
+      if (kindFilter !== 'all' && kind !== kindFilter) continue;
+      const turns = collectLocalTurnsForScanner(chatId, meta.contactJid);
+      for (let i = 0; i < turns.length; i += 1) {
+        const parsed = parseRawTurnToScannedMessage({
+          turn: turns[i],
+          contactName: meta.name,
+          kind,
+          source: turns[i].source,
+          index: i,
+        });
+        if (
+          parsed.text.toLowerCase().includes(q) ||
+          parsed.speaker.toLowerCase().includes(q) ||
+          meta.name.toLowerCase().includes(q)
+        ) {
+          hits.push({
+            chatId,
+            chatName: meta.name,
+            kind,
+            speaker: parsed.speaker,
+            role: parsed.role,
+            text: parsed.text.slice(0, 320),
+            timestamp: parsed.timestamp,
+            dhakaTime: parsed.dhakaTime,
+            mediaKind: parsed.mediaKind,
+          });
+        }
+      }
+    }
+
+    hits.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
+    res.json({
+      ok: true,
+      query: q,
+      totalHits: hits.length,
+      hits: hits.slice(0, limit),
+    });
+  });
+
+  const loadFullScannerTurns = async (
+    chatId: string,
+    contactJid: string,
+    includeCloud = true
+  ): Promise<ChatTurnWithSource[]> => {
+    const turns = collectLocalTurnsForScanner(chatId, contactJid);
+    if (includeCloud && isPostgresConfigured()) {
+      try {
+        const pgTurns = await pgGetChatArchive(chatId, 5000);
+        for (const t of pgTurns) {
+          turns.push({ ...t, source: 'postgres' });
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+    if (includeCloud && chatId !== '__self_chat__') {
+      try {
+        const { db } = getAdminFirestore();
+        if (db) {
+          const fsTurns = await adminLoadSubCollection<{
+            role?: 'user' | 'assistant';
+            text?: string;
+            timestamp?: string;
+          }>('chat_memories', chatId, 'messages', 500);
+          for (const d of fsTurns) {
+            if (d?.text) {
+              turns.push({
+                role: d.role === 'assistant' ? 'assistant' : 'user',
+                text: String(d.text),
+                timestamp: String(d.timestamp || new Date().toISOString()),
+                source: 'firestore',
+              });
+            }
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+    return turns;
+  };
+
+  app.get('/api/scanner/chat/:chatId', requireOwnerAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const chatId = decodeURIComponent(String(req.params.chatId || '')).trim();
+    if (!chatId) {
+      res.status(400).json({ error: 'chatId is required.' });
+      return;
+    }
+    const meta = resolveScannerChatMeta(chatId);
+    const turns = await loadFullScannerTurns(chatId, meta.contactJid, req.query?.cloud !== '0');
+    const mediaRaw = String(req.query?.mediaKind || 'all').toLowerCase();
+    const validMedia: Array<ScannedMediaKind | 'all'> = [
+      'all', 'text', 'photo', 'video', 'voice', 'sticker', 'document', 'link', 'reaction',
+    ];
+    const mediaKind = validMedia.includes(mediaRaw as ScannedMediaKind | 'all')
+      ? (mediaRaw as ScannedMediaKind | 'all')
+      : 'all';
+
+    const report = buildScannedChatReport({
+      ...meta,
+      canPullDeeper:
+        chatId !== '__self_chat__' &&
+        botStatus === 'connected' &&
+        Boolean(currentSocket) &&
+        Boolean(chatScannerAnchors.getAnchor(chatId)),
+      turns,
+      filters: {
+        q: String(req.query?.q || ''),
+        speakerA: String(req.query?.speakerA || ''),
+        speakerB: String(req.query?.speakerB || ''),
+        mediaKind,
+        fromDate: String(req.query?.fromDate || ''),
+        toDate: String(req.query?.toDate || ''),
+        limit: Number(req.query?.limit || 1500),
+      },
+    });
+
+    const cogSnap =
+      chatId !== '__self_chat__' ? cognitiveEngine.getContactMemorySnapshot(meta.contactJid) : null;
+
+    res.json({
+      ok: true,
+      connected: botStatus === 'connected',
+      ...report,
+      cognitiveFacts: (cogSnap?.activeFacts || []).slice(0, 30).map((f) => ({
+        id: f.id,
+        factKey: f.factKey,
+        factValue: f.factValue,
+        confidence: f.confidence,
+        validFrom: f.validFrom,
+      })),
+      cognitiveEpisodes: (cogSnap?.episodes || []).slice(0, 30).map((e) => ({
+        id: e.id,
+        category: e.category,
+        summary: e.summary,
+        amountHint: e.amountHint,
+        status: e.status,
+        occurredAt: e.occurredAt,
+      })),
+    });
+  });
+
+  app.get('/api/scanner/chat/:chatId/export', requireOwnerAuth, async (req, res) => {
+    const chatId = decodeURIComponent(String(req.params.chatId || '')).trim();
+    const format = String(req.query?.format || 'txt').toLowerCase();
+    const meta = resolveScannerChatMeta(chatId);
+    const turns = await loadFullScannerTurns(chatId, meta.contactJid, true);
+    const report = buildScannedChatReport({
+      ...meta,
+      canPullDeeper: false,
+      turns,
+      filters: {
+        q: String(req.query?.q || ''),
+        speakerA: String(req.query?.speakerA || ''),
+        speakerB: String(req.query?.speakerB || ''),
+        fromDate: String(req.query?.fromDate || ''),
+        toDate: String(req.query?.toDate || ''),
+        limit: 5000,
+      },
+    });
+    const safeName = (meta.name || chatId).replace(/[^a-zA-Z0-9\u0980-\u09FF_-]+/g, '_').slice(0, 40) || 'chat';
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="wanexus-${safeName}.json"`);
+      res.send(JSON.stringify(report, null, 2));
+      return;
+    }
+    if (format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="wanexus-${safeName}.csv"`);
+      res.send('\uFEFF' + formatReportAsCsv(report));
+      return;
+    }
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="wanexus-${safeName}.txt"`);
+    res.send(formatReportAsTxt(report));
+  });
+
+  app.post('/api/scanner/chat/:chatId/pull-whatsapp', requireOwnerAuth, async (req, res) => {
+    const chatId = decodeURIComponent(String(req.params.chatId || '')).trim();
+    if (!chatId || chatId === '__self_chat__') {
+      res.status(400).json({ error: 'Select a private or group chat to pull deeper WhatsApp history.' });
+      return;
+    }
+    if (botStatus !== 'connected' || !currentSocket) {
+      res.status(400).json({ error: 'WhatsApp is not connected right now. Pair/connect first.' });
+      return;
+    }
+    const anchor = chatScannerAnchors.getAnchor(chatId);
+    if (!anchor) {
+      res.status(400).json({
+        error: 'No WhatsApp message anchor saved for this chat yet. Wait for at least 1 message to sync, then pull deeper.',
+      });
+      return;
+    }
+    const cooldown = chatScannerAnchors.checkAndMarkPullCooldown(chatId, 10_000);
+    if (!cooldown.allowed) {
+      res.status(429).json({
+        error: `Please wait ${cooldown.waitSec}s before pulling older history for this chat again.`,
+      });
+      return;
+    }
+
+    const beforeCount = getArchiveCount(chatId);
+    const countToPull = Math.min(50, Math.max(10, Number(req.body?.count || 50)));
+    try {
+      const sockAny = currentSocket as unknown as {
+        fetchMessageHistory?: (
+          count: number,
+          oldestMsgKey: { remoteJid: string; fromMe: boolean; id: string; participant?: string },
+          oldestMsgTimestamp: number
+        ) => Promise<unknown>;
+      };
+      if (typeof sockAny.fetchMessageHistory !== 'function') {
+        res.status(501).json({ error: 'Connected WhatsApp client does not support fetchMessageHistory.' });
+        return;
+      }
+      await sockAny.fetchMessageHistory(
+        countToPull,
+        {
+          remoteJid: anchor.remoteJid,
+          fromMe: anchor.fromMe,
+          id: anchor.id,
+          ...(anchor.participant ? { participant: anchor.participant } : {}),
+        },
+        anchor.timestampMs
+      );
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      const afterCount = getArchiveCount(chatId);
+      const added = Math.max(0, afterCount - beforeCount);
+      pushLog(
+        'cloud',
+        'Chat Scanner',
+        `Pulled older WhatsApp history for ${resolveScannerChatMeta(chatId).name} (+${added} archived).`,
+        added > 0 ? 'success' : 'info'
+      );
+      res.json({
+        ok: true,
+        requestedCount: countToPull,
+        beforeCount,
+        afterCount,
+        newlyAdded: added,
+        message:
+          added > 0
+            ? `WhatsApp থেকে নতুন ${added}টি পুরোনো মেসেজ স্ক্যান হয়েছে!`
+            : 'অনুরোধ পাঠানো হয়েছে—WhatsApp ফোন থেকে আরও পুরোনো মেসেজ এলে স্বয়ংক্রিয়ভাবে যুক্ত হবে (কিছু সেকেন্ড পর রিফ্রেশ করুন)।',
+      });
+    } catch (err) {
+      res.status(500).json({ error: `WhatsApp history pull failed: ${(err as Error).message}` });
+    }
+  });
+
+  app.post('/api/scanner/chat/:chatId/ai-summary', requireOwnerAuth, async (req, res) => {
+    const chatId = decodeURIComponent(String(req.params.chatId || '')).trim();
+    const speakerA = String(req.body?.speakerA || '').trim();
+    const speakerB = String(req.body?.speakerB || '').trim();
+    const meta = resolveScannerChatMeta(chatId);
+    const turns = await loadFullScannerTurns(chatId, meta.contactJid, true);
+    const report = buildScannedChatReport({
+      ...meta,
+      canPullDeeper: false,
+      turns,
+      filters: {
+        speakerA,
+        speakerB,
+        limit: 120,
+      },
+    });
+    if (report.messages.length === 0) {
+      res.status(400).json({ error: 'এই চ্যাটে বা ফিল্টারে এখনো কোনো মেসেজ পাওয়া যায়নি।' });
+      return;
+    }
+
+    const transcript = report.messages
+      .slice(-80)
+      .map((m) => `[${m.dhakaTime}] ${m.speaker}: ${m.text.slice(0, 220)}`)
+      .join('\n');
+    const systemPrompt =
+      'You are an executive Bangla conversation analyst. Summarize the WhatsApp chat transcript accurately in clean, concise Bangla bullets: (১) মূল আলোচনার বিষয়, (২) কে কী বলেছে / দুইজনের অবস্থান, (৩) টাকা-পয়সা, তারিখ, প্রতিশ্রুতি বা গুরুত্বপূর্ণ সিদ্ধান্ত (যদি থাকে), (৪) পরবর্তী করণীয়। Never invent facts not present in the transcript.';
+    const userPrompt = `Chat: ${report.name} (${report.kind})\nTotal Messages in Chat: ${report.totalMessagesRaw}\n${
+      speakerA || speakerB ? `Focus Pair: ${speakerA || 'Any'} ↔ ${speakerB || 'Any'}\n` : ''
+    }\nTranscript:\n${transcript}`;
+
+    try {
+      let summaryText = '';
+      let providerUsed = 'none';
+      if (geminiPool.hasKeys()) {
+        for (const modelSpec of [
+          { model: 'gemini-4-hydrogen', channel: 'primary' as const },
+          { model: 'gemini-3.1-flash-lite', channel: 'lite' as const },
+        ]) {
+          try {
+            const { value: resp, keySlot } = await geminiPool.executeWithRotation(
+              (client) =>
+                withTimeout(
+                  client.models.generateContent({
+                    model: modelSpec.model,
+                    contents: userPrompt,
+                    config: {
+                      systemInstruction: systemPrompt,
+                      temperature: 0.2,
+                      maxOutputTokens: 700,
+                    },
+                  }),
+                  10_000,
+                  `Scanner AI Summary (${modelSpec.model})`
+                ),
+              (rot) => {
+                tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason);
+              },
+              { maxTotalMs: 12_000, channel: modelSpec.channel }
+            );
+            const txt = String(resp?.text || '').trim();
+            const um = resp?.usageMetadata;
+            const totalTokens = Number(um?.totalTokenCount || 0);
+            if (totalTokens > 0) {
+              tokenTelemetry.recordUsage({
+                provider: 'gemini',
+                model: modelSpec.model,
+                keySlot,
+                category: 'summary',
+                promptTokens: Number(um?.promptTokenCount || 0),
+                completionTokens: Number(um?.candidatesTokenCount || 0),
+                totalTokens,
+              });
+            }
+            if (txt) {
+              summaryText = txt;
+              providerUsed = `gemini:${modelSpec.model}`;
+              break;
+            }
+          } catch {
+            // continue to next provider
+          }
+        }
+      }
+      if (!summaryText && groqReader.hasKeys()) {
+        try {
+          const gr = await groqReader.generateRawCompletion({
+            systemPrompt,
+            userPrompt,
+            timeoutMs: 9_000,
+            maxTokens: 700,
+            temperature: 0.2,
+          });
+          if (gr.content?.trim()) {
+            summaryText = gr.content.trim();
+            providerUsed = `groq:${gr.modelUsed}`;
+          }
+        } catch {
+          // continue
+        }
+      }
+      if (!summaryText && openRouterReader.hasKeys()) {
+        try {
+          const orRes = await openRouterReader.generateAgentStepPlan({
+            systemPrompt,
+            transcript: userPrompt,
+          });
+          if (orRes.content?.trim()) {
+            summaryText = orRes.content.trim();
+            providerUsed = `openrouter:${orRes.modelUsed || 'free'}`;
+          }
+        } catch {
+          // continue
+        }
+      }
+      if (!summaryText && huggingFaceReader.hasKeys()) {
+        try {
+          const hf = await huggingFaceReader.generateRawCompletion({
+            systemPrompt,
+            userPrompt,
+            timeoutMs: 10_000,
+            maxTokens: 700,
+            temperature: 0.2,
+          });
+          if (hf.content?.trim()) {
+            summaryText = hf.content.trim();
+            providerUsed = `huggingface:${hf.modelUsed}`;
+          }
+        } catch {
+          // continue
+        }
+      }
+
+      if (!summaryText) {
+        res.status(503).json({
+          error: 'No AI provider responded right now. Local scan stats & full transcript are still 100% available.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        providerUsed,
+        summary: summaryText,
+        messagesAnalyzed: Math.min(80, report.messages.length),
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/scanner/scan-all', requireOwnerAuth, async (_req, res) => {
+    try {
+      const dir = await runRealtimeDirectoryScan(currentSocket, 'chat_scanner');
+      const chatIds = collectAllScannerChatIds();
+      let totalMsgs = 0;
+      for (const id of chatIds) {
+        const meta = resolveScannerChatMeta(id);
+        totalMsgs += collectLocalTurnsForScanner(id, meta.contactJid).length;
+      }
+      res.json({
+        ok: true,
+        connected: botStatus === 'connected',
+        ...dir,
+        scannedChatBoxes: chatIds.length,
+        totalMessagesIndexed: totalMsgs,
+        anchorsCount: chatScannerAnchors.getCount(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Bind live scanner adapters for natural-language Autonomous Agent commands
+  agentLiveBridge.listAllScannedChats = async () => {
+    const ids = collectAllScannerChatIds();
+    const rows = ids.map((id) => {
+      const meta = resolveScannerChatMeta(id);
+      const turns = collectLocalTurnsForScanner(id, meta.contactJid);
+      return buildChatSummaryRow({
+        ...meta,
+        canPullDeeper: false,
+        turns,
+      });
+    });
+    rows.sort((a, b) => b.totalMessages - a.totalMessages);
+    return {
+      totalChats: rows.length,
+      privateChats: rows.filter((r) => r.kind === 'private').length,
+      groupChats: rows.filter((r) => r.kind === 'group').length,
+      totalMessages: rows.reduce((sum, r) => sum + r.totalMessages, 0),
+      topChats: rows.slice(0, 15).map((r) => ({
+        name: r.name,
+        phone: r.phone,
+        kind: r.kind,
+        totalMessages: r.totalMessages,
+      })),
+    };
+  };
+
+  agentLiveBridge.scanContactOrChat = async ({ query, speakerA, speakerB, searchText }) => {
+    const q = query.trim().toLowerCase();
+    const qDigits = normalizePhoneForWa(query).slice(-10);
+    const ids = collectAllScannerChatIds();
+    let bestId: string | null = null;
+    let bestMeta: ReturnType<typeof resolveScannerChatMeta> | null = null;
+    for (const id of ids) {
+      const meta = resolveScannerChatMeta(id);
+      const nameLower = meta.name.toLowerCase();
+      const phoneTail = normalizePhoneForWa(meta.phone || meta.contactJid).slice(-10);
+      if (
+        (qDigits && qDigits.length >= 6 && phoneTail && phoneTail === qDigits) ||
+        nameLower === q ||
+        meta.contactJid.toLowerCase() === q
+      ) {
+        bestId = id;
+        bestMeta = meta;
+        break;
+      }
+      if (!bestId && (nameLower.includes(q) || meta.contactJid.toLowerCase().includes(q))) {
+        bestId = id;
+        bestMeta = meta;
+      }
+    }
+    if (!bestId || !bestMeta) {
+      return {
+        found: false,
+        reason: `"${query}"-এর সাথে মেলে এমন কোনো চ্যাট বক্স বা কন্টাক্ট পাওয়া যায়নি।`,
+      };
+    }
+    const turns = await loadFullScannerTurns(bestId, bestMeta.contactJid, true);
+    const report = buildScannedChatReport({
+      ...bestMeta,
+      canPullDeeper: false,
+      turns,
+      filters: {
+        q: searchText,
+        speakerA,
+        speakerB,
+        limit: 40,
+      },
+    });
+    return {
+      found: true,
+      chatId: report.chatId,
+      chatName: report.name,
+      phone: report.phone,
+      kind: report.kind,
+      totalMessages: report.totalMessagesRaw,
+      ownerMessages: report.ownerMessages,
+      otherMessages: report.otherMessages,
+      speakers: report.bySpeaker.slice(0, 10).map((s) => ({
+        name: s.name,
+        count: s.count,
+        percentage: s.percentage,
+      })),
+      sampleMessages: report.messages.slice(-25).map((m) => ({
+        speaker: m.speaker,
+        text: m.text.slice(0, 220),
+        dhakaTime: m.dhakaTime,
+      })),
+      links: report.extractedLinks.slice(0, 15),
+      amounts: report.extractedAmounts.slice(0, 15),
+      phones: report.extractedPhones.slice(0, 15),
+      pairwiseSummary: report.pairwise
+        ? `${report.pairwise.speakerA || 'Any'} (${report.pairwise.speakerACount}) ↔ ${report.pairwise.speakerB || 'Any'} (${report.pairwise.speakerBCount}), back-and-forth: ${report.pairwise.backAndForthTurns}`
+        : undefined,
+    };
+  };
 
   app.post('/api/notes/:id/toggle', (req, res) => {
     const id = req.params.id;
@@ -10808,6 +11963,8 @@ async function bootstrap() {
     clientBotManager.shutdown();
     harnessSuite.persistNow();
     realtimeHub.persistNow();
+    chatScannerAnchors.persistNow();
+    liquidControlEngine.persistNow();
     adaptiveEngine.stop();
     cognitiveEngine.stop();
     void pgClosePool();

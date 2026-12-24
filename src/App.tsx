@@ -12,6 +12,7 @@ import {
   LogIn,
   LogOut,
   MessageSquare,
+  ScanSearch,
   Settings,
   Shield,
   ShieldCheck,
@@ -20,11 +21,13 @@ import {
 import type { User } from 'firebase/auth';
 import { AssistantBrainPanel } from './components/AssistantBrainPanel';
 import { AutonomousAgentPanel } from './components/AutonomousAgentPanel';
+import { ChatScannerPanel } from './components/ChatScannerPanel';
 import { ChromeHandsPanel } from './components/ChromeHandsPanel';
 import { ClientBotsPanel } from './components/ClientBotsPanel';
 import { ClientPortalView } from './components/ClientPortalView';
 import { CommandSimulator } from './components/CommandSimulator';
 import { InboxMemoryPanel } from './components/InboxMemoryPanel';
+import { LiquidCommandDock } from './components/LiquidCommandDock';
 import { LockScreen } from './components/LockScreen';
 import { ModerationRules } from './components/ModerationRules';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -66,6 +69,7 @@ import {
 const NAV_ITEMS: { id: NavSection; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'overview', label: 'Pairing & Status', icon: LayoutDashboard },
   { id: 'assistant', label: 'AI Brain & Dictionary', icon: BookOpen },
+  { id: 'scanner', label: 'Chat Box Scanner', icon: ScanSearch },
   { id: 'agent', label: 'Autonomous Agent & PWA', icon: Cpu },
   { id: 'chrome', label: 'Chrome Hands & Feet', icon: Chrome },
   { id: 'inbox', label: 'Notes & Chat Memory', icon: Inbox },
@@ -144,6 +148,9 @@ const DEFAULT_STATUS: BotStatusResponse = {
     botModerationReplyEnabled: true,
     botStaticFallbackEnabled: true,
     callAutoReplyEnabled: true,
+    agentModeEnabled: true,
+    agentMaxSteps: 5,
+    agentRequireApproval: true,
     configUpdatedAt: '',
   },
   logs: [],
@@ -648,6 +655,8 @@ export default function App() {
 
           {section === 'chrome' && <ChromeHandsPanel />}
 
+          {section === 'scanner' && <ChatScannerPanel />}
+
           {section === 'inbox' && <InboxMemoryPanel />}
 
           {section === 'simulator' && (
@@ -692,6 +701,7 @@ export default function App() {
               config={botState.config}
               onUpdateConfig={handleUpdateConfig}
               onLockNow={handleLockDashboard}
+              onRefreshStatus={() => void fetchStatus()}
             />
           )}
 
@@ -699,6 +709,11 @@ export default function App() {
           </PanelErrorBoundary>
         </main>
       </div>
+      <LiquidCommandDock
+        config={botState.config}
+        onUpdateConfig={handleUpdateConfig}
+        onRefreshStatus={() => void fetchStatus()}
+      />
       <OfflineIndicator />
     </div>
   );

@@ -186,6 +186,17 @@ export interface SelfChatCopilotContext {
     providerUsed: string;
     stepsCount: number;
   }>;
+  getPendingApprovals?: () => Array<{
+    id: string;
+    contactName: string;
+    draftText: string;
+    reason: string;
+    status: string;
+  }>;
+  resolveApproval?: (
+    id: string,
+    approve: boolean
+  ) => Promise<{ ok: boolean; message: string }>;
   scanDirectoryNow?: () => Promise<{
     contactsCount: number;
     groupsCount: number;
@@ -675,7 +686,9 @@ interface AiPlannedResponse {
     | 'save_contact'
     | 'scan_directory'
     | 'clear_takeovers'
-    | 'run_self_heal';
+    | 'run_self_heal'
+    | 'delegate_liquid_engine';
+  missionGoal?: string;
   needsConfirmation?: boolean;
   confirmQuestion?: string;
   settingsPatch?: Record<string, unknown>;
@@ -820,6 +833,90 @@ export async function runZeroTokenSelfChatCopilot(
       replyText: `✅ *${n}টি* ম্যানুয়াল টেকওভার পজ ক্লিয়ার করা হয়েছে।`,
       actionSummary: `Cleared ${n} takeovers`,
       tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+
+  // 4a. Instant Approval Queue & Agent Control Toggles (0 Tokens)
+  if (/^(?:pending|approvals?|পেন্ডিং|অ্যাপ্রুভাল)$/iu.test(lower) && ctx.getPendingApprovals) {
+    const items = ctx.getPendingApprovals().filter((a) => a.status === 'pending');
+    return {
+      replyText:
+        items.length === 0
+          ? '✅ কোনো পেন্ডিং অ্যাপ্রুভাল নেই—সব পরিষ্কার!'
+          : `🛡️ *পেন্ডিং অ্যাপ্রুভাল কিউ (${items.length}টি):*\n` +
+            items
+              .slice(0, 8)
+              .map((a) => `• *${a.id}* → ${a.contactName}\n  _${a.draftText.slice(0, 90)}_\n  (${a.reason})`)
+              .join('\n') +
+            '\n\nঅনুমোদন করতে: *approve <id>* · বাতিল করতে: *reject <id>*',
+      actionSummary: `Listed ${items.length} Pending Approvals`,
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+  const aprMatch = lower.match(/^(approve|অনুমোদন|অ্যাপ্রুভ|reject|বাতিল\s*করো|রিজেক্ট)\s+(apr_[a-z0-9_]+)$/iu);
+  if (aprMatch && ctx.resolveApproval) {
+    const isApprove = /^(?:approve|অনুমোদন|অ্যাপ্রুভ)$/iu.test(aprMatch[1]);
+    const res = await ctx.resolveApproval(aprMatch[2], isApprove);
+    return {
+      replyText: res.message,
+      actionSummary: `${isApprove ? 'Approved' : 'Rejected'} ${aprMatch[2]}`,
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+  if (/^(?:agent\s*mode|এজেন্ট\s*মোড)\s*(?:on|enable|অন|চালু)$/iu.test(lower)) {
+    await ctx.updateSystemSettings({ agentModeEnabled: true } as Partial<ExtendedSelfChatConfig>);
+    return {
+      replyText: '✅ *Agent Mode ON!* এখন জটিল মাল্টি-স্টেপ কমান্ড বাউন্ডেড এজেন্ট লুপে চলবে।',
+      actionSummary: 'Enabled Agent Mode',
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+  if (/^(?:agent\s*mode|এজেন্ট\s*মোড)\s*(?:off|disable|অফ|বন্ধ)$/iu.test(lower)) {
+    await ctx.updateSystemSettings({ agentModeEnabled: false } as Partial<ExtendedSelfChatConfig>);
+    return {
+      replyText: '🛑 *Agent Mode OFF!* এখন শুধু দ্রুত ০-টোকেন শর্টকাট ও সাধারণ সেলফ-চ্যাট চলবে।',
+      actionSummary: 'Disabled Agent Mode',
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+  if (/^(?:agent\s*approval|এজেন্ট\s*অ্যাপ্রুভাল)\s*(?:on|enable|অন|চালু)$/iu.test(lower)) {
+    await ctx.updateSystemSettings({ agentRequireApproval: true } as Partial<ExtendedSelfChatConfig>);
+    return {
+      replyText: '🛡️ *Approval Gate ON!* ঝুঁকিপূর্ণ/আউটবাউন্ড অ্যাকশন এখন অনুমোদন ছাড়া যাবে না।',
+      actionSummary: 'Enabled Agent Approval Gate',
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+  if (/^(?:agent\s*approval|এজেন্ট\s*অ্যাপ্রুভাল)\s*(?:off|disable|অফ|বন্ধ)$/iu.test(lower)) {
+    await ctx.updateSystemSettings({ agentRequireApproval: false } as Partial<ExtendedSelfChatConfig>);
+    return {
+      replyText: '⚠️ *Approval Gate OFF!* অনুমোদন ছাড়াই এজেন্ট আউটবাউন্ড টুল চালাতে পারবে—সাবধানে ব্যবহার করুন।',
+      actionSummary: 'Disabled Agent Approval Gate',
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+
+  // 4b. Dynamic Liquid Control Engine Direct Pass-Through (Undo, API Health, Chat Scan, Safety/Router, Neuron Mode)
+  if (
+    ctx.runAutonomousMission &&
+    (/(?:^|\s)(?:undo|rollback|আনডু|রোলব্যাক)(?:\s|$)|আগের\s*মতো\s*করে\s*দাও|আগের\s*সেটিংস\s*(?:ফিরিয়ে|দাও|আন)/iu.test(lower) ||
+      /(?:api|এপিআই|রাউটার|router).{0,25}(?:চেক|check|সচল|কাজ\s*কর|টেস্ট|test|health|কোনটা|কোনগুলো)/iu.test(lower) ||
+      /(?:চ্যাট|কনভার্সেশন|ইনবক্স|মেসেজ|chat|conversation|number|নাম্বার).{0,25}(?:স্ক্যান|scan|বের\s*করে|হিসাব)/iu.test(lower) ||
+      /(?:liquid\s*(?:status|engine|control)|লিকুইড\s*(?:ইঞ্জিন|কন্ট্রোল|স্ট্যাটাস)|সেফটি\s*(?:গার্ড|পলিসি)|safety\s*polic)/iu.test(lower) ||
+      /(?:নিউরন\s*(?:ভিত্তিক|মোড|অটো)|neuron\s*(?:mode|auto))/iu.test(lower))
+  ) {
+    const mission = await ctx.runAutonomousMission(rawText);
+    return {
+      replyText: mission.finalReport,
+      actionSummary: `Liquid Engine (${mission.providerUsed}, ${mission.stepsCount} step(s))`,
+      tokensUsed: mission.tokensUsed,
       nextPendingDraft: null,
     };
   }
@@ -1316,9 +1413,10 @@ export async function runZeroTokenSelfChatCopilot(
       `3. If the owner asks to save an unsaved phone number (with optional name), verify it on WhatsApp, or start long-term autonomous chatting ("এই নাম্বার সেভ করে ওর সাথে লং টাইম কথা বলো" / "save 017... and chat") -> actionType="save_contact" with savePhone, saveName, startLongChat (bool), initialMessage (optional opener SMS if asked to text immediately).`,
       `4. If the owner asks to scan/refresh WhatsApp contacts & groups live -> actionType="scan_directory".`,
       `5. If the owner asks to send a DM or perform a group moderation action (kick, add, promote, demote, warn, resetwarn, mute_lock, unmute_unlock, antilink_on, antilink_off, antisticker_on, antisticker_off, antibad_on, antibad_off, groupai_on, groupai_off, tagall, hidetag, group_rule, group_summary) -> use "send_dm" or "group_mod".`,
-      `6. SAFETY & ZERO-MISTAKE: If the request is ambiguous OR destructive (kick/demote/lock/bulk DM), set needsConfirmation=true and write a clear short Bengali confirmQuestion instead of executing blindly!`,
-      `7. Output ONLY valid JSON with these fields:`,
-      `{"replyText":"...","actionType":"chat|update_settings|save_contact|scan_directory|send_dm|group_mod|schedule_wa|list_schedules|cancel_schedule|contact_policy|clear_takeovers|run_self_heal","needsConfirmation":false,"confirmQuestion":"","settingsPatch":{},"savePhone":"","saveName":"","startLongChat":false,"initialMessage":"","dmTarget":"","dmMessage":"","groupName":"","groupAction":"","targetMember":"","extraText":"","scheduleTarget":"","scheduleTimeText":"","scheduleMessage":"","cancelScheduleQuery":"","contactPolicyTarget":"","contactPolicyMode":"","contactPolicyNote":""}`,
+      `6. If the owner asks to plan or execute ANY full-dashboard Dynamic Liquid Control action — scanning conversations/chat boxes for a number/contact/group, live checking which APIs/routers (Gemini/Groq/OpenRouter/Hugging Face) work right now, undoing/rolling back settings, checking permanent safety policies or Liquid Router status, or multi-step planning -> actionType="delegate_liquid_engine" with missionGoal set to the owner's clear goal. (Remember: live public group & private DM reply rules stay strictly isolated and untouched!)`,
+      `7. SAFETY & ZERO-MISTAKE: If the request is ambiguous OR destructive (kick/demote/lock/bulk DM), set needsConfirmation=true and write a clear short Bengali confirmQuestion instead of executing blindly!`,
+      `8. Output ONLY valid JSON with these fields:`,
+      `{"replyText":"...","actionType":"chat|update_settings|save_contact|scan_directory|send_dm|group_mod|schedule_wa|list_schedules|cancel_schedule|contact_policy|clear_takeovers|run_self_heal|delegate_liquid_engine","missionGoal":"","needsConfirmation":false,"confirmQuestion":"","settingsPatch":{},"savePhone":"","saveName":"","startLongChat":false,"initialMessage":"","dmTarget":"","dmMessage":"","groupName":"","groupAction":"","targetMember":"","extraText":"","scheduleTarget":"","scheduleTimeText":"","scheduleMessage":"","cancelScheduleQuery":"","contactPolicyTarget":"","contactPolicyMode":"","contactPolicyNote":""}`,
     ].join('\n');
 
     const promptContent = [
@@ -1412,6 +1510,16 @@ export async function runZeroTokenSelfChatCopilot(
           replyText: `🛠️ *সেলফ-হিলিং সম্পন্ন*\n• RAM: *${ev.rssBeforeMb} MB → ${ev.rssAfterMb} MB*\n${ev.actionsTaken.map((a) => `• ${a}`).join('\n')}`,
           actionSummary: `AI Triggered Self-Heal`,
           tokensUsed: aiRes.tokensUsed,
+          nextPendingDraft: null,
+        };
+      }
+
+      if (actionType === 'delegate_liquid_engine' && ctx.runAutonomousMission) {
+        const mission = await ctx.runAutonomousMission((plan.missionGoal || rawText).trim());
+        return {
+          replyText: mission.finalReport,
+          actionSummary: `Liquid Engine (${mission.providerUsed}, ${mission.stepsCount} step(s))`,
+          tokensUsed: aiRes.tokensUsed + mission.tokensUsed,
           nextPendingDraft: null,
         };
       }

@@ -120,6 +120,9 @@ export interface AssistantConfigFields {
   fastReplyMode?: boolean;
   telegramInlineInstantMode?: boolean;
   telegramAntilinkDefault?: boolean;
+  agentModeEnabled?: boolean;
+  agentMaxSteps?: number;
+  agentRequireApproval?: boolean;
   configUpdatedAt?: string;
 }
 

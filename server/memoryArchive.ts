@@ -7,7 +7,7 @@ import {
 } from './cognitiveMemoryEngine.ts';
 
 const ARCHIVE_FILE = path.resolve('./bot-archive.json');
-const MAX_ARCHIVE_TURNS_PER_CHAT = 2000;
+const MAX_ARCHIVE_TURNS_PER_CHAT = 5000;
 
 const STOPWORDS = new Set([
   'the', 'and', 'for', 'are', 'you', 'your', 'that', 'this', 'with', 'have', 'was', 'not', 'but',
@@ -94,6 +94,10 @@ export function getArchiveTurns(chatId: string): ChatTurn[] {
 
 export function getArchiveCount(chatId: string): number {
   return (archiveStore[chatId] || []).length;
+}
+
+export function getAllArchivedChatIds(): string[] {
+  return Object.keys(archiveStore);
 }
 
 export function clearArchiveTurns(chatId: string) {

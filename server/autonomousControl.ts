@@ -62,6 +62,26 @@ export interface ControlPatchInput {
   telegramAntilinkDefault?: boolean;
   allGroupsAntilink?: boolean;
   allGroupsAi?: boolean;
+  dmCooldownAuto?: boolean;
+  groupCooldownAuto?: boolean;
+  replyDelayMs?: number;
+  dmReactionEnabled?: boolean;
+  humanAutoPacingEnabled?: boolean;
+  burstDebounceEnabled?: boolean;
+  styleLearningEnabled?: boolean;
+  smartEscalationEnabled?: boolean;
+  conditionalVisionEnabled?: boolean;
+  cognitiveReflectionEnabled?: boolean;
+  botGuardEnabled?: boolean;
+  botModerationReplyEnabled?: boolean;
+  botStaticFallbackEnabled?: boolean;
+  callAutoReplyEnabled?: boolean;
+  selfPingEnabled?: boolean;
+  selfPingIntervalMs?: number;
+  selfPingCustomUrl?: string;
+  agentModeEnabled?: boolean;
+  agentMaxSteps?: number;
+  agentRequireApproval?: boolean;
   preset?: 'max_speed' | 'balanced' | 'ultra_safe';
   confirmedOverride?: boolean;
 }
@@ -296,6 +316,107 @@ export function getFullControlSnapshot(
       recommendedState: 'depends',
       recommendationNoteBn: 'AI উত্তর চাইলে OFF আর ইনস্ট্যান্ট ০-টোকেন চাইলে ON রাখুন।',
     },
+    {
+      key: 'dmCooldownAuto',
+      labelBn: 'প্রাইভেট অটো কুলডাউন (নিউরন পেসিং)',
+      labelEn: 'DM Auto Cooldown',
+      category: 'speed',
+      enabled: cfg.dmCooldownAuto !== false,
+      valueDisplay: cfg.dmCooldownAuto !== false ? 'ON (Auto 1s–120s)' : `OFF (Fixed ${Math.round(cooldownMs / 1000)}s)`,
+      latencyImpactSec: 0,
+      recommendedState: 'on',
+      recommendationNoteBn: 'কথার ধরন বুঝে মানুষ-সদৃশ সময়ে রিপ্লাই দিতে ON রাখুন।',
+    },
+    {
+      key: 'groupCooldownAuto',
+      labelBn: 'গ্রুপ অটো কুলডাউন (নিউরন পেসিং)',
+      labelEn: 'Group Auto Cooldown',
+      category: 'group',
+      enabled: cfg.groupCooldownAuto !== false,
+      valueDisplay: cfg.groupCooldownAuto !== false ? 'ON (Auto 1s–120s)' : `OFF (Fixed ${Math.round(groupCooldownMs / 1000)}s)`,
+      latencyImpactSec: 0,
+      recommendedState: 'on',
+      recommendationNoteBn: 'গ্রুপে স্বাভাবিক ছন্দে অংশ নিতে ON রাখুন।',
+    },
+    {
+      key: 'botGuardEnabled',
+      labelBn: 'বট গার্ড (অ্যান্টি-লিংক ও মডারেশন ইঞ্জিন)',
+      labelEn: 'Bot Guard Engine',
+      category: 'core',
+      enabled: cfg.botGuardEnabled !== false,
+      valueDisplay: cfg.botGuardEnabled !== false ? 'ON' : 'OFF',
+      latencyImpactSec: 0,
+      recommendedState: 'on',
+      recommendationNoteBn: 'অ্যান্টি-লিংক ও গ্রুপ নিরাপত্তা চালু রাখতে ON রাখুন।',
+    },
+    {
+      key: 'botModerationReplyEnabled',
+      labelBn: 'বট মডারেশন রিপ্লাই',
+      labelEn: 'Bot Moderation Replies',
+      category: 'group',
+      enabled: cfg.botModerationReplyEnabled !== false,
+      valueDisplay: cfg.botModerationReplyEnabled !== false ? 'ON' : 'OFF',
+      latencyImpactSec: 0,
+      recommendedState: 'depends',
+      recommendationNoteBn: 'শুধু লিংক ডিলিট করতে চাইলে ওয়ার্নিং মেসেজ OFF রাখতে পারেন।',
+    },
+    {
+      key: 'botStaticFallbackEnabled',
+      labelBn: 'বট স্ট্যাটিক অফলাইন ফলব্যাক',
+      labelEn: 'Bot Static Fallback',
+      category: 'core',
+      enabled: cfg.botStaticFallbackEnabled !== false,
+      valueDisplay: cfg.botStaticFallbackEnabled !== false ? 'ON' : 'OFF',
+      latencyImpactSec: 0,
+      recommendedState: 'depends',
+      recommendationNoteBn: 'AI বন্ধ থাকলে ফিক্সড মেসেজ না চাইলে OFF রাখুন।',
+    },
+    {
+      key: 'callAutoReplyEnabled',
+      labelBn: 'কল অটো-রিপ্লাই',
+      labelEn: 'Call Auto-Reply',
+      category: 'core',
+      enabled: cfg.callAutoReplyEnabled !== false,
+      valueDisplay: cfg.callAutoReplyEnabled !== false ? 'ON' : 'OFF',
+      latencyImpactSec: 0,
+      recommendedState: 'depends',
+      recommendationNoteBn: 'মিসড/ইনকামিং কলে অটো মেসেজ পাঠাতে ON রাখুন।',
+    },
+    {
+      key: 'styleLearningEnabled',
+      labelBn: 'স্টাইল লার্নিং (অ্যাডাপটিভ নিউরন)',
+      labelEn: 'Style Learning',
+      category: 'core',
+      enabled: cfg.styleLearningEnabled !== false,
+      valueDisplay: cfg.styleLearningEnabled !== false ? 'ON' : 'OFF',
+      latencyImpactSec: 0,
+      recommendedState: 'on',
+      recommendationNoteBn: 'আপনার নিজস্ব কথা বলার ধরন শিখতে ON রাখুন।',
+    },
+    {
+      key: 'cognitiveReflectionEnabled',
+      labelBn: 'কগনিটিভ মেমোরি রিফ্লেকশন',
+      labelEn: 'Cognitive Reflection',
+      category: 'core',
+      enabled: cfg.cognitiveReflectionEnabled !== false,
+      valueDisplay: cfg.cognitiveReflectionEnabled !== false ? 'ON' : 'OFF',
+      latencyImpactSec: 0,
+      recommendedState: 'on',
+      recommendationNoteBn: 'টাকা, প্রতিশ্রুতি ও ঘটনা মনে রাখতে ON রাখুন।',
+    },
+    {
+      key: 'selfPingEnabled',
+      labelBn: '২৪/৭ সেলফ-পিং কিপ-অ্যালাইভ',
+      labelEn: 'Self-Ping Keep-Alive',
+      category: 'core',
+      enabled: cfg.selfPingEnabled !== false,
+      valueDisplay: cfg.selfPingEnabled !== false
+        ? `ON (${Number((Number(cfg.selfPingIntervalMs || 150000) / 60000).toFixed(1))}m)`
+        : 'OFF',
+      latencyImpactSec: 0,
+      recommendedState: 'on',
+      recommendationNoteBn: 'Render সার্ভার ঘুম থেকে জাগিয়ে রাখতে ON রাখুন।',
+    },
   ];
 
   const onList = items.filter((i) => i.enabled).map((i) => `${i.labelBn} (${i.valueDisplay})`);
@@ -527,6 +648,89 @@ export function buildPatchFromInput(
     patch.groupAiGroups = updated;
     patch.groupAiEnabled = input.allGroupsAi;
     changedLabels.push(`All Groups AI -> ${input.allGroupsAi ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.dmCooldownAuto === 'boolean') {
+    patch.dmCooldownAuto = input.dmCooldownAuto;
+    changedLabels.push(`DM Auto Cooldown (Neuron) -> ${input.dmCooldownAuto ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.groupCooldownAuto === 'boolean') {
+    patch.groupCooldownAuto = input.groupCooldownAuto;
+    changedLabels.push(`Group Auto Cooldown (Neuron) -> ${input.groupCooldownAuto ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.replyDelayMs === 'number' && Number.isFinite(input.replyDelayMs)) {
+    const val = Math.max(0, Math.min(120_000, Math.round(input.replyDelayMs)));
+    patch.replyDelayMs = val;
+    changedLabels.push(`Reply Delay -> ${Math.round(val / 1000)}s`);
+  }
+  if (typeof input.dmReactionEnabled === 'boolean') {
+    patch.dmReactionEnabled = input.dmReactionEnabled;
+    changedLabels.push(`DM Reactions -> ${input.dmReactionEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.humanAutoPacingEnabled === 'boolean') {
+    patch.humanAutoPacingEnabled = input.humanAutoPacingEnabled;
+    changedLabels.push(`Human Auto Pacing -> ${input.humanAutoPacingEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.burstDebounceEnabled === 'boolean') {
+    patch.burstDebounceEnabled = input.burstDebounceEnabled;
+    changedLabels.push(`Burst Debounce -> ${input.burstDebounceEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.styleLearningEnabled === 'boolean') {
+    patch.styleLearningEnabled = input.styleLearningEnabled;
+    changedLabels.push(`Style Learning -> ${input.styleLearningEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.smartEscalationEnabled === 'boolean') {
+    patch.smartEscalationEnabled = input.smartEscalationEnabled;
+    changedLabels.push(`Smart Escalation -> ${input.smartEscalationEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.conditionalVisionEnabled === 'boolean') {
+    patch.conditionalVisionEnabled = input.conditionalVisionEnabled;
+    changedLabels.push(`Conditional Vision -> ${input.conditionalVisionEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.cognitiveReflectionEnabled === 'boolean') {
+    patch.cognitiveReflectionEnabled = input.cognitiveReflectionEnabled;
+    changedLabels.push(`Cognitive Reflection -> ${input.cognitiveReflectionEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.botGuardEnabled === 'boolean') {
+    patch.botGuardEnabled = input.botGuardEnabled;
+    changedLabels.push(`Bot Guard -> ${input.botGuardEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.botModerationReplyEnabled === 'boolean') {
+    patch.botModerationReplyEnabled = input.botModerationReplyEnabled;
+    changedLabels.push(`Bot Moderation Reply -> ${input.botModerationReplyEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.botStaticFallbackEnabled === 'boolean') {
+    patch.botStaticFallbackEnabled = input.botStaticFallbackEnabled;
+    changedLabels.push(`Bot Static Fallback -> ${input.botStaticFallbackEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.callAutoReplyEnabled === 'boolean') {
+    patch.callAutoReplyEnabled = input.callAutoReplyEnabled;
+    changedLabels.push(`Call Auto-Reply -> ${input.callAutoReplyEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.selfPingEnabled === 'boolean') {
+    patch.selfPingEnabled = input.selfPingEnabled;
+    changedLabels.push(`Self-Ping Keep-Alive -> ${input.selfPingEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.selfPingIntervalMs === 'number' && Number.isFinite(input.selfPingIntervalMs)) {
+    const val = Math.max(60_000, Math.min(600_000, Math.round(input.selfPingIntervalMs)));
+    patch.selfPingIntervalMs = val;
+    changedLabels.push(`Self-Ping Interval -> ${Number((val / 60000).toFixed(1))}m`);
+  }
+  if (typeof input.selfPingCustomUrl === 'string') {
+    patch.selfPingCustomUrl = input.selfPingCustomUrl.trim();
+    changedLabels.push(`Self-Ping Custom URL -> ${patch.selfPingCustomUrl || '(auto)'}`);
+  }
+  if (typeof input.agentModeEnabled === 'boolean') {
+    patch.agentModeEnabled = input.agentModeEnabled;
+    changedLabels.push(`Agent Mode -> ${input.agentModeEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.agentMaxSteps === 'number' && Number.isFinite(input.agentMaxSteps)) {
+    const val = Math.max(2, Math.min(6, Math.round(input.agentMaxSteps)));
+    patch.agentMaxSteps = val;
+    changedLabels.push(`Agent Max Steps -> ${val}`);
+  }
+  if (typeof input.agentRequireApproval === 'boolean') {
+    patch.agentRequireApproval = input.agentRequireApproval;
+    changedLabels.push(`Agent Approval Gate -> ${input.agentRequireApproval ? 'ON' : 'OFF'}`);
   }
 
   for (const textKey of [
