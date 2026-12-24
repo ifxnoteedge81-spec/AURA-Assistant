@@ -1727,6 +1727,8 @@ export async function generateGroupCloneAction(params: {
       modelName: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite',
       channel: 'primary' | 'lite'
     ) => {
+      const perCallMs = modelName === 'gemini-4-hydrogen' ? 10_000 : 8_500;
+      const maxTotalMs = modelName === 'gemini-4-hydrogen' ? 15_000 : 13_000;
       const exec = async (client: GoogleGenAI) =>
         withTimeout(
           client.models.generateContent({
@@ -1741,12 +1743,12 @@ export async function generateGroupCloneAction(params: {
               responseSchema,
             },
           }),
-          5_500,
+          perCallMs,
           `Group Clone ${modelName} call`
         );
 
       return keyPool && keyPool.hasKeys()
-        ? await keyPool.executeWithRotation(exec, onKeyRotate, { maxTotalMs: 8_000, channel })
+        ? await keyPool.executeWithRotation(exec, onKeyRotate, { maxTotalMs, channel })
         : { value: await exec(ai!), keySlot: 1 };
     };
 
@@ -1815,13 +1817,15 @@ export async function generateGroupCloneAction(params: {
         systemInstruction,
         promptContent,
       });
-      rawOutputText = detailed.content;
-      providerUsed = 'openrouter';
-      if (detailed.usage) {
-        tokenUsage = {
-          ...detailed.usage,
-          model: detailed.modelUsed,
-        };
+      if (detailed.content?.trim()) {
+        rawOutputText = detailed.content;
+        providerUsed = 'openrouter';
+        if (detailed.usage) {
+          tokenUsage = {
+            ...detailed.usage,
+            model: detailed.modelUsed,
+          };
+        }
       }
     } catch {
       rawOutputText = '';
@@ -1848,13 +1852,17 @@ export async function generateGroupCloneAction(params: {
     }
   }
 
+  if (!rawOutputText.trim()) {
+    providerUsed = 'offline_emotion';
+  }
+
   let parsed: Partial<GroupCloneResult> = {};
   try {
     parsed = JSON.parse(extractJsonObject(rawOutputText || '{}')) as Partial<GroupCloneResult>;
   } catch {
     const cleanRaw = (rawOutputText || '').trim();
     if (
-      (providerUsed === 'openrouter' || providerUsed === 'groq' || providerUsed === 'huggingface') &&
+      (providerUsed === 'openrouter' || providerUsed === 'groq' || providerUsed === 'huggingface' || providerUsed === 'gemini') &&
       cleanRaw &&
       !cleanRaw.startsWith('{')
     ) {
@@ -1876,16 +1884,22 @@ export async function generateGroupCloneAction(params: {
     rawAction === 'reply_and_react' ||
     rawAction === 'silent'
       ? (rawAction as GroupDecisionAction)
-      : 'silent';
+      : parsed.replyText && parsed.replyText.trim()
+        ? 'reply'
+        : 'silent';
 
   let replyText = (parsed.replyText || '').trim();
   let reactionEmoji = reactionEnabled ? sanitizeReactionEmoji(parsed.reactionEmoji) : '';
   const shouldQuote = Boolean(parsed.shouldQuote) || isDirectlyAddressed;
   const detectedDistrict = parsed.detectedDistrict?.trim() || memory?.detectedDistrict || 'Standard';
-  const reason = (parsed.reason || '').trim() || 'Smart group decision';
+  const reason =
+    (parsed.reason || '').trim() ||
+    (providerUsed === 'offline_emotion'
+      ? 'All AI providers unavailable or timed out'
+      : 'Smart group decision');
 
   // Enforce guards:
-  if ((isDirectlyAddressed || (isTargetedSpeaker && canTextReply)) && action === 'silent') {
+  if ((isDirectlyAddressed || (isTargetedSpeaker && canTextReply) || (mode === 'active_chat' && canTextReply && !isFillerOrEmojiOnly)) && action === 'silent') {
     action = 'reply';
   }
   if (!canTextReply && !isDirectlyAddressed && (action === 'reply' || action === 'reply_and_react')) {

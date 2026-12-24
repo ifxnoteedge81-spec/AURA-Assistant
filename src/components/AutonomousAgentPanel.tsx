@@ -4,6 +4,7 @@ import {
   Bot,
   CalendarClock,
   CheckCircle2,
+  Copy,
   Cpu,
   Database,
   Play,
@@ -24,6 +25,7 @@ import type {
   AgentScheduleItem,
   FirestoreAdminDiagnostics,
   MobileOffloadStatusSnapshot,
+  SelfPingStatusSnapshot,
   WatchdogStatusSnapshot,
 } from '../types';
 
@@ -61,8 +63,13 @@ export const AutonomousAgentPanel: React.FC<AutonomousAgentPanelProps> = ({
   const [offloadStatus, setOffloadStatus] = useState<MobileOffloadStatusSnapshot | null>(null);
   const [healthInfo, setHealthInfo] = useState<{
     memoryMb?: number;
-    selfPing?: { enabled: boolean; intervalMs: number; targetUrl: string; lastPingAt: string | null; lastPingOk: boolean | null };
+    selfPing?: SelfPingStatusSnapshot;
   } | null>(null);
+  const [pingingNow, setPingingNow] = useState(false);
+  const [savingKeepAlive, setSavingKeepAlive] = useState(false);
+  const [keepAliveUrlDraft, setKeepAliveUrlDraft] = useState('');
+  const [keepAliveUrlEdited, setKeepAliveUrlEdited] = useState(false);
+  const [copiedPingUrl, setCopiedPingUrl] = useState(false);
 
   // Schedule form state
   const [schedTitle, setSchedTitle] = useState('');
@@ -92,12 +99,16 @@ export const AutonomousAgentPanel: React.FC<AutonomousAgentPanelProps> = ({
         setOffloadStatus(await offloadRes.json());
       }
       if (healthRes.ok) {
-        setHealthInfo(await healthRes.json());
+        const h = await healthRes.json();
+        setHealthInfo(h);
+        if (!keepAliveUrlEdited && h?.selfPing) {
+          setKeepAliveUrlDraft(h.selfPing.customUrl || h.selfPing.learnedPublicBaseUrl || '');
+        }
       }
     } catch {
       // keep existing UI state on transient poll failure
     }
-  }, []);
+  }, [keepAliveUrlEdited]);
 
   useEffect(() => {
     void loadState();
@@ -153,6 +164,55 @@ export const AutonomousAgentPanel: React.FC<AutonomousAgentPanelProps> = ({
       }
     } finally {
       setHealingNow(false);
+    }
+  }
+
+  async function handlePingNow() {
+    setPingingNow(true);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/keepalive/ping-now', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.snapshot) {
+        setHealthInfo((prev) => ({ ...(prev || {}), selfPing: data.snapshot }));
+        setNotice(
+          data.ok
+            ? `Self-Ping OK: HTTP ${data.result?.status || 200} (${data.result?.latencyMs || 0}ms) -> ${data.result?.targetUrl}`
+            : `Self-Ping failed: ${data.result?.error || 'Check public URL'}`
+        );
+      } else {
+        setNotice(data.error || 'Self-Ping request failed.');
+      }
+    } finally {
+      setPingingNow(false);
+    }
+  }
+
+  async function handleSaveKeepAliveConfig(patch: {
+    enabled?: boolean;
+    intervalMs?: number;
+    customUrl?: string;
+  }) {
+    setSavingKeepAlive(true);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/keepalive/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice(data.error || 'Could not update Self-Ping Engine settings.');
+        return;
+      }
+      if (data.snapshot) {
+        setHealthInfo((prev) => ({ ...(prev || {}), selfPing: data.snapshot }));
+        setKeepAliveUrlEdited(false);
+      }
+      setNotice('Self-Ping Keep-Alive Engine updated & saved.');
+    } finally {
+      setSavingKeepAlive(false);
     }
   }
 
@@ -236,21 +296,48 @@ export const AutonomousAgentPanel: React.FC<AutonomousAgentPanelProps> = ({
       {/* Top Row: 24/7 Self-Ping + 5m Self-Healing Watchdog + Firestore Project Check */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 flex items-center gap-1.5">
               <Activity className="w-3.5 h-3.5 text-emerald-600" />
-              24/7 Forever Self-Ping
+              Self-Ping Engine
             </span>
-            <span className="text-xs font-semibold text-emerald-700">
-              {healthInfo?.selfPing?.enabled ? 'ACTIVE' : 'PAUSED'}
-            </span>
+            <button
+              type="button"
+              onClick={() => void handlePingNow()}
+              disabled={pingingNow}
+              className="text-xs font-medium px-2.5 py-1 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+            >
+              {pingingNow ? 'Pinging...' : 'Ping Now'}
+            </button>
           </div>
           <div className="text-sm font-medium text-slate-900 truncate" title={healthInfo?.selfPing?.targetUrl || ''}>
-            {healthInfo?.selfPing?.targetUrl || '/health'}
+            {healthInfo?.selfPing?.targetUrl || '/ping'}
           </div>
-          <div className="text-xs text-slate-500">
-            Every {Math.round((healthInfo?.selfPing?.intervalMs || 240000) / 60000)}m · RAM:{' '}
-            <span className="font-mono font-semibold text-slate-800">{healthInfo?.memoryMb ?? '—'} MB</span> / 512 MB
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+            <span
+              className={`font-semibold ${
+                !healthInfo?.selfPing?.enabled
+                  ? 'text-slate-500'
+                  : healthInfo.selfPing.isExternalTarget
+                    ? 'text-emerald-700'
+                    : 'text-amber-700'
+              }`}
+            >
+              {!healthInfo?.selfPing?.enabled
+                ? 'PAUSED'
+                : healthInfo.selfPing.isExternalTarget
+                  ? 'ACTIVE (External)'
+                  : 'LOOPBACK ONLY'}
+            </span>
+            <span>·</span>
+            <span>
+              Every{' '}
+              {Number(((healthInfo?.selfPing?.intervalMs || 150000) / 60000).toFixed(1))}m
+            </span>
+            <span>·</span>
+            <span>
+              RAM: <span className="font-mono font-semibold text-slate-800">{healthInfo?.memoryMb ?? '—'} MB</span>
+            </span>
           </div>
         </div>
 
@@ -306,6 +393,129 @@ export const AutonomousAgentPanel: React.FC<AutonomousAgentPanelProps> = ({
                 ? `Service Account verified (${firestoreDiag.mode}).`
                 : 'Add FIREBASE_SERVICE_ACCOUNT_JSON in Hugging Face / Cloud Secrets for background Admin sync.'}
           </div>
+        </div>
+      </div>
+
+      {/* Dedicated 24/7 Self-Ping Keep-Alive Engine Control Panel */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+              <Activity className="w-4 h-4 text-emerald-600" />
+              24/7 Server Keep-Alive &amp; Self-Ping Engine
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              সার্ভার সক্রিয় রাখতে প্রতি{' '}
+              {Number(((healthInfo?.selfPing?.intervalMs || 150000) / 60000).toFixed(1))} মিনিটে পাবলিক{' '}
+              <span className="font-mono">/ping</span> এন্ডপয়েন্টে অটো হিট পাঠায় এবং ক্লাউডে হোস্ট URL সেভ রাখে।
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={String(healthInfo?.selfPing?.intervalMs || 150000)}
+              disabled={savingKeepAlive}
+              onChange={(e) => void handleSaveKeepAliveConfig({ intervalMs: Number(e.target.value) })}
+              className="px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-800"
+            >
+              <option value="60000">Every 1m (Aggressive)</option>
+              <option value="120000">Every 2m</option>
+              <option value="150000">Every 2.5m (Recommended)</option>
+              <option value="180000">Every 3m</option>
+              <option value="240000">Every 4m</option>
+              <option value="300000">Every 5m</option>
+            </select>
+
+            <button
+              type="button"
+              disabled={savingKeepAlive || healthInfo?.selfPing?.envDisabled}
+              onClick={() =>
+                void handleSaveKeepAliveConfig({ enabled: !(healthInfo?.selfPing?.enabled !== false) })
+              }
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg border cursor-pointer disabled:opacity-50 ${
+                healthInfo?.selfPing?.enabled !== false
+                  ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {healthInfo?.selfPing?.enabled !== false ? 'Self-Ping: ON' : 'Self-Ping: OFF'}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
+          <div className="lg:col-span-7 flex flex-col sm:flex-row gap-2">
+            <input
+              type="url"
+              value={keepAliveUrlDraft}
+              onChange={(e) => {
+                setKeepAliveUrlDraft(e.target.value);
+                setKeepAliveUrlEdited(true);
+              }}
+              placeholder="https://a-assistant-8y1z.onrender.com (Auto-detected if blank)"
+              className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400"
+            />
+            <button
+              type="button"
+              disabled={savingKeepAlive}
+              onClick={() => void handleSaveKeepAliveConfig({ customUrl: keepAliveUrlDraft })}
+              className="px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              {savingKeepAlive ? 'Saving...' : 'Save Target URL'}
+            </button>
+          </div>
+
+          <div className="lg:col-span-5 flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+            <div className="font-mono text-slate-700 tabular-nums">
+              OK: <strong className="text-emerald-700">{healthInfo?.selfPing?.successCount ?? 0}</strong> /{' '}
+              {healthInfo?.selfPing?.totalPings ?? 0}
+              {healthInfo?.selfPing?.lastLatencyMs ? ` · ${healthInfo.selfPing.lastLatencyMs}ms` : ''}
+            </div>
+            <div className="flex items-center gap-1" title="Recent 12 pings">
+              {(healthInfo?.selfPing?.recentHistory || []).slice(0, 12).map((h, i) => (
+                <span
+                  key={`${h.at}_${i}`}
+                  title={`${h.ok ? 'OK' : 'FAIL'} · ${h.latencyMs}ms · ${h.at}`}
+                  className={`inline-block w-2 h-2 rounded-full ${h.ok ? 'bg-emerald-500' : 'bg-red-500'}`}
+                />
+              ))}
+              {(!healthInfo?.selfPing?.recentHistory || healthInfo.selfPing.recentHistory.length === 0) && (
+                <span className="text-[11px] text-slate-400">Warming up...</span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs text-slate-600">
+          <div>
+            {!healthInfo?.selfPing?.isExternalTarget ? (
+              <span className="text-amber-700 font-medium">
+                Loopback-only mode চলছে—Render-এ জাগিয়ে রাখতে উপরে আপনার লাইভ{' '}
+                <span className="font-mono">https://...onrender.com</span> লিংক দিন অথবা বাইরে থেকে নিচের{' '}
+                <span className="font-mono">/ping</span> URL ব্যবহার করুন।
+              </span>
+            ) : (
+              <span>
+                Render Free প্ল্যানে সার্ভার পুরোপুরি ঘুমিয়ে গেলে বাইরে থেকে জাগানোর জন্য ফ্রি UptimeRobot / cron-job.org-এ ৫ মিনিট পরপর এই লিংকটি দিন:
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const pingUrl =
+                healthInfo?.selfPing?.isExternalTarget && healthInfo.selfPing.targetUrl
+                  ? healthInfo.selfPing.targetUrl
+                  : `${window.location.origin}/ping`;
+              void navigator.clipboard?.writeText(pingUrl);
+              setCopiedPingUrl(true);
+              setTimeout(() => setCopiedPingUrl(false), 2000);
+            }}
+            className="px-2.5 py-1 text-[11px] font-mono bg-white border border-slate-200 rounded-md hover:bg-slate-50 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Copy className="w-3 h-3 text-slate-500" />
+            {copiedPingUrl ? 'Copied /ping URL!' : 'Copy /ping URL'}
+          </button>
         </div>
       </div>
 

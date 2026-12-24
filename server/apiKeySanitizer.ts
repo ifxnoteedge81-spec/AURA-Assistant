@@ -35,6 +35,14 @@ export function sanitizeApiKey(raw: string | undefined | null): SanitizedKeyResu
   // Detect masked key strings copied from UIs (e.g. "gsk_abc…xyz" or "gsk_abc...xyz")
   const hasMaskedEllipsis = working.includes('…') || /\.{3,}/.test(working);
 
+  // Strip accidental "ENV_NAME=" prefix if user pasted a full .env line into Render Value box
+  working = working
+    .replace(
+      /^(?:GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|HUGGINGFACE_API_KEY|OPENROUTER_API_KEY|GEMINI_API_KEY)(?:_\d+)?\s*=\s*/i,
+      ''
+    )
+    .trim();
+
   // Strip wrapping ASCII/smart quotes
   working = working.replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '').trim();
   // Strip accidental "Bearer " prefix

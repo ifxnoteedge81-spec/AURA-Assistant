@@ -48,6 +48,7 @@ export interface KnownGroupItem {
   participantCount: number;
   antilinkEnabled: boolean;
   groupAiEnabled: boolean;
+  takeoverRemainingMs?: number;
   members?: KnownGroupMemberItem[];
 }
 
@@ -142,6 +143,9 @@ export interface BotConfig {
   fastReplyMode?: boolean;
   telegramInlineInstantMode?: boolean;
   telegramAntilinkDefault?: boolean;
+  selfPingEnabled?: boolean;
+  selfPingIntervalMs?: number;
+  selfPingCustomUrl?: string;
   replyDelayMs?: number;
   dmReactionEnabled?: boolean;
   humanAutoPacingEnabled?: boolean;
@@ -155,6 +159,44 @@ export interface BotConfig {
   botStaticFallbackEnabled?: boolean;
   callAutoReplyEnabled?: boolean;
   configUpdatedAt?: string;
+}
+
+export interface SelfPingHistoryItem {
+  at: string;
+  ok: boolean;
+  status: number | null;
+  latencyMs: number;
+  targetUrl: string;
+  error?: string;
+}
+
+export interface SelfPingStatusSnapshot {
+  enabled: boolean;
+  envDisabled: boolean;
+  running: boolean;
+  intervalMs: number;
+  targetUrl: string;
+  targetSource:
+    | 'dashboard_custom'
+    | 'env_self_ping_url'
+    | 'env_render_external_url'
+    | 'env_space_host'
+    | 'env_app_url'
+    | 'learned_public_host'
+    | 'loopback_fallback';
+  isExternalTarget: boolean;
+  learnedPublicBaseUrl: string;
+  customUrl: string;
+  totalPings: number;
+  successCount: number;
+  failCount: number;
+  consecutiveFailures: number;
+  lastPingAt: string | null;
+  lastPingOk: boolean | null;
+  lastHttpStatus: number | null;
+  lastLatencyMs: number | null;
+  lastError: string | null;
+  recentHistory: SelfPingHistoryItem[];
 }
 
 export interface MediaStoryFeedItem {
@@ -914,6 +956,9 @@ export interface SystemEnvStatusResponse {
     memoryMb: number;
     uptimeSec: number;
     selfPingEnabled: boolean;
+    selfPingIntervalMs?: number;
+    selfPingTargetUrl?: string;
+    selfPingIsExternal?: boolean;
     ownerEmail: string;
     telegramBotConfigured?: boolean;
   };

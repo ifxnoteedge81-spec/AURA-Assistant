@@ -118,6 +118,12 @@ import {
   repairCorruptJsonFiles,
 } from './server/selfHealingWatchdog.ts';
 import {
+  SelfPingEngine,
+  clampSelfPingIntervalMs,
+  normalizeKeepAliveBaseUrl,
+  type SelfPingStatusSnapshot,
+} from './server/selfPingEngine.ts';
+import {
   getPostgresStatus,
   isPostgresConfigured,
   pgBulkInsertDictionaryEntries,
@@ -290,6 +296,9 @@ interface BotConfig {
   fastReplyMode?: boolean;
   telegramInlineInstantMode?: boolean;
   telegramAntilinkDefault?: boolean;
+  selfPingEnabled?: boolean;
+  selfPingIntervalMs?: number;
+  selfPingCustomUrl?: string;
   configUpdatedAt: string;
 }
 
@@ -537,6 +546,9 @@ function defaultConfig(): BotConfig {
     fastReplyMode: true,
     telegramInlineInstantMode: true,
     telegramAntilinkDefault: false,
+    selfPingEnabled: true,
+    selfPingIntervalMs: 150_000,
+    selfPingCustomUrl: '',
     configUpdatedAt: '',
   };
 }
@@ -850,6 +862,12 @@ function normalizeConfig(raw: Partial<BotConfig>): BotConfig {
       typeof raw.telegramAntilinkDefault === 'boolean'
         ? raw.telegramAntilinkDefault
         : base.telegramAntilinkDefault,
+    selfPingEnabled: typeof raw.selfPingEnabled === 'boolean' ? raw.selfPingEnabled : base.selfPingEnabled,
+    selfPingIntervalMs: clampSelfPingIntervalMs(
+      typeof raw.selfPingIntervalMs === 'number' ? raw.selfPingIntervalMs : base.selfPingIntervalMs
+    ),
+    selfPingCustomUrl:
+      typeof raw.selfPingCustomUrl === 'string' ? normalizeKeepAliveBaseUrl(raw.selfPingCustomUrl) : base.selfPingCustomUrl,
     configUpdatedAt: typeof raw.configUpdatedAt === 'string' ? raw.configUpdatedAt : base.configUpdatedAt,
   };
 }
@@ -887,12 +905,29 @@ let outreachController: WebOutreachController | null = null;
 const mobileOffloadQueue = new MobileOffloadQueueManager();
 let autonomousAgentEngine: AutonomousAgentEngine | null = null;
 let selfHealingWatchdog: SelfHealingWatchdog | null = null;
-let getRuntimeSelfPingSnapshot: () => {
-  enabled: boolean;
-  targetUrl: string;
-  lastPingAt: string | null;
-  lastPingOk: boolean | null;
-} = () => ({ enabled: true, targetUrl: '', lastPingAt: null, lastPingOk: null });
+let selfPingEngine: SelfPingEngine | null = null;
+let cloudLearnedPublicBaseUrl = '';
+let getRuntimeSelfPingSnapshot: () => SelfPingStatusSnapshot = () => ({
+  enabled: true,
+  envDisabled: process.env.ENABLE_SELF_PING === 'false',
+  running: false,
+  intervalMs: 150_000,
+  targetUrl: '',
+  targetSource: 'loopback_fallback',
+  isExternalTarget: false,
+  learnedPublicBaseUrl: '',
+  customUrl: '',
+  totalPings: 0,
+  successCount: 0,
+  failCount: 0,
+  consecutiveFailures: 0,
+  lastPingAt: null,
+  lastPingOk: null,
+  lastHttpStatus: null,
+  lastLatencyMs: null,
+  lastError: null,
+  recentHistory: [],
+});
 const processedSelfMsgIds = new Map<string, number>();
 const recentSelfBotTextCache = new Map<string, number>();
 const recentDirectCommands: DirectCommandLogItem[] = [];
@@ -1876,9 +1911,25 @@ const autoChatDynamicCooldownMs = new Map<string, { ms: number; updatedAt: numbe
 const storyReplyCooldowns = new Map<string, number>();
 const processedStoryIds = new Set<string>();
 const ownerTakeoverUntil = new Map<string, number>();
+const groupDiagnosticNoticeAt = new Map<string, number>();
 const botSentMessageIds = new Set<string>();
 const summaryRefreshInFlight = new Set<string>();
 const lastSummaryRefreshAt = new Map<string, number>();
+
+function pushThrottledGroupDiag(
+  key: string,
+  intervalMs: number,
+  actor: string,
+  summary: string,
+  outcome: 'info' | 'blocked' = 'info'
+) {
+  const now = Date.now();
+  const prev = groupDiagnosticNoticeAt.get(key) || 0;
+  if (now - prev >= intervalMs) {
+    groupDiagnosticNoticeAt.set(key, now);
+    pushLog('autoreply', actor, summary, outcome);
+  }
+}
 
 function recordMediaStoryFeedItem(entry: Omit<MediaStoryFeedItem, 'id' | 'timestamp' | 'tokensUsedForRead'>) {
   const item: MediaStoryFeedItem = {
@@ -4025,7 +4076,9 @@ async function runGroupCloneTurn(params: {
     pushLog('autoreply', params.groupName, `Group clone fallback: ${(err as Error).message}`, 'error');
     result = await generateGroupCloneAction({
       keyPool: null,
+      groqReader: null,
       openRouterReader: null,
+      huggingFaceReader: null,
       settings: botConfig,
       memory,
       archivedMatches,
@@ -4656,11 +4709,20 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         );
       }
       if (botConfig.takeoverPauseMs > 0) {
-        ownerTakeoverUntil.set(remoteJid, Date.now() + botConfig.takeoverPauseMs);
+        // In private DMs, respect the full takeoverPauseMs (e.g. 30m).
+        // In Groups, pause briefly (max 45s) so casual owner chatter does not freeze Group AI Clone for 30 minutes!
+        const effectivePauseMs = isGroup
+          ? Math.min(botConfig.takeoverPauseMs, 45_000)
+          : botConfig.takeoverPauseMs;
+        ownerTakeoverUntil.set(remoteJid, Date.now() + effectivePauseMs);
+        const pauseLabel =
+          effectivePauseMs >= 60_000
+            ? `${Math.round(effectivePauseMs / 60_000)}m`
+            : `${Math.round(effectivePauseMs / 1000)}s`;
         pushLog(
           'autoreply',
           chatDisplayName || extractDigits(remoteJid) || remoteJid,
-          `Owner typed manually${isGroup ? ' in group' : ''}; AI paused for ${Math.round(botConfig.takeoverPauseMs / 60000)}m.`,
+          `Owner typed manually${isGroup ? ' in group' : ''}; AI paused for ${pauseLabel}${isGroup ? ' (.pause for full, .resume to clear)' : ''}.`,
           'info'
         );
       }
@@ -5008,8 +5070,10 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       if (sub === 'on') {
         botConfig.groupAiEnabled = true;
         botConfig.groupAiGroups[remoteJid] = true;
+        ownerTakeoverUntil.delete(remoteJid);
+        autoReplyCooldowns.delete(remoteJid);
         persistConfig();
-        pushLog('autoreply', metadata.subject || remoteJid, 'Enabled .groupai on', 'success');
+        pushLog('autoreply', metadata.subject || remoteJid, 'Enabled .groupai on (takeover/cooldown cleared)', 'success');
         await sendTrackedMessage(
           sock,
           remoteJid,
@@ -5058,6 +5122,25 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         },
         { quoted: msg }
       );
+      return;
+    }
+
+    if (command === 'resume' || command === 'pause') {
+      if (!isOwnerOrSelf(msg, sock)) {
+        await sendTrackedMessage(sock, remoteJid, { text: '⛔ Only the owner can pause or resume AI.' }, { quoted: msg });
+        return;
+      }
+      if (command === 'resume') {
+        ownerTakeoverUntil.delete(remoteJid);
+        autoReplyCooldowns.delete(remoteJid);
+        pushLog('autoreply', extractDigits(remoteJid) || remoteJid, 'Owner resumed AI via .resume command.', 'success');
+        await sendTrackedMessage(sock, remoteJid, { text: '▶️ *AI Clone resumed* immediately for this chat!' }, { quoted: msg });
+      } else {
+        const pauseMs = Math.max(60_000, botConfig.takeoverPauseMs || 30 * 60 * 1000);
+        ownerTakeoverUntil.set(remoteJid, Date.now() + pauseMs);
+        pushLog('autoreply', extractDigits(remoteJid) || remoteJid, `Owner manually paused AI via .pause (${Math.round(pauseMs / 60000)}m).`, 'info');
+        await sendTrackedMessage(sock, remoteJid, { text: `⏸️ *AI Clone paused* for ${Math.round(pauseMs / 60000)} minutes here. Send *${PREFIX}resume* anytime.` }, { quoted: msg });
+      }
       return;
     }
 
@@ -5277,6 +5360,18 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       unwrappedMsg?.reactionMessage
   );
 
+  if (isGroup && !msg.key.fromMe && botConfig.groupAiEnabled && botConfig.groupAiGroups[remoteJid] !== true) {
+    if (text || (hasNonTextMedia && botConfig.mediaIntelligenceEnabled)) {
+      pushThrottledGroupDiag(
+        `grp_not_enabled:${remoteJid}`,
+        180_000,
+        extractDigits(remoteJid) || remoteJid,
+        'Group AI Master is ON, but this group is not turned ON yet. Click "Turn ON" in Dashboard -> Rules or send .groupai on in this group.',
+        'info'
+      );
+    }
+  }
+
   if (isGroup && botConfig.groupAiEnabled && botConfig.groupAiGroups[remoteJid] === true) {
     if (msg.key.fromMe) return;
     if (!text && (!hasNonTextMedia || !botConfig.mediaIntelligenceEnabled)) return;
@@ -5362,6 +5457,14 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
 
       const pausedUntil = ownerTakeoverUntil.get(remoteJid) || 0;
       if (Date.now() < pausedUntil) {
+        const remainingSec = Math.max(1, Math.ceil((pausedUntil - Date.now()) / 1000));
+        pushThrottledGroupDiag(
+          `grp_takeover:${remoteJid}`,
+          45_000,
+          groupName,
+          `Group AI paused for ${remainingSec}s after owner typed manually (send .resume or click Resume in Dashboard).`,
+          'info'
+        );
         if (mediaInsight?.isMedia) {
           tokenTelemetry.recordZeroTokenMediaRead({
             kind: mediaInsight.kind,
@@ -5381,6 +5484,16 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           observeOnly: true,
         });
         return;
+      }
+
+      if (!botConfig.aiAssistantEnabled && botConfig.botStaticFallbackEnabled === false) {
+        pushThrottledGroupDiag(
+          `grp_ai_off:${remoteJid}`,
+          120_000,
+          groupName,
+          'Group AI skipped sending: AI Assistant Engine is OFF and Offline Bot Reply is OFF.',
+          'blocked'
+        );
       }
 
       const daily = getDailyReplyStats();
@@ -5588,7 +5701,16 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         conversationDepthGuidance: grpPacing.promptGuidance,
       });
 
-      if (Date.now() < (ownerTakeoverUntil.get(remoteJid) || 0)) return;
+      if (Date.now() < (ownerTakeoverUntil.get(remoteJid) || 0)) {
+        pushThrottledGroupDiag(
+          `grp_takeover_mid:${remoteJid}`,
+          45_000,
+          groupName,
+          'Group AI reply cancelled because owner started typing in this group.',
+          'info'
+        );
+        return;
+      }
 
       if (mediaInsight?.isMedia) {
         recordMediaStoryFeedItem({
@@ -5691,6 +5813,13 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
             void sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
           }
         }
+      } else if ((decision.action === 'reply' || decision.action === 'reply_and_react') && !allowGroupSend) {
+        pushLog(
+          'autoreply',
+          `${groupName} · ${senderName}`,
+          `Group Reply Suppressed (AI providers timed out/unavailable & Offline Bot Reply is OFF — check AI keys/test in Overview or turn ON Static Bot Reply)`,
+          'blocked'
+        );
       } else if (decision.action === 'react' && decision.reactionEmoji) {
         pushLog(
           'autoreply',
@@ -7076,6 +7205,17 @@ async function hydrateFromCloudAdmin() {
       persistNotes();
     }
 
+    try {
+      const cloudHost = await adminLoadDocument<{ baseUrl?: string }>('bot_settings', 'runtime_host');
+      const normalizedCloudHost = normalizeKeepAliveBaseUrl(cloudHost?.baseUrl);
+      if (normalizedCloudHost) {
+        cloudLearnedPublicBaseUrl = normalizedCloudHost;
+        selfPingEngine?.setLearnedPublicBaseUrl(normalizedCloudHost);
+      }
+    } catch {
+      // non-fatal
+    }
+
     adaptiveEngine.syncIdentityDirectory(collectDirectoryContacts(), collectAllKnownGroupSummaries());
     pushLog('cloud', 'Firestore Admin', `Hydrated state from Firestore (${mode}).`, 'success');
   } catch (err) {
@@ -7095,16 +7235,48 @@ async function bootstrap() {
   app.use(express.json({ limit: '5mb' }));
 
   const RUNTIME_HOST_FILE = path.resolve('./bot-runtime-host.json');
-  let learnedPublicBaseUrl = '';
+  let learnedPublicBaseUrl = cloudLearnedPublicBaseUrl || '';
   try {
-    if (fs.existsSync(RUNTIME_HOST_FILE)) {
+    if (!learnedPublicBaseUrl && fs.existsSync(RUNTIME_HOST_FILE)) {
       const savedHost = JSON.parse(fs.readFileSync(RUNTIME_HOST_FILE, 'utf8'));
-      if (typeof savedHost?.baseUrl === 'string' && /^https?:\/\//i.test(savedHost.baseUrl)) {
-        learnedPublicBaseUrl = savedHost.baseUrl.replace(/\/+$/, '');
+      const clean = normalizeKeepAliveBaseUrl(savedHost?.baseUrl);
+      if (clean) {
+        learnedPublicBaseUrl = clean;
       }
     }
   } catch {
     // ignore
+  }
+
+  let lastCloudHostSaveAt = 0;
+  function rememberPublicBaseUrl(candidateRaw: string) {
+    const candidate = normalizeKeepAliveBaseUrl(candidateRaw);
+    if (!candidate || /^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)(:|\/|$)/i.test(candidate)) {
+      return;
+    }
+    const changed = candidate !== learnedPublicBaseUrl;
+    if (changed) {
+      learnedPublicBaseUrl = candidate;
+      cloudLearnedPublicBaseUrl = candidate;
+      try {
+        fs.writeFileSync(
+          RUNTIME_HOST_FILE,
+          JSON.stringify({ baseUrl: candidate, updatedAt: new Date().toISOString() }),
+          'utf8'
+        );
+      } catch {
+        // ignore
+      }
+    }
+    selfPingEngine?.setLearnedPublicBaseUrl(candidate);
+    if (changed && Date.now() - lastCloudHostSaveAt > 30_000) {
+      lastCloudHostSaveAt = Date.now();
+      void adminSaveDocument('bot_settings', 'runtime_host', {
+        ownerId: activeCloudOwnerId,
+        baseUrl: candidate,
+        updatedAt: new Date().toISOString(),
+      });
+    }
   }
 
   // Learn live external public URL automatically from incoming requests (so Render works even without RENDER_EXTERNAL_URL env var)
@@ -7117,15 +7289,7 @@ async function bootstrap() {
       !rawHost.startsWith('0.0.0.0')
     ) {
       const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-      const candidate = `${proto}://${rawHost}`.replace(/\/+$/, '');
-      if (candidate !== learnedPublicBaseUrl && /^https?:\/\/[a-z0-9.-]+/i.test(candidate)) {
-        learnedPublicBaseUrl = candidate;
-        try {
-          fs.writeFileSync(RUNTIME_HOST_FILE, JSON.stringify({ baseUrl: candidate, updatedAt: new Date().toISOString() }), 'utf8');
-        } catch {
-          // ignore
-        }
-      }
+      rememberPublicBaseUrl(`${proto}://${rawHost}`);
     }
     next();
   });
@@ -8119,7 +8283,10 @@ async function bootstrap() {
         nodeEnv: process.env.NODE_ENV || 'development',
         memoryMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
         uptimeSec: Math.round(process.uptime()),
-        selfPingEnabled: process.env.ENABLE_SELF_PING !== 'false',
+        selfPingEnabled: selfPingEngine ? selfPingEngine.isEnabled() : process.env.ENABLE_SELF_PING !== 'false',
+        selfPingIntervalMs: selfPingEngine ? selfPingEngine.getSnapshot().intervalMs : botConfig.selfPingIntervalMs || 150_000,
+        selfPingTargetUrl: selfPingEngine ? selfPingEngine.getSnapshot().targetUrl : '',
+        selfPingIsExternal: selfPingEngine ? selfPingEngine.getSnapshot().isExternalTarget : false,
         ownerEmail: OWNER_EMAIL,
         telegramBotConfigured: Boolean(getTelegramBotToken()),
       },
@@ -8238,8 +8405,15 @@ async function bootstrap() {
         {
           key: 'ENABLE_SELF_PING',
           category: 'Uptime',
-          configured: process.env.ENABLE_SELF_PING !== 'false',
-          detail: process.env.ENABLE_SELF_PING !== 'false' ? 'ON (Every 4m)' : 'Disabled',
+          configured: selfPingEngine ? selfPingEngine.isEnabled() : process.env.ENABLE_SELF_PING !== 'false',
+          detail: (() => {
+            const snap = selfPingEngine?.getSnapshot();
+            if (!snap) return process.env.ENABLE_SELF_PING !== 'false' ? 'ON (Every 2.5m)' : 'Disabled';
+            if (!snap.enabled) return snap.envDisabled ? 'Disabled by Env' : 'Paused in Dashboard';
+            const sec = Math.round(snap.intervalMs / 1000);
+            const label = sec >= 60 ? `${Number((sec / 60).toFixed(1))}m` : `${sec}s`;
+            return `ON (Every ${label} · ${snap.isExternalTarget ? 'External URL' : 'Loopback'})`;
+          })(),
         },
       ],
     });
@@ -8448,9 +8622,84 @@ async function bootstrap() {
       ...patch,
       configUpdatedAt: new Date().toISOString(),
     });
+    selfPingEngine?.configure({
+      enabled: botConfig.selfPingEnabled !== false,
+      intervalMs: botConfig.selfPingIntervalMs,
+      customUrl: botConfig.selfPingCustomUrl ?? '',
+    });
     await persistConfigAsync(false);
     pushLog('autoreply', 'Dashboard', 'Saved assistant & moderation configuration.', 'info');
     res.json({ config: botConfig });
+  });
+
+  app.get('/api/keepalive/status', (_req, res) => {
+    if (!selfPingEngine) {
+      res.json(getRuntimeSelfPingSnapshot());
+      return;
+    }
+    res.json(selfPingEngine.getSnapshot());
+  });
+
+  app.post('/api/keepalive/ping-now', async (req, res) => {
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    if (rawHost && !rawHost.startsWith('127.0.0.1') && !rawHost.startsWith('localhost')) {
+      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+      rememberPublicBaseUrl(`${proto}://${rawHost}`);
+    }
+    if (!selfPingEngine) {
+      res.status(503).json({ error: 'Self-Ping Engine initializing.' });
+      return;
+    }
+    const result = await selfPingEngine.pingNow(true);
+    res.json({
+      ok: result.ok,
+      result,
+      snapshot: selfPingEngine.getSnapshot(),
+    });
+  });
+
+  app.post('/api/keepalive/config', async (req, res) => {
+    const body = (req.body || {}) as {
+      enabled?: boolean;
+      intervalMs?: number;
+      customUrl?: string;
+    };
+    const nextPatch: Partial<BotConfig> = {};
+    if (typeof body.enabled === 'boolean') {
+      nextPatch.selfPingEnabled = body.enabled;
+    }
+    if (typeof body.intervalMs === 'number' && Number.isFinite(body.intervalMs)) {
+      nextPatch.selfPingIntervalMs = clampSelfPingIntervalMs(body.intervalMs);
+    }
+    if (typeof body.customUrl === 'string') {
+      const rawCustom = body.customUrl.trim();
+      if (rawCustom && !normalizeKeepAliveBaseUrl(rawCustom)) {
+        res.status(400).json({ error: 'Public URL must start with https:// or http:// (e.g. https://your-app.onrender.com).' });
+        return;
+      }
+      nextPatch.selfPingCustomUrl = rawCustom ? normalizeKeepAliveBaseUrl(rawCustom) : '';
+    }
+    botConfig = normalizeConfig({
+      ...botConfig,
+      ...nextPatch,
+      configUpdatedAt: new Date().toISOString(),
+    });
+    selfPingEngine?.configure({
+      enabled: botConfig.selfPingEnabled !== false,
+      intervalMs: botConfig.selfPingIntervalMs,
+      customUrl: botConfig.selfPingCustomUrl ?? '',
+    });
+    await persistConfigAsync(false);
+    pushLog(
+      'system',
+      'Self-Ping Engine',
+      `Updated keep-alive config (enabled=${botConfig.selfPingEnabled !== false}, interval=${Math.round((botConfig.selfPingIntervalMs || 150_000) / 1000)}s).`,
+      'info'
+    );
+    res.json({
+      config: botConfig,
+      snapshot: selfPingEngine ? selfPingEngine.getSnapshot() : getRuntimeSelfPingSnapshot(),
+    });
   });
 
   app.get('/api/groups', async (_req, res) => {
@@ -8551,7 +8800,13 @@ async function bootstrap() {
       }
     }
 
-    const groups = Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const nowMs = Date.now();
+    const groups = Array.from(map.values())
+      .map((g) => ({
+        ...g,
+        takeoverRemainingMs: Math.max(0, (ownerTakeoverUntil.get(g.jid) || 0) - nowMs),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
     res.json({
       connected: botStatus === 'connected',
       liveFetchError,
@@ -10197,92 +10452,35 @@ async function bootstrap() {
     res.json({ files });
   });
 
-  // Forever 24/7 Self-Ping Keep-Alive State (prevents Hugging Face Spaces / Cloud instance inactivity sleep)
-  const SELF_PING_INTERVAL_MS = 4 * 60 * 1000; // Every 4 minutes
-
-  function resolveSelfPingTargetUrl(): string {
-    const explicit = process.env.SELF_PING_URL?.trim();
-    if (explicit && /^https?:\/\//i.test(explicit)) return explicit;
-
-    const spaceHost = process.env.SPACE_HOST?.trim();
-    if (spaceHost) {
-      const normalizedSpace = /^https?:\/\//i.test(spaceHost) ? spaceHost : `https://${spaceHost}`;
-      return `${normalizedSpace.replace(/\/+$/, '')}/health`;
-    }
-
-    const renderUrl = process.env.RENDER_EXTERNAL_URL?.trim();
-    if (renderUrl && /^https?:\/\//i.test(renderUrl)) return `${renderUrl.replace(/\/+$/, '')}/health`;
-
-    const appUrl = process.env.APP_URL?.trim();
-    if (appUrl && appUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(appUrl)) {
-      return `${appUrl.replace(/\/+$/, '')}/health`;
-    }
-
-    if (learnedPublicBaseUrl) {
-      return `${learnedPublicBaseUrl}/health`;
-    }
-
-    return `http://127.0.0.1:${PORT}/health`;
-  }
-
-  // Enabled forever unless explicitly disabled with ENABLE_SELF_PING=false
-  const selfPingEnabled = process.env.ENABLE_SELF_PING !== 'false';
-
-  let lastSelfPingAt: string | null = null;
-  let lastSelfPingOk: boolean | null = null;
-  let lastSelfPingTarget = resolveSelfPingTargetUrl();
-  let isSelfPingInFlight = false;
-  let selfPingTimer: ReturnType<typeof setInterval> | null = null;
-  let selfPingWarmupTimer: ReturnType<typeof setTimeout> | null = null;
-  let selfPingRetryTimer: ReturnType<typeof setTimeout> | null = null;
-
-  getRuntimeSelfPingSnapshot = () => ({
-    enabled: selfPingEnabled,
-    targetUrl: resolveSelfPingTargetUrl(),
-    lastPingAt: lastSelfPingAt,
-    lastPingOk: lastSelfPingOk,
+  // Dedicated 24/7 Self-Ping Keep-Alive Engine (prevents Render / Cloud inactivity sleep)
+  selfPingEngine = new SelfPingEngine({
+    port: PORT,
+    enabled: botConfig.selfPingEnabled !== false,
+    intervalMs: botConfig.selfPingIntervalMs,
+    customUrl: botConfig.selfPingCustomUrl,
+    learnedPublicBaseUrl,
+    onLog: (outcome, summary) => pushLog('system', 'Self-Ping Engine', summary, outcome),
   });
 
-  async function executeSelfPing(isRetry = false) {
-    if (isShuttingDown || isSelfPingInFlight) return;
-    isSelfPingInFlight = true;
-    const targetUrl = resolveSelfPingTargetUrl();
-    lastSelfPingTarget = targetUrl;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12_000);
-    try {
-      const resp = await fetch(targetUrl, {
-        method: 'GET',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'WaNexus-ForeverKeepAlive/2.0',
-          'Cache-Control': 'no-store',
-        },
-      });
-      lastSelfPingAt = new Date().toISOString();
-      lastSelfPingOk = resp.ok;
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
-      }
-    } catch (err) {
-      lastSelfPingAt = new Date().toISOString();
-      lastSelfPingOk = false;
-      console.warn(`[KeepAlive] Self-ping failed (${targetUrl}): ${(err as Error).message}`);
-      // Fallback loopback ping so local event-loop health stays confirmed + quick 15s retry
-      if (!targetUrl.includes('127.0.0.1')) {
-        void fetch(`http://127.0.0.1:${PORT}/health`).catch(() => {});
-      }
-      if (!isRetry && !isShuttingDown && !selfPingRetryTimer) {
-        selfPingRetryTimer = setTimeout(() => {
-          selfPingRetryTimer = null;
-          void executeSelfPing(true);
-        }, 15_000);
-      }
-    } finally {
-      clearTimeout(timeoutId);
-      isSelfPingInFlight = false;
-    }
-  }
+  getRuntimeSelfPingSnapshot = () => selfPingEngine!.getSnapshot();
+
+  // Ultra-lightweight wake/keep-alive endpoints (<1ms, zero heavy telemetry)
+  app.get(['/ping', '/healthz'], (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      engine: 'self-ping',
+      uptimeSec: Math.round(process.uptime()),
+      memoryMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+      botStatus,
+      ts: new Date().toISOString(),
+    });
+  });
+
+  app.head(['/ping', '/healthz'], (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).end();
+  });
 
   app.get('/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -10362,13 +10560,7 @@ async function bootstrap() {
           antiStickerGroupsCount: st.antiStickerGroupsCount,
         };
       })(),
-      selfPing: {
-        enabled: selfPingEnabled,
-        intervalMs: SELF_PING_INTERVAL_MS,
-        targetUrl: lastSelfPingTarget || resolveSelfPingTargetUrl(),
-        lastPingAt: lastSelfPingAt,
-        lastPingOk: lastSelfPingOk,
-      },
+      selfPing: selfPingEngine ? selfPingEngine.getSnapshot() : getRuntimeSelfPingSnapshot(),
     });
   });
 
@@ -10546,25 +10738,22 @@ async function bootstrap() {
         .catch(() => {});
     }
 
-    // Start 4-minute Forever Keep-Alive Self-Ping so Render / Cloud instance stays awake 24/7
-    if (selfPingEnabled) {
-      const targetAtBoot = resolveSelfPingTargetUrl();
-      console.log(
-        `[KeepAlive] Forever Self-Ping enabled: pinging ${targetAtBoot} every ${SELF_PING_INTERVAL_MS / 60000} minutes.`
-      );
-      selfPingWarmupTimer = setTimeout(() => {
-        selfPingWarmupTimer = null;
-        void executeSelfPing();
-      }, 15_000);
-
-      selfPingTimer = setInterval(() => {
-        void executeSelfPing();
-      }, SELF_PING_INTERVAL_MS);
-    }
+    // Start Self-Ping Keep-Alive Engine so Render / Cloud instance stays awake 24/7
+    selfPingEngine?.start();
 
     // Wait briefly for cloud hydration without blocking HTTP server startup, then auto-resume WhatsApp
     Promise.race([hydrationPromise, sleep(4000)])
-      .then(() => restoreCredsFromCloudIfMissing())
+      .then(() => {
+        if (cloudLearnedPublicBaseUrl) {
+          selfPingEngine?.setLearnedPublicBaseUrl(cloudLearnedPublicBaseUrl);
+        }
+        selfPingEngine?.configure({
+          enabled: botConfig.selfPingEnabled !== false,
+          intervalMs: botConfig.selfPingIntervalMs,
+          customUrl: botConfig.selfPingCustomUrl,
+        });
+        return restoreCredsFromCloudIfMissing();
+      })
       .then(() => {
         if (isShuttingDown) return;
         const credsPath = path.join(AUTH_DIR, 'creds.json');
@@ -10597,9 +10786,7 @@ async function bootstrap() {
 
     cancelReconnectTimer();
     if (credsBackupTimer) clearTimeout(credsBackupTimer);
-    if (selfPingTimer) clearInterval(selfPingTimer);
-    if (selfPingWarmupTimer) clearTimeout(selfPingWarmupTimer);
-    if (selfPingRetryTimer) clearTimeout(selfPingRetryTimer);
+    selfPingEngine?.stop();
     autonomousAgentEngine?.stopScheduler();
     selfHealingWatchdog?.stop();
     clearInterval(cleanupTimer);

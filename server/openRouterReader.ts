@@ -244,8 +244,8 @@ export class OpenRouterReader {
     const result = await this.callChatCompletion({
       systemPrompt: `${params.systemInstruction}\n\nRespond ONLY with valid JSON: {"action":"reply|react|reply_and_react|silent","replyText":"...","reactionEmoji":"😂","shouldQuote":false,"detectedDistrict":"Standard","reason":"short reason"}`,
       userPrompt: params.promptContent,
-      timeoutMs: 6_500,
-      maxTokens: 260,
+      timeoutMs: 9_000,
+      maxTokens: 280,
     });
     this.lastFallbackAt = new Date().toISOString();
     return result;

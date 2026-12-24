@@ -247,7 +247,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             DB: {envStatus?.firestore.configuredProjectId || 'gen-lang-client-0860563178'}
           </div>
           <div className="text-xs text-slate-600">
-            Self-Ping: {envStatus?.runtime.selfPingEnabled ? 'Active (Every 4m)' : 'Off'}
+            Self-Ping:{' '}
+            {envStatus?.runtime.selfPingEnabled
+              ? `Active (Every ${Number(((envStatus.runtime.selfPingIntervalMs || 150000) / 60000).toFixed(1))}m · ${
+                  envStatus.runtime.selfPingIsExternal ? 'External' : 'Loopback'
+                })`
+              : 'Off'}
           </div>
         </div>
       </div>

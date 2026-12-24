@@ -76,6 +76,8 @@ export interface WhisperTranscriptionResult {
 interface DiscoveredModelMeta {
   liveProvidersCount: number;
   mandatoryReasoning: boolean;
+  supportsReasoningNone: boolean;
+  supportsReasoningLow: boolean;
 }
 
 const NON_CHAT_MODEL_PATTERNS: RegExp[] = [
@@ -201,7 +203,10 @@ export class OpenSourceAutoPool {
   }
 
   private buildAuthHeader(rawKey: string): string {
-    const cleaned = sanitizeApiKey(rawKey).value || rawKey;
+    const cleaned = sanitizeApiKey(rawKey).value;
+    if (!cleaned) {
+      throw new Error(`${this.cfg.displayName} API key is empty or invalid after sanitization.`);
+    }
     return toByteStringHeader(`Bearer ${cleaned}`);
   }
 
@@ -220,21 +225,28 @@ export class OpenSourceAutoPool {
     const meta = this.modelMetaMap.get(modelId);
     if (meta) {
       // Multi-provider models on HF Router are significantly more reliable
-      score += Math.min(180, meta.liveProvidersCount * 12);
-      // Prefer standard fast chat models over mandatory-reasoning models that burn short budgets
-      if (!meta.mandatoryReasoning) {
-        score += 75;
+      score += Math.min(200, meta.liveProvidersCount * 10);
+      // Strongly prefer standard non-reasoning models or models that allow reasoning_effort: "none"
+      if (!meta.mandatoryReasoning && meta.supportsReasoningNone) {
+        score += 140;
+      } else if (!meta.mandatoryReasoning) {
+        score += 120;
       } else {
-        score -= 40;
+        score -= 120;
       }
+    }
+
+    // Prefer general conversational Instruct models over coder-only checkpoints for WhatsApp chat
+    if (/\bcoder\b|-coder/i.test(lower)) {
+      score -= 160;
     }
 
     // On Hugging Face, Google Gemma and Meta Llama repos often enforce per-account gated licenses
     // that trigger 403 errors unless the token owner accepted the model card terms on huggingface.co.
-    // Keep them available as fallbacks, ranked below ungated Apache/MIT models (Qwen/DeepSeek/GLM/GPT-OSS).
+    // Keep them available as fallbacks, ranked below ungated Apache/MIT models (Qwen/DeepSeek/GLM/Phi).
     if (this.cfg.providerId === 'huggingface') {
-      if (/^google\/gemma/i.test(lower)) score -= 220;
-      if (/^meta-llama\//i.test(lower)) score -= 140;
+      if (/^google\/gemma/i.test(lower)) score -= 260;
+      if (/^meta-llama\//i.test(lower)) score -= 200;
     }
 
     return score;
@@ -277,7 +289,11 @@ export class OpenSourceAutoPool {
               active?: boolean;
               pipeline_tag?: string;
               architecture?: { output_modalities?: string[] };
-              reasoning?: { mandatory?: boolean };
+              reasoning?: {
+                mandatory?: boolean;
+                default_enabled?: boolean;
+                supported_efforts?: string[];
+              };
               providers?: Array<{ provider?: string; status?: string; is_free?: boolean }>;
             }>;
           };
@@ -295,12 +311,25 @@ export class OpenSourceAutoPool {
               if (Array.isArray(outMod) && outMod.length > 0 && !outMod.includes('text')) {
                 return false;
               }
+              const supportedEfforts = Array.isArray(row.reasoning?.supported_efforts)
+                ? row.reasoning.supported_efforts.map((e) => String(e || '').toLowerCase())
+                : [];
+              const hasReasoningMeta = Boolean(row.reasoning);
               if (Array.isArray(row.providers) && row.providers.length > 0) {
                 const liveProviders = row.providers.filter((p) => p?.status === 'live');
                 if (liveProviders.length === 0) return false;
                 this.modelMetaMap.set(id, {
                   liveProvidersCount: liveProviders.length,
                   mandatoryReasoning: Boolean(row.reasoning?.mandatory),
+                  supportsReasoningNone: !hasReasoningMeta || supportedEfforts.includes('none'),
+                  supportsReasoningLow: supportedEfforts.includes('low'),
+                });
+              } else if (hasReasoningMeta) {
+                this.modelMetaMap.set(id, {
+                  liveProvidersCount: 1,
+                  mandatoryReasoning: Boolean(row.reasoning?.mandatory),
+                  supportsReasoningNone: supportedEfforts.includes('none'),
+                  supportsReasoningLow: supportedEfforts.includes('low'),
                 });
               }
               return true;
@@ -380,27 +409,45 @@ export class OpenSourceAutoPool {
       return lastErr?.message || `${this.cfg.displayName} auto pool exhausted all candidate models.`;
     }
     const joined = attemptErrors.join(' | ');
-    if (
-      this.cfg.providerId === 'groq' &&
-      /401|403|invalid api key/i.test(joined) &&
-      this.keyWarnings.length > 0
-    ) {
-      return `${this.keyWarnings[0]} (${attemptErrors[0]})`.slice(0, 260);
+    if (/bytestring/i.test(joined)) {
+      return `${this.cfg.displayName}: API key contains invalid non-ASCII character(s). Re-paste raw key in Render Environment (${attemptErrors[0]})`.slice(
+        0,
+        260
+      );
     }
     if (
-      this.cfg.providerId === 'huggingface' &&
-      /403|401|sufficient permissions|inference providers|unauthorized/i.test(joined)
+      this.cfg.providerId === 'groq' &&
+      /401|403|invalid api key/i.test(joined)
     ) {
-      return `HF_TOKEN lacks Inference Providers permission or token invalid (${attemptErrors[0]})`.slice(
+      const warn = this.keyWarnings.length > 0 ? `${this.keyWarnings[0]} ` : '';
+      return `${warn}Groq rejected GROQ_API_KEY (create/paste a fresh key from console.groq.com/keys): ${attemptErrors[0]}`.slice(
         0,
         260
       );
     }
     if (
       this.cfg.providerId === 'huggingface' &&
-      /402|payment required|credits|depleted/i.test(joined)
+      /sufficient permissions|inference providers|does not have/i.test(joined)
     ) {
-      return `Hugging Face monthly inference credits exhausted (${attemptErrors[0]})`.slice(0, 260);
+      return `HF_TOKEN needs 'Make calls to Inference Providers' permission enabled at huggingface.co/settings/tokens (${attemptErrors[0]})`.slice(
+        0,
+        260
+      );
+    }
+    if (
+      this.cfg.providerId === 'huggingface' &&
+      /401|unauthorized|invalid.*token/i.test(joined)
+    ) {
+      return `Hugging Face rejected HF_TOKEN (HTTP 401 — verify token at huggingface.co/settings/tokens): ${attemptErrors[0]}`.slice(
+        0,
+        260
+      );
+    }
+    if (
+      this.cfg.providerId === 'huggingface' &&
+      /402|payment required|credits|depleted|monthly/i.test(joined)
+    ) {
+      return `Hugging Face free monthly inference credits exhausted (${attemptErrors[0]})`.slice(0, 260);
     }
     if (attemptErrors.length === 1) {
       return attemptErrors[0].slice(0, 260);
@@ -408,6 +455,34 @@ export class OpenSourceAutoPool {
     return `${this.cfg.displayName} (${attemptErrors.length} models failed): ${attemptErrors
       .slice(0, 3)
       .join(' ; ')}`.slice(0, 260);
+  }
+
+  private resolveReasoningEffortForModel(model: string): 'none' | 'low' | undefined {
+    const meta = this.modelMetaMap.get(model);
+    if (meta) {
+      if (meta.mandatoryReasoning) {
+        return meta.supportsReasoningLow ? 'low' : undefined;
+      }
+      if (meta.supportsReasoningNone) {
+        // Explicit 'none' prevents DeepSeek-V4 / Qwen3.8 / Kimi-K3 from burning max_tokens thinking
+        return 'none';
+      }
+      if (meta.supportsReasoningLow) {
+        return 'low';
+      }
+      return undefined;
+    }
+    const lower = model.toLowerCase();
+    if (this.cfg.providerId === 'groq' && /qwen3|gpt-oss/.test(lower)) {
+      return /gpt-oss/.test(lower) ? 'low' : 'none';
+    }
+    if (
+      this.cfg.providerId === 'huggingface' &&
+      /deepseek-v4|qwen3\.|qwen4|kimi-k3|glm-5/i.test(lower)
+    ) {
+      return 'none';
+    }
+    return undefined;
   }
 
   private async callChatCompletion(params: {
@@ -448,27 +523,63 @@ export class OpenSourceAutoPool {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), params.timeoutMs);
       try {
-        const resp = await fetch(`${this.cfg.baseUrl}${this.cfg.chatPath}`, {
-          method: 'POST',
-          headers: {
-            Authorization: this.buildAuthHeader(apiKey),
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
+        const meta = this.modelMetaMap.get(model);
+        const reasoningEffort = this.resolveReasoningEffortForModel(model);
+        const effectiveMaxTokens = meta?.mandatoryReasoning
+          ? Math.max(params.maxTokens, 512)
+          : reasoningEffort === 'low'
+            ? Math.max(params.maxTokens, 320)
+            : params.maxTokens;
+
+        const sendChat = async (withReasoningEffort: boolean) => {
+          const payload: Record<string, unknown> = {
             model,
             messages: [
               { role: 'system', content: params.systemPrompt },
               { role: 'user', content: params.userPrompt },
             ],
             temperature: params.temperature ?? 0.65,
-            max_tokens: params.maxTokens,
-          }),
-          signal: controller.signal,
-        });
+            max_tokens: effectiveMaxTokens,
+          };
+          if (withReasoningEffort && reasoningEffort) {
+            payload.reasoning_effort = reasoningEffort;
+          }
+          const resp = await fetch(`${this.cfg.baseUrl}${this.cfg.chatPath}`, {
+            method: 'POST',
+            headers: {
+              Authorization: this.buildAuthHeader(apiKey),
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'User-Agent': 'WaNexus-Server/3.0',
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          });
+          const rawBody = await resp.text();
+          return { resp, rawBody };
+        };
 
-        const rawBody = await resp.text();
+        let { resp, rawBody } = await sendChat(Boolean(reasoningEffort));
+        // If a provider/model rejects reasoning_effort with HTTP 400, immediately retry without it
+        if (
+          resp.status === 400 &&
+          reasoningEffort &&
+          /reasoning_effort|reasoning|unsupported|unknown parameter|invalid value/i.test(rawBody)
+        ) {
+          ({ resp, rawBody } = await sendChat(false));
+        }
+
         if (!resp.ok) {
           const shortErr = rawBody.slice(0, 160).replace(/\s+/g, ' ');
+          const isGatedRepoErr = /gated|access|license|accept|authorized list/i.test(shortErr);
+          const isMissingHfPerm =
+            this.cfg.providerId === 'huggingface' &&
+            resp.status === 403 &&
+            /sufficient permissions|inference providers|does not have/i.test(shortErr);
+          const isHfCreditsGone =
+            this.cfg.providerId === 'huggingface' &&
+            (resp.status === 402 || /credits|depleted|monthly.*limit/i.test(shortErr));
+
           if (resp.status === 429) {
             this.keyCooldownUntil.set(String(keyIdx), Date.now() + 25_000);
             this.modelCooldownUntil.set(model, Date.now() + 30_000);
@@ -479,7 +590,7 @@ export class OpenSourceAutoPool {
             this.modelCooldownUntil.set(model, Date.now() + 60 * 60_000);
           } else if (resp.status === 401 || resp.status === 403) {
             // If token itself is invalid/unauthorized (vs single-model gated 403), cool down key briefly
-            if (!/gated|access|license|accept/i.test(shortErr)) {
+            if (!isGatedRepoErr) {
               this.keyCooldownUntil.set(String(keyIdx), Date.now() + 2 * 60_000);
             }
             this.modelCooldownUntil.set(model, Date.now() + 30 * 60_000);
@@ -489,28 +600,42 @@ export class OpenSourceAutoPool {
           const nextModel = candidates[mIdx + 1] || candidates[0];
           this.lastModelRotationReason = `${model} HTTP ${resp.status} -> ${nextModel}`;
           attemptErrors.push(`${model} HTTP ${resp.status}: ${shortErr.slice(0, 100)}`);
-          // If auth completely invalid on single key, abort immediately with clear message
+
+          // Fast-abort on account-level errors so we return immediately with exact cause
           if (
-            resp.status === 401 &&
+            (resp.status === 401 || isMissingHfPerm || isHfCreditsGone) &&
             this.cfg.keys.length === 1
           ) {
-            throw new Error(`${this.cfg.displayName} HTTP 401 (Invalid Key): ${shortErr}`);
+            throw new Error(`__FAST_ABORT__:${this.cfg.displayName} ${model} HTTP ${resp.status}: ${shortErr}`);
           }
           throw new Error(`${this.cfg.displayName} ${model} HTTP ${resp.status}: ${shortErr}`);
         }
 
         const parsed = JSON.parse(rawBody) as {
           choices?: Array<{
-            message?: { content?: string | null; reasoning_content?: string | null };
+            message?: {
+              content?: string | null;
+              reasoning_content?: string | null;
+              reasoning?: string | null;
+            };
           }>;
           model?: string;
           usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
         };
-        const rawContent = parsed?.choices?.[0]?.message?.content || '';
+        const msgObj = parsed?.choices?.[0]?.message;
+        const rawContent = msgObj?.content || '';
         const content = stripThinkBlocks(rawContent);
         if (!content) {
-          this.modelCooldownUntil.set(model, Date.now() + 30_000);
-          attemptErrors.push(`${model} empty content`);
+          this.modelCooldownUntil.set(model, Date.now() + 60_000);
+          const exhaustedByThinking = Boolean(
+            (msgObj?.reasoning_content || msgObj?.reasoning || '').trim() ||
+              /<think>/i.test(rawContent)
+          );
+          attemptErrors.push(
+            exhaustedByThinking
+              ? `${model} spent token budget on thinking (empty content)`
+              : `${model} empty content`
+          );
           throw new Error(`${this.cfg.displayName} ${model} returned empty content`);
         }
 
@@ -546,11 +671,11 @@ export class OpenSourceAutoPool {
         };
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err));
-        if (!lastErr.message.includes('HTTP ') && !lastErr.message.includes('empty content')) {
-          attemptErrors.push(`${model}: ${lastErr.message.slice(0, 80)}`);
+        const msg = lastErr.message;
+        if (!msg.includes('HTTP ') && !msg.includes('empty content')) {
+          attemptErrors.push(`${model}: ${msg.slice(0, 90)}`);
         }
-        // Fast-abort if single key got hard 401
-        if (lastErr.message.includes('HTTP 401 (Invalid Key)') && this.cfg.keys.length === 1) {
+        if (msg.startsWith('__FAST_ABORT__:') && this.cfg.keys.length === 1) {
           break;
         }
       } finally {
@@ -582,7 +707,7 @@ export class OpenSourceAutoPool {
     return this.callChatCompletion({
       systemPrompt: `${params.systemInstruction}\n\nRespond ONLY with valid JSON: {"action":"reply|react|reply_and_react|silent","replyText":"...","reactionEmoji":"😂","shouldQuote":false,"detectedDistrict":"Standard","reason":"short reason"}`,
       userPrompt: params.promptContent,
-      timeoutMs: 6_500,
+      timeoutMs: 9_000,
       maxTokens: 280,
     });
   }
@@ -625,8 +750,8 @@ export class OpenSourceAutoPool {
       const res = await this.callChatCompletion({
         systemPrompt: 'Reply strictly with: OK',
         userPrompt: 'Health ping',
-        timeoutMs: 4_800,
-        maxTokens: 96,
+        timeoutMs: 5_500,
+        maxTokens: 256,
         temperature: 0,
         isHealthCheck: true,
       });
@@ -811,26 +936,28 @@ export function createHuggingFaceAutoPool(): OpenSourceAutoPool {
     keyWarnings: warnings,
     preferredModel: process.env.HF_MODEL || 'auto',
     seedModels: [
-      'Qwen/Qwen4-35B-A3B',
+      'Qwen/Qwen3-235B-A22B-Instruct-2507',
+      'Qwen/Qwen3-Next-80B-A3B-Instruct',
       'deepseek-ai/DeepSeek-V4.1-Flash-1214',
       'Qwen/Qwen3.8-27B',
-      'Qwen/Qwen3.5-9B',
+      'Qwen/Qwen4-35B-A3B',
       'deepseek-ai/DeepSeek-V4.1-Flash',
-      'Qwen/Qwen3.6-35B-A3B',
-      'openai/gpt-oss-20b',
-      'zai-org/GLM-5.3-Flash',
-      'Qwen/Qwen2.5-72B-Instruct',
+      'zai-org/GLM-5.2',
+      'microsoft/phi-4',
+      'meta-llama/Llama-3.3-70B-Instruct',
       'meta-llama/Llama-3.1-8B-Instruct',
     ],
     priorityPatterns: [
-      { pattern: /qwen4-35b|qwen3\.8-27b|qwen3\.6-35b|qwen3\.5-9b/i, score: 960 },
-      { pattern: /deepseek-v4\.1-flash/i, score: 940 },
-      { pattern: /qwen2\.5-72b|qwen3-32b|qwen3-235b/i, score: 910 },
+      { pattern: /qwen3-235b-a22b-instruct|qwen3-next-80b-a3b-instruct/i, score: 980 },
+      { pattern: /deepseek-v4\.1-flash-1214|deepseek-v4\.1-flash/i, score: 955 },
+      { pattern: /qwen3\.8-27b|qwen4-35b-a3b/i, score: 945 },
+      { pattern: /phi-4/i, score: 920 },
+      { pattern: /qwen2\.5-72b|qwen3-32b|qwen3-235b/i, score: 905 },
       { pattern: /deepseek-v4|deepseek-v3/i, score: 890 },
-      { pattern: /gpt-oss-20b|gpt-oss-120b/i, score: 860 },
-      { pattern: /glm-5\.3-flash|glm-4\.7-flash/i, score: 845 },
+      { pattern: /glm-5\.2|glm-5\.3-flash|glm-4\.7-flash/i, score: 860 },
       { pattern: /llama-3\.3-70b|llama-3\.1-8b/i, score: 820 },
-      { pattern: /mistral-small|nemotron/i, score: 790 },
+      { pattern: /gpt-oss-20b|gpt-oss-120b/i, score: 780 },
+      { pattern: /mistral-small|nemotron/i, score: 760 },
       { pattern: /instruct|chat/i, score: 650 },
     ],
   });

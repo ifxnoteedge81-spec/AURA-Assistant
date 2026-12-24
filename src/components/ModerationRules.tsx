@@ -632,9 +632,70 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
       enabled ? 'Group AI Clone turned ON and saved.' : 'Group AI Clone turned OFF and saved.'
     );
     if (ok) {
+      if (enabled) {
+        void authFetch('/api/security/resume-takeover', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid }),
+        }).catch(() => {});
+      }
       setKnownGroups((prev) =>
-        prev.map((g) => (g.jid === jid ? { ...g, groupAiEnabled: enabled } : g))
+        prev.map((g) =>
+          g.jid === jid
+            ? {
+                ...g,
+                groupAiEnabled: enabled,
+                ...(enabled ? { takeoverRemainingMs: 0 } : {}),
+              }
+            : g
+        )
       );
+    }
+  }
+
+  async function handleEnableAllAiGroups() {
+    if (knownGroups.length === 0) return;
+    const nextMap = { ...groupAiMapRef.current };
+    for (const grp of knownGroups) {
+      nextMap[grp.jid] = true;
+    }
+    groupAiMapRef.current = nextMap;
+    const ok = await safeUpdate(
+      {
+        groupAiEnabled: true,
+        groupAiGroups: nextMap,
+      },
+      'enable_all_ai_groups',
+      `Enabled Group AI Clone for all ${knownGroups.length} listed groups.`
+    );
+    if (ok) {
+      void authFetch('/api/security/resume-takeover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }).catch(() => {});
+      setKnownGroups((prev) =>
+        prev.map((g) => ({ ...g, groupAiEnabled: true, takeoverRemainingMs: 0 }))
+      );
+    }
+  }
+
+  async function handleResumeGroupTakeover(jid: string) {
+    setBusyKey(`resume_${jid}`);
+    try {
+      const res = await authFetch('/api/security/resume-takeover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jid }),
+      });
+      if (res.ok) {
+        setKnownGroups((prev) =>
+          prev.map((g) => (g.jid === jid ? { ...g, takeoverRemainingMs: 0 } : g))
+        );
+        flashSaved('Group AI pause cleared immediately.');
+      }
+    } finally {
+      setBusyKey(null);
     }
   }
 
@@ -2223,7 +2284,58 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
           </form>
         </div>
 
-        <div className="px-6 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
+        {config.groupAiEnabled &&
+          knownGroups.filter((g) => (groupAiMap[g.jid] ?? g.groupAiEnabled) === true).length === 0 &&
+          Object.values(groupAiMap).filter(Boolean).length === 0 && (
+            <div className="px-6 py-3 border-b border-amber-200 bg-amber-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-900">
+              <div className="flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold">কোনো গ্রুপে এখনো Turn ON করা হয়নি:</span> Master সুইচ ON আছে, কিন্তু নিচের তালিকায় কোনো গ্রুপের পাশে{' '}
+                  <span className="font-semibold">Turn ON</span> চাপেননি বা গ্রুপে গিয়ে <span className="font-mono">.groupai on</span> দেননি—তাই গ্রুপে মেসেজ যাচ্ছে না।
+                </div>
+              </div>
+              {knownGroups.length > 0 && (
+                <button
+                  type="button"
+                  disabled={busyKey === 'enable_all_ai_groups'}
+                  onClick={() => void handleEnableAllAiGroups()}
+                  className="px-3 py-1.5 text-xs font-medium bg-amber-700 text-white rounded-md hover:bg-amber-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                >
+                  {busyKey === 'enable_all_ai_groups'
+                    ? 'Enabling...'
+                    : `Enable All ${knownGroups.length} Groups`}
+                </button>
+              )}
+            </div>
+          )}
+
+        {config.groupAiEnabled && config.aiAssistantEnabled === false && (
+          <div className="px-6 py-3 border-b border-amber-200 bg-amber-50/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-900">
+            <div className="flex items-start gap-2">
+              <Cpu className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-semibold">AI Assistant Engine বর্তমানে OFF:</span> গ্রুপে লাইভ AI রিপ্লাই পেতে AI Assistant ON থাকতে হবে।
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busyKey === 'enable_ai_master_for_group'}
+              onClick={() =>
+                void safeUpdate(
+                  { aiAssistantEnabled: true },
+                  'enable_ai_master_for_group',
+                  'AI Assistant Engine turned ON.'
+                )
+              }
+              className="px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-md hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+            >
+              Turn ON AI Assistant
+            </button>
+          </div>
+        )}
+
+        <div className="px-6 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div className="text-xs text-slate-600 flex items-center gap-2">
             <MessageSquareText className="w-3.5 h-3.5 text-slate-500" />
             <span>
@@ -2232,15 +2344,27 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
                 : `Configured / cached groups (${knownGroups.length}) — connect WhatsApp to auto-list all your groups & members`}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadGroups()}
-            disabled={isLoadingGroups}
-            className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-          >
-            <RefreshCw className={`w-3 h-3 ${isLoadingGroups ? 'animate-spin' : ''}`} />
-            {isLoadingGroups ? 'Refreshing...' : 'Refresh Groups'}
-          </button>
+          <div className="flex items-center gap-2">
+            {knownGroups.some((g) => !(groupAiMap[g.jid] ?? g.groupAiEnabled)) && (
+              <button
+                type="button"
+                disabled={busyKey === 'enable_all_ai_groups'}
+                onClick={() => void handleEnableAllAiGroups()}
+                className="px-2.5 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md hover:bg-emerald-100 cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                Enable All ({knownGroups.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadGroups()}
+              disabled={isLoadingGroups}
+              className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3 h-3 ${isLoadingGroups ? 'animate-spin' : ''}`} />
+              {isLoadingGroups ? 'Refreshing...' : 'Refresh Groups'}
+            </button>
+          </div>
         </div>
 
         {groupLoadError && (
@@ -2278,6 +2402,7 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
                   const activeTargetsCount = (directive.targets || []).filter((t) => t.enabled !== false).length;
                   const hasPrompt = Boolean(directive.groupPrompt?.trim());
                   const isExpanded = expandedGroupJid === grp.jid;
+                  const takeoverSec = Math.ceil((grp.takeoverRemainingMs || 0) / 1000);
                   const members = grp.members || [];
                   const filteredMembers = members.filter((m) => {
                     if (!mentionFilter) return true;
@@ -2302,10 +2427,16 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
                         </td>
                         <td className="py-3 px-4 font-mono text-slate-600">{grp.jid}</td>
                         <td className="py-3 px-4">
-                          <div className="font-medium">
+                          <div className="font-medium flex flex-wrap items-center gap-2">
                             <span className={isActive ? 'text-emerald-700' : 'text-slate-500'}>
                               {isActive ? 'Clone Active' : 'Paused / Off'}
                             </span>
+                            {isActive && takeoverSec > 0 && (
+                              <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 font-mono tabular-nums">
+                                <Clock className="w-3 h-3" />
+                                Owner Paused {takeoverSec}s
+                              </span>
+                            )}
                           </div>
                           {(hasPrompt || activeTargetsCount > 0) && (
                             <div className="text-[11px] font-mono text-slate-600 mt-0.5 tabular-nums">
@@ -2316,6 +2447,16 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
                         </td>
                         <td className="py-3 px-6 text-right">
                           <div className="inline-flex items-center gap-2">
+                            {takeoverSec > 0 && (
+                              <button
+                                type="button"
+                                disabled={busyKey === `resume_${grp.jid}`}
+                                onClick={() => void handleResumeGroupTakeover(grp.jid)}
+                                className="px-2.5 py-1 text-xs font-medium border border-amber-300 bg-amber-50 text-amber-800 rounded-md hover:bg-amber-100 whitespace-nowrap cursor-pointer disabled:opacity-60"
+                              >
+                                {busyKey === `resume_${grp.jid}` ? 'Resuming...' : 'Resume Now'}
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleOpenCommandEditor(grp)}
