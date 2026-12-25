@@ -575,7 +575,7 @@ function defaultConfig(): BotConfig {
     selfPingCustomUrl: '',
     agentModeEnabled: true,
     agentMaxSteps: 5,
-    agentRequireApproval: true,
+    agentRequireApproval: false,
     dailyBriefingEnabled: true,
     configUpdatedAt: '',
   };
@@ -892,7 +892,7 @@ function normalizeConfig(raw: Partial<BotConfig>): BotConfig {
     agentRequireApproval:
       typeof raw.agentRequireApproval === 'boolean'
         ? raw.agentRequireApproval
-        : base.agentRequireApproval !== false,
+        : base.agentRequireApproval === true,
     dailyBriefingEnabled:
       typeof raw.dailyBriefingEnabled === 'boolean'
         ? raw.dailyBriefingEnabled
@@ -1869,9 +1869,16 @@ async function saveUnsavedContactAndStartChat(params: {
   const openerText = (params.initialMessage || '').trim();
   if (openerText && currentSocket && botStatus === 'connected') {
     try {
-      await sendTrackedMessage(currentSocket, canonicalJid, { text: openerText });
-      dailyReplyCount += 1;
-      sentInitial = true;
+      const sent = await sendTrackedMessage(
+        currentSocket,
+        canonicalJid,
+        { text: openerText },
+        { bypassHarnessApproval: true }
+      );
+      if (sent) {
+        dailyReplyCount += 1;
+        sentInitial = true;
+      }
       await recordZeroTokenMediaExchange({
         chatJid: canonicalJid,
         displayName,
@@ -2232,7 +2239,15 @@ async function executeGroupModerationAction(
         action === 'tagall'
           ? `📢 *${body}*\n\n${mentions.slice(0, 60).map((j) => `@${j.split('@')[0]}`).join(' ')}`
           : body;
-      await sendTrackedMessage(sock, groupJid, { text: outText, mentions });
+      const sent = await sendTrackedMessage(
+        sock,
+        groupJid,
+        { text: outText, mentions },
+        { bypassHarnessApproval: true }
+      );
+      if (!sent) {
+        return { ok: false, message: `⚠️ *${subject}* গ্রুপে মেনশন পাঠানো যায়নি।` };
+      }
       return { ok: true, message: `✅ *${subject}* গ্রুপে ${mentions.length} জনকে ${action === 'tagall' ? 'TagAll' : 'HideTag'} করা হয়েছে।` };
     }
 
@@ -2794,10 +2809,17 @@ async function executeZeroTokenSelfChatTurn(params: {
               void currentSocket.sendPresenceUpdate('composing', targetJid).catch(() => {});
               await sleep(450);
             }
-            await sendTrackedMessage(currentSocket, targetJid, { text: messageText });
-            sentLive = true;
-            deliveredCount += 1;
-            dailyReplyCount += 1;
+            const sent = await sendTrackedMessage(
+              currentSocket,
+              targetJid,
+              { text: messageText },
+              { bypassHarnessApproval: true }
+            );
+            if (sent) {
+              sentLive = true;
+              deliveredCount += 1;
+              dailyReplyCount += 1;
+            }
           } finally {
             if (botConfig.humanTypingEnabled) {
               void currentSocket.sendPresenceUpdate('paused', targetJid).catch(() => {});
@@ -2841,12 +2863,19 @@ async function executeZeroTokenSelfChatTurn(params: {
           await sleep(450);
         }
         try {
-          await sendTrackedMessage(currentSocket, groupJid, {
-            text: messageText,
-            ...(mentionedJids.length > 0 ? { mentions: mentionedJids } : {}),
-          });
-          deliveredLive = true;
-          dailyReplyCount += 1;
+          const sent = await sendTrackedMessage(
+            currentSocket,
+            groupJid,
+            {
+              text: messageText,
+              ...(mentionedJids.length > 0 ? { mentions: mentionedJids } : {}),
+            },
+            { bypassHarnessApproval: true }
+          );
+          if (sent) {
+            deliveredLive = true;
+            dailyReplyCount += 1;
+          }
         } finally {
           if (botConfig.humanTypingEnabled) {
             void currentSocket.sendPresenceUpdate('paused', groupJid).catch(() => {});
@@ -7987,9 +8016,16 @@ async function bootstrap() {
         if (!targetJid) continue;
         targetLabels.push(target.name || `+${target.phone}`);
         if (currentSocket && botStatus === 'connected') {
-          await sendTrackedMessage(currentSocket, targetJid, { text: messageText });
-          deliveredCount += 1;
-          dailyReplyCount += 1;
+          const sent = await sendTrackedMessage(
+            currentSocket,
+            targetJid,
+            { text: messageText },
+            { bypassHarnessApproval: true }
+          );
+          if (sent) {
+            deliveredCount += 1;
+            dailyReplyCount += 1;
+          }
         } else {
           draftCount += 1;
         }
@@ -8007,29 +8043,28 @@ async function bootstrap() {
       let deliveredLive = false;
       const mentionJids = members.map((m) => m.jid).filter(Boolean).slice(0, 20);
       if (currentSocket && botStatus === 'connected') {
-        await sendTrackedMessage(currentSocket, groupJid, { text: messageText, mentions: mentionJids });
-        deliveredLive = true;
+        const sent = await sendTrackedMessage(
+          currentSocket,
+          groupJid,
+          { text: messageText, mentions: mentionJids },
+          { bypassHarnessApproval: true }
+        );
+        if (sent) {
+          deliveredLive = true;
+          dailyReplyCount += 1;
+        }
       }
       return { deliveredLive, groupName, mentionedCount: mentionJids.length };
     },
-    kickGroupMember: async ({ groupJid, targetPhoneOrName }) => {
-      if (!currentSocket || botStatus !== 'connected') {
-        return { ok: false, reason: 'WhatsApp সকেট এই মুহূর্তে কানেক্টেড নয়।' };
-      }
-      try {
-        const meta = await currentSocket.groupMetadata(groupJid);
-        const targetDigits = normalizePhoneForWa(targetPhoneOrName).slice(-10);
-        const participant = meta.participants.find((p) => {
-          const d = extractDigits(p.id).slice(-10);
-          const phoneD = normalizePhoneForWa(p.phoneNumber).slice(-10);
-          return (targetDigits && (d === targetDigits || phoneD === targetDigits)) || (p.name && p.name.toLowerCase().includes(targetPhoneOrName.toLowerCase()));
-        });
-        if (!participant) return { ok: false, reason: `গ্রুপে "${targetPhoneOrName}" খুঁজে পাওয়া যায়নি।` };
-        await currentSocket.groupParticipantsUpdate(groupJid, [participant.id], 'remove');
-        return { ok: true, kickedLabel: participant.id, reason: 'Kicked cleanly' };
-      } catch (err) {
-        return { ok: false, reason: (err as Error).message };
-      }
+    groupModerationAction: async (modParams) => executeGroupModerationAction(currentSocket, modParams),
+    kickGroupMember: async ({ groupJid, groupName, targetPhoneOrName }) => {
+      const r = await executeGroupModerationAction(currentSocket, {
+        action: 'kick',
+        groupJid,
+        groupName,
+        targetPhoneOrName,
+      });
+      return { ok: r.ok, kickedLabel: targetPhoneOrName, reason: r.message };
     },
     upsertContactPolicies: async (entries) => {
       const current = [...(botConfig.contactPolicies || [])];
@@ -8297,7 +8332,7 @@ async function bootstrap() {
     agentConfig: {
       agentModeEnabled: botConfig.agentModeEnabled !== false,
       agentMaxSteps: botConfig.agentMaxSteps ?? 5,
-      agentRequireApproval: botConfig.agentRequireApproval !== false,
+      agentRequireApproval: botConfig.agentRequireApproval === true,
       dailyBriefingEnabled: botConfig.dailyBriefingEnabled !== false,
     },
     pendingApprovals: harnessSuite.getApprovals().filter((a) => a.status === 'pending').slice(0, 15),
@@ -8328,7 +8363,7 @@ async function bootstrap() {
       agentConfig: {
         agentModeEnabled: botConfig.agentModeEnabled !== false,
         agentMaxSteps: botConfig.agentMaxSteps ?? 5,
-        agentRequireApproval: botConfig.agentRequireApproval !== false,
+        agentRequireApproval: botConfig.agentRequireApproval === true,
       },
       latestRun: snap?.runs?.[0] || null,
       runsCount: snap?.runs?.length || 0,
@@ -8460,8 +8495,14 @@ async function bootstrap() {
   registerHarnessRoutes(app, harnessSuite, {
     sendText: async (jid: string, text: string) => {
       if (!currentSocket || botStatus !== 'connected') return false;
-      await sendTrackedMessage(currentSocket, jid, { text }, { bypassHarnessApproval: true });
-      return true;
+      const sent = await sendTrackedMessage(currentSocket, jid, { text }, { bypassHarnessApproval: true });
+      return Boolean(sent);
+    },
+    executeApprovedAction: async (toolName: string, args: Record<string, unknown>) => {
+      if (!autonomousAgentEngine) {
+        return { ok: false, summary: 'Autonomous Agent engine is not ready.' };
+      }
+      return autonomousAgentEngine.executeApprovedToolAction(toolName, args);
     },
     pushLog,
   });
@@ -10737,13 +10778,22 @@ async function bootstrap() {
             await new Promise((r) => setTimeout(r, 700));
           }
           try {
-            await sendTrackedMessage(currentSocket, resolvedGroupJid, {
-              text: crafted.messageText,
-              ...(mentionedJids.length > 0 ? { mentions: mentionedJids } : {}),
-            });
-            deliveredLive = true;
-            dailyReplyCount += 1;
-            deliveryNote = `গ্রুপে সফলভাবে মেনশন সহ মেসেজ পাঠানো হয়েছে (${resolvedGroupName})।`;
+            const sent = await sendTrackedMessage(
+              currentSocket,
+              resolvedGroupJid,
+              {
+                text: crafted.messageText,
+                ...(mentionedJids.length > 0 ? { mentions: mentionedJids } : {}),
+              },
+              { bypassHarnessApproval: true }
+            );
+            if (sent) {
+              deliveredLive = true;
+              dailyReplyCount += 1;
+              deliveryNote = `গ্রুপে সফলভাবে মেনশন সহ মেসেজ পাঠানো হয়েছে (${resolvedGroupName})।`;
+            } else {
+              deliveryNote = 'গ্রুপে মেসেজ পাঠানো যায়নি।';
+            }
 
             await recordZeroTokenMediaExchange({
               chatJid: resolvedGroupJid,
@@ -10899,10 +10949,19 @@ async function bootstrap() {
           await new Promise((r) => setTimeout(r, 700));
         }
         try {
-          await sendTrackedMessage(currentSocket, resolvedJid, { text: crafted.messageText });
-          deliveredLive = true;
-          dailyReplyCount += 1;
-          deliveryNote = `${resolvedName}-এর ইনবক্সে সফলভাবে নক করা হয়েছে!`;
+          const sent = await sendTrackedMessage(
+            currentSocket,
+            resolvedJid,
+            { text: crafted.messageText },
+            { bypassHarnessApproval: true }
+          );
+          if (sent) {
+            deliveredLive = true;
+            dailyReplyCount += 1;
+            deliveryNote = `${resolvedName}-এর ইনবক্সে সফলভাবে নক করা হয়েছে!`;
+          } else {
+            deliveryNote = `${resolvedName}-এর ইনবক্সে মেসেজ পাঠানো যায়নি।`;
+          }
 
           await recordZeroTokenMediaExchange({
             chatJid: resolvedJid,

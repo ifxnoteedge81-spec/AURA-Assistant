@@ -1832,6 +1832,10 @@ export function registerHarnessRoutes(
   suite: HarnessSuite104,
   deps: {
     sendText?: (jid: string, text: string) => Promise<boolean>;
+    executeApprovedAction?: (
+      toolName: string,
+      args: Record<string, unknown>
+    ) => Promise<{ ok: boolean; summary?: string }>;
     pushLog?: (
       category: 'system' | 'pairing' | 'gemini' | 'antilink' | 'autoreply' | 'simulator' | 'cloud',
       actor: string,
@@ -1885,10 +1889,17 @@ export function registerHarnessRoutes(
       return;
     }
     let delivered = false;
-    if (approve && deps.sendText) {
+    let executionSummary = '';
+    if (approve && resolved.actionPayload && deps.executeApprovedAction) {
+      const execRes = await deps
+        .executeApprovedAction(resolved.actionPayload.toolName, resolved.actionPayload.args)
+        .catch((err) => ({ ok: false, summary: (err as Error).message }));
+      delivered = Boolean(execRes.ok);
+      executionSummary = execRes.summary || '';
+    } else if (approve && !resolved.jid.startsWith('agent:') && deps.sendText) {
       delivered = await deps.sendText(resolved.jid, resolved.draftText).catch(() => false);
     }
-    res.json({ approval: resolved, delivered });
+    res.json({ approval: resolved, delivered, ...(executionSummary ? { executionSummary } : {}) });
   });
 
   app.get('/api/harnesses/dlq', (_req, res) => {

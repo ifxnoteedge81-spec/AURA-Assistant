@@ -191,10 +191,29 @@ export const AGENT_TOOL_REGISTRY: Readonly<Record<string, AgentToolSpec>> = Obje
   manage_whatsapp_groups: {
     name: 'manage_whatsapp_groups',
     riskLevel: 'write',
-    description: 'List or moderate WhatsApp groups',
+    description: 'List or perform physical moderation & settings actions on WhatsApp groups',
     validateArgs: (args) => {
       const action = String(args.action || '').trim();
-      const allowed = new Set(['list', 'kick_member', 'mute_member', 'set_antilink', 'set_group_ai', 'group_mention']);
+      const allowed = new Set([
+        'list',
+        'kick_member',
+        'add_member',
+        'promote_member',
+        'demote_member',
+        'warn_member',
+        'reset_warn',
+        'mute_lock',
+        'unmute_unlock',
+        'mute_member',
+        'set_antilink',
+        'set_antisticker',
+        'set_antibad',
+        'set_group_ai',
+        'group_mention',
+        'tagall',
+        'hidetag',
+        'group_summary',
+      ]);
       if (!allowed.has(action)) {
         return { ok: false, error: `invalid group action "${action}"` };
       }
@@ -205,8 +224,17 @@ export const AGENT_TOOL_REGISTRY: Readonly<Record<string, AgentToolSpec>> = Obje
     },
     resolveRiskLevel: (args) => {
       const action = String(args.action || 'list').trim().toLowerCase();
-      if (action === 'list') return 'read';
-      if (action === 'kick_member' || action === 'group_mention') return 'approval';
+      if (action === 'list' || action === 'group_summary') return 'read';
+      if (
+        action === 'kick_member' ||
+        action === 'demote_member' ||
+        action === 'mute_lock' ||
+        action === 'group_mention' ||
+        action === 'tagall' ||
+        action === 'hidetag'
+      ) {
+        return 'approval';
+      }
       return 'write';
     },
   },

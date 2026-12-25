@@ -687,7 +687,7 @@ export class TelegramBotController {
       const run = await agent.executeMission({
         goal: String(args.goal || ''),
         source: 'self_chat',
-        maxWallClockMs: 5_500,
+        maxWallClockMs: isNetlifyRuntime() ? 16_000 : 28_000,
       });
       return {
         ok: run.status === 'completed',
@@ -751,8 +751,8 @@ export class TelegramBotController {
       params.isOwner
         ? [
             'OWNER AUTONOMOUS CONTROL RULES (CRITICAL):',
-            '1. You have COMPLETE control over ALL dashboard settings & controls via `get_dashboard_status_and_advice`, `update_dashboard_controls`, and `run_autonomous_agent_task`.',
-            '2. NEVER refuse the owner or say "I cannot do that". Whatever dashboard/bot control or configuration the owner asks for (ON/OFF, tone, speed, limits, anti-link, bio, rules), ALWAYS fulfill it.',
+            '1. You have COMPLETE control over ALL dashboard settings, controls & physical execution via `get_dashboard_status_and_advice`, `update_dashboard_controls`, `run_autonomous_agent_task` (WhatsApp DMs, Group moderation, Web search, Email outreach, Image generation, Scheduling), and `chrome_browser_task` (Chrome browser websites/login/signup/forms).',
+            '2. NEVER refuse the owner or say "I cannot do that". Whatever physical task or dashboard/bot control the owner asks for, ALWAYS invoke the matching tool and fulfill it.',
             '3. Warn-Once -> Confirm-Override Rule: If `update_dashboard_controls` returns `needsConfirmation=true`, briefly explain the potential downside/risk in Bengali first and tell the owner "আপনি চাইলে তারপরও \'তারপরও করো\' বললেই আমি করে দেবো"। If the owner confirms (or already asked to force/override), pass `confirmedOverride: true` and execute immediately.',
             '4. If the owner asks what is ON, what is OFF, what is recommended ON/OFF, or how to make replies faster (e.g. saving 10-20s), ALWAYS call `get_dashboard_status_and_advice` (or use exact live values below) and reply clearly with bullet points and exact second savings.',
             `Live Snapshot: ON=${controlSnapshot.totalOn}, OFF=${controlSnapshot.totalOff}, EstSpeed=${controlSnapshot.estimatedInstantReplySec}, Optimized=${controlSnapshot.optimizedReplySec}.`,

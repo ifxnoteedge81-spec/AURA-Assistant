@@ -150,7 +150,7 @@ const DEFAULT_STATUS: BotStatusResponse = {
     callAutoReplyEnabled: true,
     agentModeEnabled: true,
     agentMaxSteps: 5,
-    agentRequireApproval: true,
+    agentRequireApproval: false,
     dailyBriefingEnabled: true,
     configUpdatedAt: '',
   },

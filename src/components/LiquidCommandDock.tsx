@@ -317,7 +317,7 @@ export function LiquidCommandDock({
   const pendingCount = status?.pendingApprovalsCount || 0;
   const agentModeEnabled = config.agentModeEnabled !== false;
   const agentMaxSteps = Math.max(2, Math.min(6, Number(config.agentMaxSteps ?? 5)));
-  const agentRequireApproval = config.agentRequireApproval !== false;
+  const agentRequireApproval = config.agentRequireApproval === true;
   const dailyBriefingEnabled = config.dailyBriefingEnabled !== false;
 
   if (!open) {
