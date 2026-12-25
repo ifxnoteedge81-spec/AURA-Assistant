@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import pino from 'pino';
@@ -7,6 +8,7 @@ import { ThinkingLevel } from '@google/genai';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  decryptPollVote,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   isJidGroup,
@@ -193,6 +195,7 @@ import {
 import {
   HarnessSuite104,
   registerHarnessRoutes,
+  type PendingApprovalItem,
 } from './server/harnessSuite104.ts';
 import {
   AdaptiveAlgorithmEngine,
@@ -3079,58 +3082,11 @@ async function executeZeroTokenSelfChatTurn(params: {
     saveAndStartContact: async (saveParams) => saveUnsavedContactAndStartChat(saveParams),
     getPendingApprovals: () => harnessSuite.getApprovals(),
     resolveApproval: async (id: string, approve: boolean) => {
-      const resolved = harnessSuite.resolveApproval(id, approve);
-      if (!resolved) {
-        return { ok: false, message: `⚠️ অ্যাপ্রুভাল আইডি "${id}" পাওয়া যায়নি বা আগেই প্রক্রিয়া সম্পন্ন হয়েছে।` };
-      }
-      if (!approve) {
-        liquidControlEngine.recordAudit({
-          source: 'self_chat',
-          goal: `Reject ${id}`,
-          providerUsed: 'zero_token',
-          modelUsed: 'approval_gate_101',
-          latencyMs: 1,
-          toolsUsed: ['approval_resolve'],
-          snapshotId: null,
-          status: 'completed',
-          summary: `Rejected ${resolved.contactName}`,
-        });
-        return { ok: true, message: `🛑 *বাতিল করা হয়েছে:* ${resolved.id} (${resolved.contactName})` };
-      }
-      if (resolved.actionPayload && autonomousAgentEngine) {
-        const execRes = await autonomousAgentEngine.executeApprovedToolAction(
-          resolved.actionPayload.toolName,
-          resolved.actionPayload.args
-        );
-        liquidControlEngine.recordAudit({
-          source: 'self_chat',
-          goal: `Approve & execute ${resolved.actionPayload.toolName} (${id})`,
-          providerUsed: 'zero_token',
-          modelUsed: 'approval_gate_101',
-          latencyMs: 1,
-          toolsUsed: [resolved.actionPayload.toolName],
-          snapshotId: null,
-          status: execRes.ok ? 'completed' : 'failed',
-          summary: execRes.summary,
-        });
-        return {
-          ok: execRes.ok,
-          message: execRes.ok
-            ? `✅ *অনুমোদিত ও বাস্তবায়িত (${resolved.id}):* ${resolved.contactName}\n• ${execRes.summary}`
-            : `⚠️ *অনুমোদিত কিন্তু কার্যকর হয়নি (${resolved.id}):* ${execRes.summary}`,
-        };
-      }
-      if (resolved.jid.startsWith('agent:')) {
-        return {
-          ok: true,
-          message: `✅ *অনুমোদিত হয়েছে (${resolved.id}):* ${resolved.contactName}\n_${resolved.draftText.slice(0, 140)}_`,
-        };
-      }
-      if (currentSocket && botStatus === 'connected') {
-        await sendTrackedMessage(currentSocket, resolved.jid, { text: resolved.draftText }, { bypassHarnessApproval: true });
-        return { ok: true, message: `✅ *অনুমোদিত ও পাঠানো হয়েছে (${resolved.id})* → ${resolved.contactName}` };
-      }
-      return { ok: true, message: `✅ *অনুমোদিত হয়েছে (${resolved.id}):* WhatsApp কানেক্ট না থাকায় পাঠানো যায়নি।` };
+      const outcome = await resolveApprovalDecision(id, approve, 'self_chat');
+      return {
+        ok: outcome.ok,
+        message: outcome.message,
+      };
     },
   });
 
@@ -3520,6 +3476,327 @@ async function sendTrackedMessage(
     }
     throw err;
   }
+}
+
+function getOwnerSelfChatJid(sock: WASocket | null): string {
+  const pn = normalizePhoneForWa(sock?.user?.id || currentPairingPhone);
+  if (pn) return `${pn}@s.whatsapp.net`;
+  const rawUser = sock?.user?.id ? jidNormalizedUser(sock.user.id) : '';
+  return rawUser || '';
+}
+
+function trackBotSentMsgId(id: string | null | undefined) {
+  if (!id) return;
+  botSentMessageIds.add(id);
+  if (botSentMessageIds.size > 500) {
+    const first = botSentMessageIds.values().next().value;
+    if (first) botSentMessageIds.delete(first);
+  }
+}
+
+function parseOwnerApprovalReplyDecision(rawText: string): boolean | null {
+  const clean = String(rawText || '').trim();
+  if (!clean) return null;
+  if (
+    /^(?:✅|👍|✔|👌|💯|ok|okay|yes|y|yep|yeah|approve|approved|accept|confirm|do it|send|go|হ্যাঁ|হ্যা|হা|অ্যাপ্রুভ|অনুমোদন|করো|কর|পাঠাও|পাঠিয়ে\s*দাও|ঠিক\s*আছে)$/iu.test(
+      clean
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:❌|👎|✖|🚫|🛑|no|n|nope|reject|rejected|cancel|decline|stop|abort|না|বাতিল|বাতিল\s*করো|বন্ধ|পাঠাবেন?\s*না|করবেন?\s*না)$/iu.test(
+      clean
+    )
+  ) {
+    return false;
+  }
+  return null;
+}
+
+function decodeWhatsAppPollApprovalDecision(params: {
+  item: PendingApprovalItem;
+  sock: WASocket;
+  remoteJid: string;
+  pollUpdateMsg: proto.Message.IPollUpdateMessage;
+}): boolean | null {
+  const { item, sock, remoteJid, pollUpdateMsg } = params;
+  if (!item.pollEncKeyBase64 || !item.pollOptions || item.pollOptions.length < 2) return null;
+  if (!pollUpdateMsg.vote?.encPayload || !pollUpdateMsg.vote?.encIv) return null;
+  const pollMsgId = pollUpdateMsg.pollCreationMessageKey?.id || item.pollMessageId || '';
+  if (!pollMsgId) return null;
+
+  const encKey = Buffer.from(item.pollEncKeyBase64, 'base64');
+  const candidateJids = Array.from(
+    new Set(
+      [
+        sock.user?.id ? jidNormalizedUser(sock.user.id) : '',
+        (sock.user as { lid?: string } | undefined)?.lid
+          ? jidNormalizedUser((sock.user as { lid?: string }).lid!)
+          : '',
+        remoteJid ? jidNormalizedUser(remoteJid) : '',
+        getOwnerSelfChatJid(sock),
+      ].filter(Boolean)
+    )
+  );
+
+  for (const creatorJid of candidateJids) {
+    for (const voterJid of candidateJids) {
+      try {
+        const decrypted = decryptPollVote(
+          {
+            encPayload: pollUpdateMsg.vote.encPayload,
+            encIv: pollUpdateMsg.vote.encIv,
+          },
+          {
+            pollCreatorJid: creatorJid,
+            pollMsgId,
+            pollEncKey: encKey,
+            voterJid,
+          }
+        );
+        const selectedHex = new Set(
+          (decrypted.selectedOptions || []).map((opt) => Buffer.from(opt).toString('hex'))
+        );
+        if (selectedHex.size === 0) continue;
+        const approveHex = crypto
+          .createHash('sha256')
+          .update(Buffer.from(item.pollOptions[0]))
+          .digest('hex');
+        const rejectHex = crypto
+          .createHash('sha256')
+          .update(Buffer.from(item.pollOptions[1]))
+          .digest('hex');
+        if (selectedHex.has(approveHex)) return true;
+        if (selectedHex.has(rejectHex)) return false;
+      } catch {
+        // Try next creator/voter JID permutation
+      }
+    }
+  }
+  return null;
+}
+
+async function dispatchWhatsAppApprovalCard(
+  item: PendingApprovalItem
+): Promise<{ cardSent: boolean; pollSent: boolean }> {
+  if (!item || item.status !== 'pending') {
+    return { cardSent: false, pollSent: false };
+  }
+  if (item.cardMessageId || item.pollMessageId) {
+    return { cardSent: Boolean(item.cardMessageId), pollSent: Boolean(item.pollMessageId) };
+  }
+  const sock = currentSocket;
+  if (!sock || botStatus !== 'connected') {
+    return { cardSent: false, pollSent: false };
+  }
+  const selfJid = getOwnerSelfChatJid(sock);
+  if (!selfJid) {
+    return { cardSent: false, pollSent: false };
+  }
+
+  const toolLabel = item.actionPayload?.toolName || (item.jid.startsWith('agent:') ? item.jid.slice(6) : 'outbound_reply');
+  const cardText = [
+    '🛡️ *OWNER APPROVAL CARD*',
+    '━━━━━━━━━━━━━━━━━━',
+    `• কাজ: *${toolLabel}*`,
+    `• টার্গেট: *${item.contactName}*`,
+    `• কারণ: ${item.reason}`,
+    `• প্রিভিউ: _${item.draftText.slice(0, 220)}_`,
+    `• আইডি: \`${item.id}\``,
+    '━━━━━━━━━━━━━━━━━━',
+    '👆 অনুমোদন দিতে নিচের *Poll*-এ ট্যাপ করুন, অথবা এই কার্ডে *👍* রিঅ্যাকশন দিন / সোয়াইপ-রিপ্লাই করে *হ্যাঁ* লিখুন (বাতিল করতে *👎* বা *না*)।',
+  ].join('\n');
+
+  let cardMessageId: string | undefined;
+  let pollMessageId: string | undefined;
+  let pollEncKeyBase64: string | undefined;
+  const pollOptions = [`✅ Approve (${item.id.slice(-6)})`, `❌ Reject (${item.id.slice(-6)})`];
+
+  try {
+    recentSelfBotTextCache.set(`${selfJid}|${cardText.slice(0, 80)}`, Date.now() + 25_000);
+    const cardSent = await sock.sendMessage(selfJid, { text: cardText });
+    cardMessageId = cardSent?.key?.id || undefined;
+    trackBotSentMsgId(cardMessageId);
+  } catch (err) {
+    pushLog('system', 'Approval Card', `Text card failed: ${(err as Error).message.slice(0, 90)}`, 'info');
+  }
+
+  try {
+    const pollSecret = crypto.randomBytes(32);
+    pollEncKeyBase64 = pollSecret.toString('base64');
+    const pollSent = await sock.sendMessage(selfJid, {
+      poll: {
+        name: `🛡️ অনুমোদন দিন: ${item.contactName.slice(0, 46)} (${toolLabel})`,
+        values: pollOptions,
+        selectableCount: 1,
+        messageSecret: pollSecret,
+      },
+    });
+    pollMessageId = pollSent?.key?.id || undefined;
+    trackBotSentMsgId(pollMessageId);
+  } catch (err) {
+    pushLog('system', 'Approval Poll', `Poll card failed: ${(err as Error).message.slice(0, 90)}`, 'info');
+  }
+
+  if (cardMessageId || pollMessageId) {
+    harnessSuite.attachApprovalCardMetadata(item.id, {
+      cardMessageId,
+      pollMessageId,
+      pollOptions,
+      pollEncKeyBase64,
+    });
+    pushLog(
+      'system',
+      'Approval Card',
+      `Sent Self-Chat card (${item.id}) [text=${Boolean(cardMessageId)}, poll=${Boolean(pollMessageId)}]`,
+      'success'
+    );
+  }
+
+  return { cardSent: Boolean(cardMessageId), pollSent: Boolean(pollMessageId) };
+}
+
+async function resolveApprovalDecision(
+  id: string,
+  approve: boolean,
+  auditSource: 'self_chat' | 'dashboard' | 'schedule' = 'dashboard'
+): Promise<{
+  ok: boolean;
+  approval?: PendingApprovalItem;
+  delivered: boolean;
+  executionOk: boolean;
+  executionSummary: string;
+  message: string;
+}> {
+  const resolved = harnessSuite.resolveApproval(id, approve);
+  if (!resolved) {
+    return {
+      ok: false,
+      delivered: false,
+      executionOk: false,
+      executionSummary: 'Not found or already resolved',
+      message: `⚠️ অ্যাপ্রুভাল আইডি "${id}" পাওয়া যায়নি বা আগেই প্রক্রিয়া সম্পন্ন হয়েছে।`,
+    };
+  }
+
+  if (!approve) {
+    liquidControlEngine.recordAudit({
+      source: auditSource,
+      goal: `Reject ${id}`,
+      providerUsed: 'zero_token',
+      modelUsed: 'approval_gate_101',
+      latencyMs: 1,
+      toolsUsed: ['approval_resolve'],
+      snapshotId: null,
+      status: 'completed',
+      summary: `Rejected ${resolved.contactName}`,
+    });
+    return {
+      ok: true,
+      approval: resolved,
+      delivered: false,
+      executionOk: true,
+      executionSummary: `Rejected ${resolved.contactName}`,
+      message: `🛑 *বাতিল করা হয়েছে (${resolved.id}):* ${resolved.contactName}`,
+    };
+  }
+
+  let delivered = false;
+  let executionOk = false;
+  let executionSummary = '';
+
+  if (resolved.actionPayload && autonomousAgentEngine) {
+    const execRes = await autonomousAgentEngine.executeApprovedToolAction(
+      resolved.actionPayload.toolName,
+      resolved.actionPayload.args
+    );
+    executionOk = execRes.ok;
+    delivered = execRes.ok;
+    executionSummary = execRes.summary;
+  } else if (!resolved.jid.startsWith('agent:') && currentSocket && botStatus === 'connected') {
+    try {
+      const sent = await sendTrackedMessage(
+        currentSocket,
+        resolved.jid,
+        { text: resolved.draftText },
+        { bypassHarnessApproval: true }
+      );
+      delivered = Boolean(sent);
+      executionOk = Boolean(sent);
+      executionSummary = sent
+        ? `Sent WhatsApp text to ${resolved.contactName}`
+        : `WhatsApp send did not complete for ${resolved.contactName}`;
+    } catch (err) {
+      delivered = false;
+      executionOk = false;
+      executionSummary = (err as Error).message || 'send failed';
+    }
+  } else {
+    executionOk = true;
+    executionSummary = resolved.jid.startsWith('agent:')
+      ? `Approved ${resolved.contactName} (no executable payload attached)`
+      : 'Approved (WhatsApp not connected)';
+  }
+
+  liquidControlEngine.recordAudit({
+    source: auditSource,
+    goal: `Approve & execute ${resolved.actionPayload?.toolName || 'reply'} (${id})`,
+    providerUsed: 'zero_token',
+    modelUsed: 'approval_gate_101',
+    latencyMs: 1,
+    toolsUsed: [resolved.actionPayload?.toolName || 'approval_resolve'],
+    snapshotId: null,
+    status: executionOk ? 'completed' : 'failed',
+    summary: executionSummary || `Approved ${resolved.contactName}`,
+  });
+
+  const message = resolved.actionPayload
+    ? executionOk
+      ? `✅ *অনুমোদিত ও বাস্তবায়িত (${resolved.id}):* ${resolved.contactName}\n• ${executionSummary}`
+      : `⚠️ *অনুমোদিত কিন্তু কার্যকর হয়নি (${resolved.id}):* ${executionSummary}`
+    : delivered
+      ? `✅ *অনুমোদিত ও পাঠানো হয়েছে (${resolved.id})* → ${resolved.contactName}`
+      : `⚠️ *অনুমোদিত (${resolved.id}):* ${executionSummary}`;
+
+  return {
+    ok: executionOk,
+    approval: resolved,
+    delivered,
+    executionOk,
+    executionSummary,
+    message,
+  };
+}
+
+async function executeAndReportWhatsAppApprovalCardDecision(
+  sock: WASocket,
+  remoteJid: string,
+  approvalId: string,
+  approve: boolean,
+  quotedMsg?: WAMessage
+) {
+  const outcome = await resolveApprovalDecision(approvalId, approve, 'self_chat');
+  const replyText = outcome.message;
+  recentSelfBotTextCache.set(`${remoteJid}|${replyText.slice(0, 80)}`, Date.now() + 25_000);
+  const sent = await sendTrackedMessage(
+    sock,
+    remoteJid,
+    { text: replyText },
+    quotedMsg ? { quoted: quotedMsg, bypassHarnessApproval: true } : { bypassHarnessApproval: true }
+  );
+  trackBotSentMsgId(sent?.key?.id);
+  recordSelfChatTurn({
+    role: 'assistant',
+    text: replyText,
+    actionSummary: `${approve ? 'Approved' : 'Rejected'} ${approvalId} via WhatsApp Card`,
+  });
+  pushLog(
+    'autoreply',
+    'Approval Card',
+    `${approve ? 'Approved' : 'Rejected'} ${approvalId} directly from WhatsApp Self-Chat`,
+    outcome.ok ? 'success' : 'error'
+  );
 }
 
 async function ensureChatMemoryHydrated(
@@ -4751,12 +5028,64 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
   const isSelfChatTarget =
     !isGroup && (matchesSelfDigits(selfRemoteDigits) || matchesSelfDigits(selfRemoteAltDigits));
 
-  // Self-Chat ("Message Yourself") direct Owner Copilot + Zero-Token Video Diagnostics
+  // Self-Chat ("Message Yourself") direct Owner Copilot + Approval Card Handler (Poll / Reaction / Swipe-Reply)
   if (isSelfChatTarget && msg.key.fromMe) {
     const msgId = msg.key.id || '';
-    if ((msgId && botSentMessageIds.has(msgId)) || isIncomingReaction) {
+    if (msgId && botSentMessageIds.has(msgId)) {
       return;
     }
+
+    // Card Handler A: Native 1-Tap Poll Vote on Approval Card Poll
+    const pollUpdateMsg = unwrappedMsg?.pollUpdateMessage || msg.message?.pollUpdateMessage;
+    if (pollUpdateMsg?.pollCreationMessageKey?.id && pollUpdateMsg?.vote) {
+      if (msgId) {
+        if (processedSelfMsgIds.get(msgId)) return;
+        processedSelfMsgIds.set(msgId, Date.now() + 10 * 60_000);
+      }
+      const matchedPollCard = harnessSuite.findPendingApprovalByMessageId(
+        pollUpdateMsg.pollCreationMessageKey.id
+      );
+      if (matchedPollCard) {
+        const decision = decodeWhatsAppPollApprovalDecision({
+          item: matchedPollCard,
+          sock,
+          remoteJid,
+          pollUpdateMsg,
+        });
+        if (decision !== null) {
+          await executeAndReportWhatsAppApprovalCardDecision(
+            sock,
+            remoteJid,
+            matchedPollCard.id,
+            decision
+          );
+        }
+      }
+      return;
+    }
+
+    // Card Handler B: Emoji Reaction (👍/✅ = Approve, 👎/❌ = Reject) on Approval Card or Poll
+    if (isIncomingReaction) {
+      const reactMsg = unwrappedMsg?.reactionMessage;
+      const targetReactMsgId = reactMsg?.key?.id || '';
+      const emoji = (reactMsg?.text || '').trim();
+      if (targetReactMsgId && emoji) {
+        const matchedReactCard = harnessSuite.findPendingApprovalByMessageId(targetReactMsgId);
+        if (matchedReactCard) {
+          const decision = parseOwnerApprovalReplyDecision(emoji);
+          if (decision !== null) {
+            await executeAndReportWhatsAppApprovalCardDecision(
+              sock,
+              remoteJid,
+              matchedReactCard.id,
+              decision
+            );
+          }
+        }
+      }
+      return;
+    }
+
     const fpKey = `${remoteJid}|${text.slice(0, 80)}`;
     const fpExp = recentSelfBotTextCache.get(fpKey);
     if (fpExp && fpExp > Date.now()) {
@@ -4771,6 +5100,27 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       if (processedSelfMsgIds.size > 200) {
         const firstKey = processedSelfMsgIds.keys().next().value;
         if (firstKey) processedSelfMsgIds.delete(firstKey);
+      }
+    }
+
+    // Card Handler C: Swipe-Reply (Quoted Reply) on Approval Card or Poll ("হ্যাঁ"/"yes"/"ok" vs "না"/"no")
+    const quotedStanzaId = (
+      unwrappedMsg?.extendedTextMessage?.contextInfo as { stanzaId?: string } | undefined
+    )?.stanzaId;
+    if (quotedStanzaId && text) {
+      const matchedQuotedCard = harnessSuite.findPendingApprovalByMessageId(quotedStanzaId);
+      if (matchedQuotedCard) {
+        const decision = parseOwnerApprovalReplyDecision(text);
+        if (decision !== null) {
+          await executeAndReportWhatsAppApprovalCardDecision(
+            sock,
+            remoteJid,
+            matchedQuotedCard.id,
+            decision,
+            msg
+          );
+          return;
+        }
       }
     }
 
@@ -7162,16 +7512,26 @@ async function startBaileysConnection(phoneNumber?: string, resetBackoff = true)
     }
   });
 
-  // #054 Reaction Event Interpreter
+  // #054 Reaction Event Interpreter + Approval Card Fallback Listener
   sock.ev.on('messages.reaction', (reactions) => {
     if (currentSocket !== sock || isShuttingDown || !Array.isArray(reactions)) return;
     lastInboundEventAtMs = Date.now();
     inboundEventsCount += 1;
     for (const r of reactions) {
-      const emoji = r.reaction?.text || '';
+      const emoji = (r.reaction?.text || '').trim();
       const chatJid = r.key?.remoteJid || '';
+      const targetMsgId = r.key?.id || '';
       if (emoji && chatJid) {
         pushLog('autoreply', extractDigits(chatJid) || chatJid, `Reaction received (#054): ${emoji}`, 'info');
+      }
+      if (r.reaction?.key?.fromMe && targetMsgId && chatJid && emoji) {
+        const matched = harnessSuite.findPendingApprovalByMessageId(targetMsgId);
+        if (matched) {
+          const decision = parseOwnerApprovalReplyDecision(emoji);
+          if (decision !== null) {
+            void executeAndReportWhatsAppApprovalCardDecision(sock, chatJid, matched.id, decision);
+          }
+        }
       }
     }
   });
@@ -8116,6 +8476,38 @@ async function bootstrap() {
     enqueueApproval: (jid, contactName, draftText, reason, actionPayload) =>
       harnessSuite.enqueueApproval(jid, contactName, draftText, reason, actionPayload),
     getPendingApprovals: () => harnessSuite.getApprovals(),
+    sendApprovalCard: async ({ approvalId, targetLabel, draftText, reason }) => {
+      let item = approvalId
+        ? harnessSuite.getApprovals().find((a) => a.id === approvalId && a.status === 'pending') || null
+        : null;
+      if (!item && targetLabel && draftText) {
+        item = harnessSuite.enqueueApproval(
+          'agent:manual_approval_card',
+          targetLabel,
+          draftText,
+          reason || 'Owner approval card requested'
+        );
+      }
+      if (!item) {
+        return {
+          ok: false,
+          cardSent: false,
+          pollSent: false,
+          message: 'No matching pending approval found and insufficient details to create one.',
+        };
+      }
+      const dispatched = await dispatchWhatsAppApprovalCard(item);
+      return {
+        ok: dispatched.cardSent || dispatched.pollSent,
+        approvalId: item.id,
+        cardSent: dispatched.cardSent,
+        pollSent: dispatched.pollSent,
+        message:
+          dispatched.cardSent || dispatched.pollSent
+            ? `WhatsApp Approval Card sent to Self-Chat (${item.id}).`
+            : `Approval ${item.id} queued, but WhatsApp Self-Chat is not connected right now.`,
+      };
+    },
     tryAcquireActionLock: (scope, key, ttlMs) =>
       adaptiveEngine.tryAcquireIdempotencyKey(scope, key, ttlMs),
     releaseActionLock: (scope, key) => adaptiveEngine.releaseIdempotencyKey(scope, key),
@@ -8434,64 +8826,26 @@ async function bootstrap() {
   app.post('/api/liquid/approvals/:id/resolve', requireOwnerAuth, async (req, res) => {
     const id = String(req.params.id || '').trim();
     const approve = Boolean(req.body?.approve);
-    const resolved = harnessSuite.resolveApproval(id, approve);
-    if (!resolved) {
+    const outcome = await resolveApprovalDecision(id, approve, 'dashboard');
+    if (!outcome.approval) {
       res.status(404).json({ ok: false, error: 'অ্যাপ্রুভাল আইটেম পাওয়া যায়নি বা আগেই প্রক্রিয়া সম্পন্ন হয়েছে।' });
       return;
     }
-    let delivered = false;
-    let executionOk = !approve ? true : false;
-    let executionSummary = '';
-    if (approve && resolved.actionPayload && autonomousAgentEngine) {
-      const execRes = await autonomousAgentEngine.executeApprovedToolAction(
-        resolved.actionPayload.toolName,
-        resolved.actionPayload.args
-      );
-      executionOk = execRes.ok;
-      delivered = execRes.ok;
-      executionSummary = execRes.summary;
-    } else if (approve && !resolved.jid.startsWith('agent:') && currentSocket && botStatus === 'connected') {
-      try {
-        await sendTrackedMessage(
-          currentSocket,
-          resolved.jid,
-          { text: resolved.draftText },
-          { bypassHarnessApproval: true }
-        );
-        delivered = true;
-        executionOk = true;
-        executionSummary = `Sent WhatsApp text to ${resolved.contactName}`;
-      } catch (err) {
-        delivered = false;
-        executionOk = false;
-        executionSummary = (err as Error).message || 'send failed';
-      }
-    } else if (approve) {
-      executionOk = true;
-      executionSummary = resolved.jid.startsWith('agent:')
-        ? `Approved ${resolved.contactName} (no executable payload attached)`
-        : 'Approved (WhatsApp not connected)';
-    }
-    liquidControlEngine.recordAudit({
-      source: 'dashboard',
-      goal: `${approve ? 'Approve' : 'Reject'} ${id}`,
-      providerUsed: 'zero_token',
-      modelUsed: 'approval_gate_101',
-      latencyMs: 1,
-      toolsUsed: [resolved.actionPayload?.toolName || 'approval_resolve'],
-      snapshotId: null,
-      status: executionOk ? 'completed' : 'failed',
-      summary: executionSummary || `${approve ? 'Approved' : 'Rejected'} ${resolved.contactName}${delivered ? ' (executed)' : ''}`,
-    });
     res.json({
       ok: true,
-      approval: resolved,
-      delivered,
-      executionOk,
-      executionSummary,
+      approval: outcome.approval,
+      delivered: outcome.delivered,
+      executionOk: outcome.executionOk,
+      executionSummary: outcome.executionSummary,
       liquidStatus: buildLiquidStatusPayload(),
     });
   });
+
+  // Automatically push interactive WhatsApp Approval Card + 1-Tap Poll to Self-Chat whenever Queue 101 holds an action
+  harnessSuite.setOnApprovalQueued((item) => {
+    void dispatchWhatsAppApprovalCard(item);
+  });
+
   registerHarnessRoutes(app, harnessSuite, {
     sendText: async (jid: string, text: string) => {
       if (!currentSocket || botStatus !== 'connected') return false;

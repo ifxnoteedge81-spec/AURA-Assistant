@@ -185,6 +185,10 @@ export interface PendingApprovalItem {
     toolName: string;
     args: Record<string, unknown>;
   };
+  cardMessageId?: string;
+  pollMessageId?: string;
+  pollOptions?: string[];
+  pollEncKeyBase64?: string;
 }
 
 export interface CallLogItem {
@@ -1018,6 +1022,12 @@ export class HarnessSuite104 {
     this.schedulePersist();
   }
 
+  private onApprovalQueuedCb: ((item: PendingApprovalItem) => void) | null = null;
+
+  public setOnApprovalQueued(cb: ((item: PendingApprovalItem) => void) | null) {
+    this.onApprovalQueuedCb = cb;
+  }
+
   public enqueueApproval(
     jid: string,
     contactName: string,
@@ -1038,7 +1048,46 @@ export class HarnessSuite104 {
     this.state.pendingApprovals.unshift(item);
     if (this.state.pendingApprovals.length > 100) this.state.pendingApprovals.length = 100;
     this.schedulePersist();
+    if (this.onApprovalQueuedCb) {
+      const cb = this.onApprovalQueuedCb;
+      queueMicrotask(() => cb(item));
+    }
     return item;
+  }
+
+  public attachApprovalCardMetadata(
+    id: string,
+    meta: {
+      cardMessageId?: string;
+      pollMessageId?: string;
+      pollOptions?: string[];
+      pollEncKeyBase64?: string;
+    }
+  ): PendingApprovalItem | null {
+    const found = this.state.pendingApprovals.find((a) => a.id === id);
+    if (!found) return null;
+    if (meta.cardMessageId) found.cardMessageId = meta.cardMessageId;
+    if (meta.pollMessageId) found.pollMessageId = meta.pollMessageId;
+    if (Array.isArray(meta.pollOptions) && meta.pollOptions.length >= 2) {
+      found.pollOptions = meta.pollOptions.slice(0, 4);
+    }
+    if (meta.pollEncKeyBase64) found.pollEncKeyBase64 = meta.pollEncKeyBase64;
+    this.schedulePersist();
+    return found;
+  }
+
+  public findPendingApprovalByMessageId(msgId: string): PendingApprovalItem | null {
+    const clean = String(msgId || '').trim();
+    if (!clean) return null;
+    return (
+      this.state.pendingApprovals.find(
+        (a) => a.status === 'pending' && (a.cardMessageId === clean || a.pollMessageId === clean)
+      ) || null
+    );
+  }
+
+  public getLatestPendingApproval(): PendingApprovalItem | null {
+    return this.state.pendingApprovals.find((a) => a.status === 'pending') || null;
   }
 
   public getApprovals(): PendingApprovalItem[] {

@@ -859,13 +859,27 @@ export async function runZeroTokenSelfChatCopilot(
       nextPendingDraft: null,
     };
   }
-  const aprMatch = lower.match(/^(approve|অনুমোদন|অ্যাপ্রুভ|reject|বাতিল\s*করো|রিজেক্ট)\s+(apr_[a-z0-9_]+)$/iu);
+  const aprMatch = lower.match(/^(approve|অনুমোদন|অ্যাপ্রুভ|reject|বাতিল\s*করো|রিজেক্ট)(?:\s+(apr_[a-z0-9_]+|last|সর্বশেষ))?$/iu);
   if (aprMatch && ctx.resolveApproval) {
     const isApprove = /^(?:approve|অনুমোদন|অ্যাপ্রুভ)$/iu.test(aprMatch[1]);
-    const res = await ctx.resolveApproval(aprMatch[2], isApprove);
+    const explicitId = aprMatch[2] && aprMatch[2].startsWith('apr_') ? aprMatch[2] : '';
+    let targetId = explicitId;
+    if (!targetId && ctx.getPendingApprovals) {
+      const latest = ctx.getPendingApprovals().find((a) => a.status === 'pending');
+      targetId = latest?.id || '';
+    }
+    if (!targetId) {
+      return {
+        replyText: '✅ এই মুহূর্তে কোনো পেন্ডিং অ্যাপ্রুভাল কার্ড নেই!',
+        actionSummary: 'No pending approvals to resolve',
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+    const res = await ctx.resolveApproval(targetId, isApprove);
     return {
       replyText: res.message,
-      actionSummary: `${isApprove ? 'Approved' : 'Rejected'} ${aprMatch[2]}`,
+      actionSummary: `${isApprove ? 'Approved' : 'Rejected'} ${targetId}`,
       tokensUsed: 0,
       nextPendingDraft: null,
     };

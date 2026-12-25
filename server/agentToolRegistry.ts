@@ -275,6 +275,15 @@ export const AGENT_TOOL_REGISTRY: Readonly<Record<string, AgentToolSpec>> = Obje
     description: 'Inspect adaptive state machine, decision traces, override rate & idempotency metrics',
     validateArgs: () => okValidation,
   },
+  send_approval_card: {
+    name: 'send_approval_card',
+    riskLevel: 'write',
+    description: 'Send an interactive WhatsApp Approval Card + 1-Tap Poll to owner Self-Chat for an action or pending approval ID',
+    validateArgs: (args) =>
+      isNonEmptyStr(args.approvalId) || (isNonEmptyStr(args.targetLabel) && isNonEmptyStr(args.draftText))
+        ? okValidation
+        : { ok: false, error: 'approvalId OR (targetLabel and draftText) is required' },
+  },
   generate_image: {
     name: 'generate_image',
     riskLevel: 'write',

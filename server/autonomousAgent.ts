@@ -209,6 +209,12 @@ export interface AutonomousAgentAdapters {
     createdAt: string;
     status: string;
   }>;
+  sendApprovalCard?: (params: {
+    approvalId?: string;
+    targetLabel?: string;
+    draftText?: string;
+    reason?: string;
+  }) => Promise<{ ok: boolean; approvalId?: string; cardSent: boolean; pollSent: boolean; message: string }>;
   tryAcquireActionLock?: (scope: string, key: string, ttlMs?: number) => boolean;
   releaseActionLock?: (scope: string, key: string) => void;
   getAlgoStatus?: () => Record<string, unknown>;
@@ -449,6 +455,20 @@ const AGENT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {},
+    },
+  },
+  {
+    name: 'send_approval_card',
+    description:
+      'Send an interactive WhatsApp Approval Card (with 1-tap Poll, emoji reaction, and swipe-reply support) directly to the owner Self-Chat for an existing pending approval ID or a new action confirmation.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        approvalId: { type: Type.STRING, description: 'Existing pending approval ID (e.g. apr_...).' },
+        targetLabel: { type: Type.STRING, description: 'Target name/phone/group when creating a new card.' },
+        draftText: { type: Type.STRING, description: 'Preview of the action or message to approve.' },
+        reason: { type: Type.STRING, description: 'Why owner approval is requested.' },
+      },
     },
   },
   {
@@ -1497,6 +1517,23 @@ export class AutonomousAgentEngine {
           };
         }
 
+        case 'send_approval_card': {
+          if (!this.adapters.sendApprovalCard) {
+            return { ok: false, summary: 'WhatsApp Approval Card adapter not wired.', data: {} };
+          }
+          const cardRes = await this.adapters.sendApprovalCard({
+            approvalId: typeof args.approvalId === 'string' ? args.approvalId.trim() : undefined,
+            targetLabel: typeof args.targetLabel === 'string' ? args.targetLabel.trim() : undefined,
+            draftText: typeof args.draftText === 'string' ? args.draftText.trim() : undefined,
+            reason: typeof args.reason === 'string' ? args.reason.trim() : undefined,
+          });
+          return {
+            ok: cardRes.ok,
+            summary: cardRes.message,
+            data: cardRes as unknown as Record<string, unknown>,
+          };
+        }
+
         default:
           return { ok: false, summary: `Unknown tool: ${toolName}`, data: {} };
       }
@@ -1661,7 +1698,7 @@ export class AutonomousAgentEngine {
           approvalId: apr.id,
           toolName,
           targetLabel,
-          instruction: 'Inform the owner in Bengali that this risky/outbound action was placed in the Pending Approval Queue (101) and can be approved from the Liquid Control Dock or by replying "approve ' + apr.id + '".',
+          instruction: 'Inform the owner in Bengali that an interactive WhatsApp Approval Card + 1-Tap Poll has been sent directly to Self-Chat (ID: ' + apr.id + '). They can tap ✅ Approve in the Poll, react 👍 on the card, swipe-reply "হ্যাঁ", or type "approve ' + apr.id + '".',
         },
         riskLevel,
         latencyMs,
