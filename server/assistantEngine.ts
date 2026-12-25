@@ -123,6 +123,7 @@ export interface AssistantConfigFields {
   agentModeEnabled?: boolean;
   agentMaxSteps?: number;
   agentRequireApproval?: boolean;
+  dailyBriefingEnabled?: boolean;
   configUpdatedAt?: string;
 }
 

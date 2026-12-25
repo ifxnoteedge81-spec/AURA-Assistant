@@ -62,6 +62,7 @@ export interface AgentRunRecord {
   tokensUsed: number;
   loopBreakerTripped?: boolean;
   queuedApprovalsCount?: number;
+  dryRun?: boolean;
   steps: AgentExecutionStep[];
   finalReport: string;
   error?: string;
@@ -169,7 +170,8 @@ export interface AutonomousAgentAdapters {
     jid: string,
     contactName: string,
     draftText: string,
-    reason: string
+    reason: string,
+    actionPayload?: { toolName: string; args: Record<string, unknown> }
   ) => { id: string; status: string };
   getPendingApprovals?: () => Array<{
     id: string;
@@ -397,6 +399,7 @@ const AGENT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
         agentModeEnabled: { type: Type.BOOLEAN, description: 'Enable/disable bounded multi-step agent loop' },
         agentMaxSteps: { type: Type.NUMBER, description: 'Max bounded steps per mission (2 to 6)' },
         agentRequireApproval: { type: Type.BOOLEAN, description: 'Require owner approval queue before outbound/destructive tools' },
+        dailyBriefingEnabled: { type: Type.BOOLEAN, description: 'Send zero-token morning/night briefing to Self-Chat at 09:00 and 22:00 Asia/Dhaka' },
         ownerName: { type: Type.STRING },
         ownerProfession: { type: Type.STRING },
         ownerLocation: { type: Type.STRING },
@@ -1427,7 +1430,8 @@ export class AutonomousAgentEngine {
     toolName: string,
     args: Record<string, unknown>,
     loopBreaker: ToolLoopBreaker,
-    run: AgentRunRecord
+    run: AgentRunRecord,
+    options?: { dryRun?: boolean }
   ): Promise<{
     ok: boolean;
     summary: string;
@@ -1436,6 +1440,7 @@ export class AutonomousAgentEngine {
     latencyMs: number;
     loopBreakerTripped?: boolean;
     queuedForApproval?: boolean;
+    dryRunSimulated?: boolean;
   }> {
     const startedAt = Date.now();
     const spec = getRegisteredTool(toolName);
@@ -1506,6 +1511,29 @@ export class AutonomousAgentEngine {
       };
     }
 
+    // 3b. Dry-Run Preview Mode: simulate write/approval tools without mutating state, locking, or sending
+    if (options?.dryRun && (riskLevel === 'write' || riskLevel === 'approval')) {
+      const previewArgs = compactJsonForContext(args || {}, 180);
+      const summary = `[DRY-RUN] Would run ${toolName} (${riskLevel}): ${previewArgs}`;
+      const latencyMs = recordStep({ riskLevel, ok: true, summary });
+      return {
+        ok: true,
+        summary,
+        data: {
+          dryRun: true,
+          simulated: true,
+          toolName,
+          riskLevel,
+          wouldExecuteArgs: redactSecretsDeep(args || {}),
+          instruction:
+            'Report concisely in Bengali that this action was ONLY simulated (DRY-RUN preview) and NOT applied. Ask if the owner wants to run it for real.',
+        },
+        riskLevel,
+        latencyMs,
+        dryRunSimulated: true,
+      };
+    }
+
     // 4. Mandatory Approval Gate for outbound/destructive actions
     const cfg = this.adapters.getBotConfig();
     const requireApproval = cfg.agentRequireApproval !== false;
@@ -1524,7 +1552,11 @@ export class AutonomousAgentEngine {
         `agent:${toolName}`,
         targetLabel.slice(0, 80),
         redactSecretsString(draftText),
-        `Approval Gate held "${toolName}" (${riskLevel}) for owner review.`
+        `Approval Gate held "${toolName}" (${riskLevel}) for owner review.`,
+        {
+          toolName,
+          args: redactSecretsDeep(args || {}),
+        }
       );
       run.queuedApprovalsCount = (run.queuedApprovalsCount || 0) + 1;
       const summary = `Held in Approval Queue (${apr.id}): ${toolName} -> ${targetLabel}. Owner approval required.`;
@@ -1581,14 +1613,63 @@ export class AutonomousAgentEngine {
     };
   }
 
+  /**
+   * Executes a previously queued Approval-Gate tool action once the owner explicitly approves it.
+   * Re-validates against allowlist + input schema and enforces an idempotency lock to stop double-sends.
+   */
+  public async executeApprovedToolAction(
+    toolName: string,
+    args: Record<string, unknown>
+  ): Promise<{
+    ok: boolean;
+    summary: string;
+    data: Record<string, unknown>;
+    riskLevel: AgentToolRiskLevel;
+  }> {
+    const spec = getRegisteredTool(toolName);
+    if (!spec) {
+      const summary = `Blocked non-allowlisted approved tool: "${toolName}"`;
+      return { ok: false, summary, data: { error: summary }, riskLevel: 'approval' };
+    }
+    const riskLevel = resolveToolRiskLevel(spec, args || {});
+    const validation = spec.validateArgs(args || {});
+    if (!validation.ok) {
+      const summary = `Invalid approved args for ${toolName}: ${validation.error || 'validation failed'}`;
+      return { ok: false, summary, data: { error: summary }, riskLevel };
+    }
+
+    const lockKey = canonicalArgsKey(toolName, args || {});
+    let acquiredLock = false;
+    if (this.adapters.tryAcquireActionLock) {
+      acquiredLock = this.adapters.tryAcquireActionLock('agent_approved', lockKey, 30_000);
+      if (!acquiredLock) {
+        const summary = `Skipped duplicate approved execution for ${toolName} (already executed within 30s).`;
+        return { ok: false, summary, data: { error: summary, duplicateBlocked: true }, riskLevel };
+      }
+    }
+
+    const rawRes = await this.executeToolCall(toolName, args || {});
+    if (!rawRes.ok && acquiredLock && this.adapters.releaseActionLock) {
+      this.adapters.releaseActionLock('agent_approved', lockKey);
+    }
+    return {
+      ok: rawRes.ok,
+      summary: redactSecretsString(rawRes.summary).slice(0, 220),
+      data: redactSecretsDeep(rawRes.data || {}),
+      riskLevel,
+    };
+  }
+
   public async executeMission(params: {
     goal: string;
     source: 'self_chat' | 'dashboard' | 'schedule';
+    dryRun?: boolean;
     maxWallClockMs?: number;
     preassignedRunId?: string;
   }): Promise<AgentRunRecord> {
     await this.hydrateFromCloud(false);
     const cleanGoal = params.goal.trim().slice(0, 1200);
+    const isDryRun = Boolean(params.dryRun);
     const run: AgentRunRecord = {
       id: params.preassignedRunId || `run_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       source: params.source,
@@ -1597,6 +1678,7 @@ export class AutonomousAgentEngine {
       providerUsed: 'hybrid',
       modelUsed: 'initializing',
       tokensUsed: 0,
+      ...(isDryRun ? { dryRun: true } : {}),
       steps: [],
       finalReport: '',
       startedAt: new Date().toISOString(),
@@ -1639,6 +1721,11 @@ export class AutonomousAgentEngine {
       '7. When asked to undo / restore / revert settings ("আগের মতো করে দাও", "undo", "rollback"), call `rollback_settings`.',
       '8. When asked about the Dynamic Liquid Engine, permanent safety guards, or router ranking, call `liquid_control_status`.',
       '9. Use tools sequentially, NEVER fabricate results, and write the final report clearly in Bengali.',
+      ...(isDryRun
+        ? [
+            'DRY-RUN PREVIEW MODE IS ACTIVE: Do NOT tell the owner that any setting changed or message was sent. Present a clear Bangla preview of exactly what WOULD change or be executed, and note that zero changes were applied.',
+          ]
+        : []),
     ].join('\n');
 
     const availableMap: Record<LiquidProviderId, boolean> = {
@@ -1777,7 +1864,8 @@ export class AutonomousAgentEngine {
                     call.name || '',
                     argsObj,
                     loopBreaker,
-                    run
+                    run,
+                    { dryRun: isDryRun }
                   );
                   responseParts.push({
                     functionResponse: {
@@ -1908,7 +1996,8 @@ export class AutonomousAgentEngine {
                 parsed.tool,
                 parsed.args || {},
                 loopBreaker,
-                run
+                run,
+                { dryRun: isDryRun }
               );
               history.push(
                 `Step ${step} Executed ${parsed.tool}: outcome=${toolRes.ok ? 'ok' : 'error'} | risk=${toolRes.riskLevel} | summary=${toolRes.summary} | data=${compactJsonForContext(toolRes.data, 1400)}`
@@ -1991,6 +2080,9 @@ export class AutonomousAgentEngine {
     } finally {
       if (this.activeRunId === run.id) {
         this.activeRunId = null;
+      }
+      if (isDryRun && run.finalReport && !/DRY-RUN/i.test(run.finalReport)) {
+        run.finalReport = `🧪 *[DRY-RUN প্রিভিউ — কোনো পরিবর্তন প্রয়োগ হয়নি]*\n${run.finalReport}`;
       }
       this.adapters.liquidControl?.recordAudit({
         source: params.source,

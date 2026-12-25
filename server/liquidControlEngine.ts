@@ -13,6 +13,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { adminLoadDocument, adminSaveDocument } from './firestoreAdmin.ts';
 
 export type LiquidProviderId = 'gemini' | 'openrouter' | 'groq' | 'huggingface';
 
@@ -201,13 +202,20 @@ function classifyCooldownMs(consecutiveFailures: number, errorText?: string): nu
 export class LiquidControlEngine {
   private readonly snapshotsFilePath: string;
   private readonly disableDiskIo: boolean;
+  private readonly disableCloudIo: boolean;
   private snapshots: LiquidConfigSnapshot[] = [];
   private audits: LiquidAuditEntry[] = [];
   private metrics: Record<LiquidProviderId, LiquidProviderMetrics>;
+  private lastCloudHydrateAtMs = 0;
 
-  constructor(options?: { snapshotsFilePath?: string; disableDiskIo?: boolean }) {
+  constructor(options?: {
+    snapshotsFilePath?: string;
+    disableDiskIo?: boolean;
+    disableCloudIo?: boolean;
+  }) {
     this.snapshotsFilePath = options?.snapshotsFilePath || DEFAULT_SNAPSHOTS_FILE;
     this.disableDiskIo = Boolean(options?.disableDiskIo);
+    this.disableCloudIo = Boolean(options?.disableCloudIo ?? options?.disableDiskIo);
     this.metrics = {
       gemini: this.createEmptyMetric('gemini'),
       openrouter: this.createEmptyMetric('openrouter'),
@@ -256,23 +264,111 @@ export class LiquidControlEngine {
   }
 
   public persistNow() {
-    if (this.disableDiskIo) return;
+    if (!this.disableDiskIo) {
+      try {
+        fs.writeFileSync(
+          this.snapshotsFilePath,
+          JSON.stringify(
+            {
+              snapshots: this.snapshots.slice(0, MAX_SNAPSHOTS),
+              audits: this.audits.slice(0, MAX_AUDITS),
+              updatedAt: new Date().toISOString(),
+            },
+            null,
+            2
+          ),
+          'utf8'
+        );
+      } catch {
+        // ignore disk errors on read-only environments
+      }
+    }
+    if (!this.disableCloudIo) {
+      void adminSaveDocument('bot_liquid_control', 'primary', {
+        snapshots: this.snapshots.slice(0, MAX_SNAPSHOTS),
+        audits: this.audits.slice(0, MAX_AUDITS),
+        updatedAt: new Date().toISOString(),
+      }).catch(() => false);
+    }
+  }
+
+  /**
+   * Restores Undo snapshots & recent audits from Firestore after Render restarts/redeploys.
+   * Merges cleanly by unique ID so neither local nor cloud history is lost.
+   */
+  public async hydrateFromCloud(force = false): Promise<{
+    restoredSnapshots: number;
+    restoredAudits: number;
+  }> {
+    if (this.disableCloudIo) {
+      return { restoredSnapshots: 0, restoredAudits: 0 };
+    }
+    const now = Date.now();
+    if (!force && now - this.lastCloudHydrateAtMs < 60_000) {
+      return { restoredSnapshots: 0, restoredAudits: 0 };
+    }
+    this.lastCloudHydrateAtMs = now;
     try {
-      fs.writeFileSync(
-        this.snapshotsFilePath,
-        JSON.stringify(
-          {
-            snapshots: this.snapshots.slice(0, MAX_SNAPSHOTS),
-            audits: this.audits.slice(0, MAX_AUDITS),
-            updatedAt: new Date().toISOString(),
-          },
-          null,
-          2
-        ),
-        'utf8'
-      );
+      const doc = await adminLoadDocument<{
+        snapshots?: LiquidConfigSnapshot[];
+        audits?: LiquidAuditEntry[];
+      }>('bot_liquid_control', 'primary');
+      if (!doc) return { restoredSnapshots: 0, restoredAudits: 0 };
+
+      let restoredSnapshots = 0;
+      if (Array.isArray(doc.snapshots)) {
+        const seenSnap = new Set(this.snapshots.map((s) => s.id));
+        const merged = [...this.snapshots];
+        for (const s of doc.snapshots) {
+          if (s && typeof s.id === 'string' && s.config && !seenSnap.has(s.id)) {
+            seenSnap.add(s.id);
+            merged.push(s);
+            restoredSnapshots += 1;
+          }
+        }
+        this.snapshots = merged
+          .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
+          .slice(0, MAX_SNAPSHOTS);
+      }
+
+      let restoredAudits = 0;
+      if (Array.isArray(doc.audits)) {
+        const seenAud = new Set(this.audits.map((a) => a.id));
+        const mergedAud = [...this.audits];
+        for (const a of doc.audits) {
+          if (a && typeof a.id === 'string' && !seenAud.has(a.id)) {
+            seenAud.add(a.id);
+            mergedAud.push(a);
+            restoredAudits += 1;
+          }
+        }
+        this.audits = mergedAud
+          .sort((a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || ''))
+          .slice(0, MAX_AUDITS);
+      }
+
+      if ((restoredSnapshots > 0 || restoredAudits > 0) && !this.disableDiskIo) {
+        try {
+          fs.writeFileSync(
+            this.snapshotsFilePath,
+            JSON.stringify(
+              {
+                snapshots: this.snapshots,
+                audits: this.audits,
+                updatedAt: new Date().toISOString(),
+              },
+              null,
+              2
+            ),
+            'utf8'
+          );
+        } catch {
+          // ignore
+        }
+      }
+      return { restoredSnapshots, restoredAudits };
     } catch {
-      // ignore disk errors on read-only environments
+      return { restoredSnapshots: 0, restoredAudits: 0 };
     }
   }
 
@@ -488,4 +584,75 @@ export class LiquidControlEngine {
       updatedAt: new Date().toISOString(),
     };
   }
+}
+
+export function getDhakaBriefingSlot(now: Date = new Date()): {
+  dateKey: string;
+  slot: 'morning' | 'night' | null;
+} {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Dhaka',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const year = parts.find((p) => p.type === 'year')?.value || '1970';
+  const month = parts.find((p) => p.type === 'month')?.value || '01';
+  const day = parts.find((p) => p.type === 'day')?.value || '01';
+  const rawHour = Number(parts.find((p) => p.type === 'hour')?.value || '0');
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const dateKey = `${year}-${month}-${day}`;
+  if (hour === 9) return { dateKey, slot: 'morning' };
+  if (hour === 22) return { dateKey, slot: 'night' };
+  return { dateKey, slot: null };
+}
+
+export function formatZeroTokenDailyBriefing(params: {
+  slotLabel: 'morning' | 'night' | 'manual';
+  botStatus: string;
+  dailyReplyCount: number;
+  dailyReplyLimit: number;
+  unreadNotesCount: number;
+  pendingApprovalsCount: number;
+  memoryRssMb: number;
+  selfPingOk: boolean | null;
+  snapshotsCount: number;
+  routerRanking: RankedLiquidProvider[];
+  dhakaTimeText?: string;
+}): string {
+  const header =
+    params.slotLabel === 'morning'
+      ? '🌅 *সকালের ডেইলি ব্রিফিং (০-টোকেন)*'
+      : params.slotLabel === 'night'
+        ? '🌙 *রাতের ডেইলি ব্রিফিং (০-টোকেন)*'
+        : '📊 *তাৎক্ষণিক সিস্টেম ব্রিফিং (০-টোকেন)*';
+  const readyRouters = params.routerRanking
+    .filter((r) => r.status === 'ready')
+    .map((r) => r.provider);
+  const downRouters = params.routerRanking
+    .filter((r) => r.status === 'cooldown' || r.status === 'degraded')
+    .map((r) => `${r.provider}(${r.status})`);
+  const pingLabel =
+    params.selfPingOk === true
+      ? 'OK'
+      : params.selfPingOk === false
+        ? 'WARN'
+        : 'Pending';
+  return [
+    header,
+    params.dhakaTimeText ? `🕒 সময় (ঢাকা): *${params.dhakaTimeText}*` : '',
+    `• WhatsApp: *${params.botStatus}* · RAM: *${params.memoryRssMb} MB* · Self-Ping: *${pingLabel}*`,
+    `• আজকের রিপ্লাই: *${params.dailyReplyCount}/${params.dailyReplyLimit}*`,
+    `• আনরিড নোট: *${params.unreadNotesCount}টি* · পেন্ডিং অ্যাপ্রুভাল: *${params.pendingApprovalsCount}টি*`,
+    `• সচল রাউটার: *${readyRouters.length > 0 ? readyRouters.join(', ') : 'কোনোটি নেই'}*`,
+    downRouters.length > 0 ? `• ধীর/কুলডাউনে: *${downRouters.join(', ')}*` : '',
+    `• Undo ব্যাকআপ: *${params.snapshotsCount}টি*`,
+    params.pendingApprovalsCount > 0
+      ? '👉 পেন্ডিং দেখতে লিখুন *pending*'
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
 }

@@ -181,6 +181,10 @@ export interface PendingApprovalItem {
   reason: string;
   createdAt: string;
   status: 'pending' | 'approved' | 'rejected';
+  actionPayload?: {
+    toolName: string;
+    args: Record<string, unknown>;
+  };
 }
 
 export interface CallLogItem {
@@ -1014,7 +1018,13 @@ export class HarnessSuite104 {
     this.schedulePersist();
   }
 
-  public enqueueApproval(jid: string, contactName: string, draftText: string, reason: string): PendingApprovalItem {
+  public enqueueApproval(
+    jid: string,
+    contactName: string,
+    draftText: string,
+    reason: string,
+    actionPayload?: { toolName: string; args: Record<string, unknown> }
+  ): PendingApprovalItem {
     const item: PendingApprovalItem = {
       id: `apr_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
       jid,
@@ -1023,6 +1033,7 @@ export class HarnessSuite104 {
       reason,
       createdAt: new Date().toISOString(),
       status: 'pending',
+      ...(actionPayload ? { actionPayload } : {}),
     };
     this.state.pendingApprovals.unshift(item);
     if (this.state.pendingApprovals.length > 100) this.state.pendingApprovals.length = 100;
@@ -1036,7 +1047,7 @@ export class HarnessSuite104 {
 
   public resolveApproval(id: string, approve: boolean): PendingApprovalItem | null {
     const found = this.state.pendingApprovals.find((a) => a.id === id);
-    if (!found) return null;
+    if (!found || found.status !== 'pending') return null;
     found.status = approve ? 'approved' : 'rejected';
     this.schedulePersist();
     return found;

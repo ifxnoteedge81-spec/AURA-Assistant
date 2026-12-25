@@ -143,6 +143,7 @@ export interface BotConfig {
   agentModeEnabled?: boolean;
   agentMaxSteps?: number;
   agentRequireApproval?: boolean;
+  dailyBriefingEnabled?: boolean;
   contactPolicies?: ContactPolicyEntry[];
   fastReplyMode?: boolean;
   telegramInlineInstantMode?: boolean;

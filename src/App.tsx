@@ -151,6 +151,7 @@ const DEFAULT_STATUS: BotStatusResponse = {
     agentModeEnabled: true,
     agentMaxSteps: 5,
     agentRequireApproval: true,
+    dailyBriefingEnabled: true,
     configUpdatedAt: '',
   },
   logs: [],

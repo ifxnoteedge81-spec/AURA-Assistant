@@ -82,6 +82,7 @@ export interface ControlPatchInput {
   agentModeEnabled?: boolean;
   agentMaxSteps?: number;
   agentRequireApproval?: boolean;
+  dailyBriefingEnabled?: boolean;
   preset?: 'max_speed' | 'balanced' | 'ultra_safe';
   confirmedOverride?: boolean;
 }
@@ -731,6 +732,10 @@ export function buildPatchFromInput(
   if (typeof input.agentRequireApproval === 'boolean') {
     patch.agentRequireApproval = input.agentRequireApproval;
     changedLabels.push(`Agent Approval Gate -> ${input.agentRequireApproval ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.dailyBriefingEnabled === 'boolean') {
+    patch.dailyBriefingEnabled = input.dailyBriefingEnabled;
+    changedLabels.push(`Daily Briefing -> ${input.dailyBriefingEnabled ? 'ON' : 'OFF'}`);
   }
 
   for (const textKey of [

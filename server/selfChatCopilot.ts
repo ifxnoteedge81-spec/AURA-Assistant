@@ -113,6 +113,7 @@ export interface ExtendedSelfChatConfig extends AssistantConfigFields {
   botModerationReplyEnabled?: boolean;
   botStaticFallbackEnabled?: boolean;
   callAutoReplyEnabled?: boolean;
+  dailyBriefingEnabled?: boolean;
 }
 
 export interface SelfChatCopilotContext {
@@ -180,7 +181,10 @@ export interface SelfChatCopilotContext {
     firestore: { configuredProjectId: string; serviceAccountProjectId: string | null; projectMatch: boolean | null; mode: string };
     schedulesCount: number;
   };
-  runAutonomousMission?: (goal: string) => Promise<{
+  runAutonomousMission?: (
+    goal: string,
+    options?: { dryRun?: boolean }
+  ) => Promise<{
     finalReport: string;
     tokensUsed: number;
     providerUsed: string;
@@ -903,19 +907,40 @@ export async function runZeroTokenSelfChatCopilot(
     };
   }
 
-  // 4b. Dynamic Liquid Control Engine Direct Pass-Through (Undo, API Health, Chat Scan, Safety/Router, Neuron Mode)
+  if (/^(?:daily\s*briefing|briefing|ডেইলি\s*ব্রিফিং|ব্রিফিং)\s*(?:on|enable|অন|চালু)$/iu.test(lower)) {
+    await ctx.updateSystemSettings({ dailyBriefingEnabled: true });
+    return {
+      replyText: '🌅 *Daily Briefing ON!* প্রতিদিন সকাল ০৯:০০ ও রাত ২২:০০ (ঢাকা সময়) সেলফ-চ্যাটে ০-টোকেন ব্রিফিং পাঠানো হবে।',
+      actionSummary: 'Enabled Daily Briefing',
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+  if (/^(?:daily\s*briefing|briefing|ডেইলি\s*ব্রিফিং|ব্রিফিং)\s*(?:off|disable|অফ|বন্ধ)$/iu.test(lower)) {
+    await ctx.updateSystemSettings({ dailyBriefingEnabled: false });
+    return {
+      replyText: '⏸️ *Daily Briefing OFF!* অটো সকাল/রাতের ব্রিফিং বন্ধ করা হয়েছে (চাইলে যেকোনো সময় *"ব্রিফিং"* লিখে দেখতে পারবেন)।',
+      actionSummary: 'Disabled Daily Briefing',
+      tokensUsed: 0,
+      nextPendingDraft: null,
+    };
+  }
+
+  // 4b. Dynamic Liquid Control Engine Direct Pass-Through (Undo, Dry-Run, API Health, Chat Scan, Safety/Router, Neuron Mode)
+  const isDryRunIntent = /(?:dry[\s\-]*run|প্রিভিউ|preview|আগে\s*দেখাও|কী\s*কী\s*বদলাবে|কী\s*বদলাবে\s*দেখাও)/iu.test(lower);
   if (
     ctx.runAutonomousMission &&
-    (/(?:^|\s)(?:undo|rollback|আনডু|রোলব্যাক)(?:\s|$)|আগের\s*মতো\s*করে\s*দাও|আগের\s*সেটিংস\s*(?:ফিরিয়ে|দাও|আন)/iu.test(lower) ||
+    (isDryRunIntent ||
+      /(?:^|\s)(?:undo|rollback|আনডু|রোলব্যাক)(?:\s|$)|আগের\s*মতো\s*করে\s*দাও|আগের\s*সেটিংস\s*(?:ফিরিয়ে|দাও|আন)/iu.test(lower) ||
       /(?:api|এপিআই|রাউটার|router).{0,25}(?:চেক|check|সচল|কাজ\s*কর|টেস্ট|test|health|কোনটা|কোনগুলো)/iu.test(lower) ||
       /(?:চ্যাট|কনভার্সেশন|ইনবক্স|মেসেজ|chat|conversation|number|নাম্বার).{0,25}(?:স্ক্যান|scan|বের\s*করে|হিসাব)/iu.test(lower) ||
       /(?:liquid\s*(?:status|engine|control)|লিকুইড\s*(?:ইঞ্জিন|কন্ট্রোল|স্ট্যাটাস)|সেফটি\s*(?:গার্ড|পলিসি)|safety\s*polic)/iu.test(lower) ||
       /(?:নিউরন\s*(?:ভিত্তিক|মোড|অটো)|neuron\s*(?:mode|auto))/iu.test(lower))
   ) {
-    const mission = await ctx.runAutonomousMission(rawText);
+    const mission = await ctx.runAutonomousMission(rawText, isDryRunIntent ? { dryRun: true } : undefined);
     return {
       replyText: mission.finalReport,
-      actionSummary: `Liquid Engine (${mission.providerUsed}, ${mission.stepsCount} step(s))`,
+      actionSummary: `${isDryRunIntent ? 'Liquid Dry-Run' : 'Liquid Engine'} (${mission.providerUsed}, ${mission.stepsCount} step(s))`,
       tokensUsed: mission.tokensUsed,
       nextPendingDraft: null,
     };
@@ -1515,10 +1540,11 @@ export async function runZeroTokenSelfChatCopilot(
       }
 
       if (actionType === 'delegate_liquid_engine' && ctx.runAutonomousMission) {
-        const mission = await ctx.runAutonomousMission((plan.missionGoal || rawText).trim());
+        const goalText = (plan.missionGoal || rawText).trim();
+        const mission = await ctx.runAutonomousMission(goalText, isDryRunIntent ? { dryRun: true } : undefined);
         return {
           replyText: mission.finalReport,
-          actionSummary: `Liquid Engine (${mission.providerUsed}, ${mission.stepsCount} step(s))`,
+          actionSummary: `${isDryRunIntent ? 'Liquid Dry-Run' : 'Liquid Engine'} (${mission.providerUsed}, ${mission.stepsCount} step(s))`,
           tokensUsed: aiRes.tokensUsed + mission.tokensUsed,
           nextPendingDraft: null,
         };

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Eye,
   History,
   Lock,
   Loader2,
@@ -90,6 +91,7 @@ interface CommandRunResult {
   tokensUsed: number;
   loopBreakerTripped?: boolean;
   queuedApprovalsCount?: number;
+  dryRun?: boolean;
   steps: Array<{
     stepNumber: number;
     toolName: string;
@@ -138,6 +140,8 @@ export function LiquidCommandDock({
   const [savingConfig, setSavingConfig] = useState(false);
   const [status, setStatus] = useState<LiquidStatusResponse | null>(null);
   const [lastRun, setLastRun] = useState<CommandRunResult | null>(null);
+  const [briefingText, setBriefingText] = useState<string | null>(null);
+  const [loadingBriefing, setLoadingBriefing] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
   const loadLiquidStatus = useCallback(async () => {
@@ -160,11 +164,12 @@ export function LiquidCommandDock({
     void loadLiquidStatus();
   }, [open, loadLiquidStatus]);
 
-  async function runCommand(promptOverride?: string) {
+  async function runCommand(promptOverride?: string, dryRun = false) {
     const cleanGoal = (promptOverride ?? goal).trim();
     if (!cleanGoal || running) return;
     setRunning(true);
     setFeedback(null);
+    setBriefingText(null);
     setTab('command');
     if (promptOverride) {
       setGoal(promptOverride);
@@ -173,7 +178,7 @@ export function LiquidCommandDock({
       const res = await authFetch('/api/liquid/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ goal: cleanGoal, source: 'dashboard' }),
+        body: JSON.stringify({ goal: cleanGoal, source: 'dashboard', dryRun }),
       });
       const data = await res.json().catch(() => ({}));
       if (data.liquidStatus) {
@@ -186,12 +191,34 @@ export function LiquidCommandDock({
       if (data.run) {
         setLastRun(data.run as CommandRunResult);
       }
-      setGoal('');
+      if (!dryRun) {
+        setGoal('');
+      }
       onRefreshStatus();
     } catch (err) {
       setFeedback({ kind: 'error', text: (err as Error).message || 'নেটওয়ার্ক ত্রুটি।' });
     } finally {
       setRunning(false);
+    }
+  }
+
+  async function handleFetchBriefing() {
+    if (loadingBriefing) return;
+    setLoadingBriefing(true);
+    setFeedback(null);
+    setTab('command');
+    try {
+      const res = await authFetch('/api/liquid/briefing');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.briefing) {
+        setFeedback({ kind: 'error', text: data.error || 'ব্রিফিং লোড হয়নি।' });
+        return;
+      }
+      setBriefingText(String(data.briefing));
+    } catch (err) {
+      setFeedback({ kind: 'error', text: (err as Error).message || 'নেটওয়ার্ক ত্রুটি।' });
+    } finally {
+      setLoadingBriefing(false);
     }
   }
 
@@ -258,9 +285,11 @@ export function LiquidCommandDock({
         return;
       }
       setFeedback({
-        kind: 'ok',
+        kind: approve && data.executionOk === false ? 'error' : 'ok',
         text: approve
-          ? `অনুমোদিত হয়েছে (${id})${data.delivered ? ' ও পাঠানো হয়েছে।' : '।'}`
+          ? data.executionSummary
+            ? `${data.executionOk === false ? 'অনুমোদিত কিন্তু কার্যকর হয়নি' : 'অনুমোদিত ও বাস্তবায়িত'} (${id}): ${data.executionSummary}`
+            : `অনুমোদিত হয়েছে (${id})${data.delivered ? ' ও পাঠানো হয়েছে।' : '।'}`
           : `বাতিল করা হয়েছে (${id})।`,
       });
       onRefreshStatus();
@@ -289,6 +318,7 @@ export function LiquidCommandDock({
   const agentModeEnabled = config.agentModeEnabled !== false;
   const agentMaxSteps = Math.max(2, Math.min(6, Number(config.agentMaxSteps ?? 5)));
   const agentRequireApproval = config.agentRequireApproval !== false;
+  const dailyBriefingEnabled = config.dailyBriefingEnabled !== false;
 
   if (!open) {
     return (
@@ -422,6 +452,14 @@ export function LiquidCommandDock({
             </div>
 
             <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                disabled={loadingBriefing}
+                onClick={() => void handleFetchBriefing()}
+                className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-sky-50 text-sky-800 border border-sky-200 hover:bg-sky-100 disabled:opacity-50 cursor-pointer"
+              >
+                {loadingBriefing ? 'লোড হচ্ছে...' : 'ব্রিফিং'}
+              </button>
               {QUICK_COMMANDS.map((chip) => (
                 <button
                   key={chip.label}
@@ -460,31 +498,74 @@ export function LiquidCommandDock({
                   <RotateCcw className="w-3.5 h-3.5" />
                   Undo Last
                 </button>
-                <button
-                  type="submit"
-                  disabled={running || !goal.trim()}
-                  className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-                >
-                  {running ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      চলছে...
-                    </>
-                  ) : (
-                    <>
-                      <Send className="w-3.5 h-3.5" />
-                      Run Command
-                    </>
-                  )}
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={running || !goal.trim()}
+                    onClick={() => void runCommand(undefined, true)}
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                    title="Simulate what would change without applying"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    Preview
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={running || !goal.trim()}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    {running ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        চলছে...
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-3.5 h-3.5" />
+                        Run Command
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </form>
 
+            {briefingText && (
+              <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3 space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] font-mono font-semibold text-sky-800 uppercase">
+                  <span>Zero-Token Daily Briefing</span>
+                  <button
+                    type="button"
+                    onClick={() => setBriefingText(null)}
+                    className="text-sky-700 hover:text-sky-900 cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="text-xs text-slate-800 whitespace-pre-wrap leading-relaxed">
+                  {briefingText}
+                </div>
+              </div>
+            )}
+
             {lastRun && (
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
+              <div
+                className={`rounded-xl border p-3 space-y-2 ${
+                  lastRun.dryRun
+                    ? 'border-amber-200 bg-amber-50/50'
+                    : 'border-slate-200 bg-slate-50'
+                }`}
+              >
                 <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-600">
-                  <span className="font-semibold text-emerald-700 uppercase">
-                    {lastRun.providerUsed} · {lastRun.modelUsed}
+                  <span className="font-semibold text-emerald-700 uppercase flex items-center gap-1.5">
+                    {lastRun.dryRun && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-200 text-amber-900">
+                        DRY-RUN
+                      </span>
+                    )}
+                    <span>
+                      {lastRun.providerUsed} · {lastRun.modelUsed}
+                    </span>
                   </span>
                   <span>
                     {lastRun.steps.length} step(s) · {lastRun.tokensUsed} tok
@@ -588,6 +669,24 @@ export function LiquidCommandDock({
                     </button>
                   ))}
                 </div>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[11px] font-medium text-slate-900">Daily Briefing (09:00 / 22:00)</div>
+                  <div className="text-[10px] text-slate-500">Zero-token Self-Chat summary (Dhaka)</div>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingConfig}
+                  onClick={() => void handleAgentConfigChange({ dailyBriefingEnabled: !dailyBriefingEnabled })}
+                  className={`px-3 py-1 rounded-lg text-[10px] font-bold uppercase cursor-pointer ${
+                    dailyBriefingEnabled
+                      ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                      : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                  }`}
+                >
+                  {dailyBriefingEnabled ? 'ON' : 'OFF'}
+                </button>
               </div>
             </div>
 

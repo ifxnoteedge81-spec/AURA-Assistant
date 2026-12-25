@@ -212,7 +212,11 @@ import {
   type GlobalScanSearchHit,
   type ScannedMediaKind,
 } from './server/chatScannerEngine.ts';
-import { LiquidControlEngine } from './server/liquidControlEngine.ts';
+import {
+  LiquidControlEngine,
+  formatZeroTokenDailyBriefing,
+  getDhakaBriefingSlot,
+} from './server/liquidControlEngine.ts';
 
 const harnessSuite = new HarnessSuite104();
 const realtimeHub = new WhatsappRealtimeHub();
@@ -318,6 +322,7 @@ interface BotConfig {
   agentModeEnabled?: boolean;
   agentMaxSteps?: number;
   agentRequireApproval?: boolean;
+  dailyBriefingEnabled?: boolean;
   configUpdatedAt: string;
 }
 
@@ -571,6 +576,7 @@ function defaultConfig(): BotConfig {
     agentModeEnabled: true,
     agentMaxSteps: 5,
     agentRequireApproval: true,
+    dailyBriefingEnabled: true,
     configUpdatedAt: '',
   };
 }
@@ -887,6 +893,10 @@ function normalizeConfig(raw: Partial<BotConfig>): BotConfig {
       typeof raw.agentRequireApproval === 'boolean'
         ? raw.agentRequireApproval
         : base.agentRequireApproval !== false,
+    dailyBriefingEnabled:
+      typeof raw.dailyBriefingEnabled === 'boolean'
+        ? raw.dailyBriefingEnabled
+        : base.dailyBriefingEnabled !== false,
     fastReplyMode: typeof raw.fastReplyMode === 'boolean' ? raw.fastReplyMode : base.fastReplyMode,
     telegramInlineInstantMode:
       typeof raw.telegramInlineInstantMode === 'boolean'
@@ -2348,6 +2358,38 @@ function buildCognitiveMemorySummary() {
   };
 }
 
+function buildLiquidBriefingText(slotLabel: 'morning' | 'night' | 'manual'): string {
+  const dailyStats = getDailyReplyStats();
+  const memoryRssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+  const unreadNotesCount = inboxNotes.filter((n) => !n.resolved).length;
+  const pendingApprovalsCount = harnessSuite.getApprovals().filter((a) => a.status === 'pending').length;
+  const liquidSnap = liquidControlEngine.getStatusSnapshot({
+    gemini: geminiPool.hasKeys(),
+    openrouter: openRouterReader.hasKeys(),
+    groq: groqReader.hasKeys(),
+    huggingface: huggingFaceReader.hasKeys(),
+  });
+  const baseBriefing = formatZeroTokenDailyBriefing({
+    slotLabel,
+    botStatus,
+    dailyReplyCount: dailyStats.count,
+    dailyReplyLimit: dailyStats.limit,
+    unreadNotesCount,
+    pendingApprovalsCount,
+    memoryRssMb,
+    selfPingOk: selfPingEngine?.getSnapshot()?.lastPingOk ?? null,
+    snapshotsCount: liquidSnap.snapshotsCount,
+    routerRanking: liquidSnap.routerRanking,
+    dhakaTimeText: formatDhakaDateTime(Date.now()),
+  });
+  const openEpisodes = cognitiveEngine.listOpenEpisodesGlobal(3);
+  if (openEpisodes.length === 0) return baseBriefing;
+  const epLines = openEpisodes.map(
+    (ep) => `  - [${ep.category}${ep.amountHint ? ` · ${ep.amountHint}` : ''}] ${ep.contactName}: ${ep.summary.slice(0, 70)}`
+  );
+  return `${baseBriefing}\n• ওপেন মেমোরি এপিসোড (${openEpisodes.length}):\n${epLines.join('\n')}`;
+}
+
 function buildDailyOwnerBriefingText(): string {
   const dailyStats = getDailyReplyStats();
   const memoryRssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
@@ -2565,7 +2607,7 @@ async function executeZeroTokenSelfChatTurn(params: {
           turns: m.turns || [],
         }))
       ),
-    getDailyBriefing: () => buildDailyOwnerBriefingText(),
+    getDailyBriefing: () => buildLiquidBriefingText('manual'),
     groupModerationAction: async (modParams) => executeGroupModerationAction(currentSocket, modParams),
     getHarnessDigest: () => harnessSuite.buildExecutiveDigest(),
     getHarnessSafeMode: () => harnessSuite.isSafeModeEnabled(),
@@ -2983,7 +3025,7 @@ async function executeZeroTokenSelfChatTurn(params: {
       firestore: getFirestoreAdminDiagnostics(),
       schedulesCount: autonomousAgentEngine ? autonomousAgentEngine.getSnapshot().schedules.length : 0,
     }),
-    runAutonomousMission: async (goal: string) => {
+    runAutonomousMission: async (goal: string, options?: { dryRun?: boolean }) => {
       if (!autonomousAgentEngine) {
         return {
           finalReport: '⚠️ অটোনোমাস এজেন্ট ইঞ্জিন এখনো প্রস্তুত নয়।',
@@ -2992,7 +3034,11 @@ async function executeZeroTokenSelfChatTurn(params: {
           stepsCount: 0,
         };
       }
-      const run = await autonomousAgentEngine.executeMission({ goal, source: 'self_chat' });
+      const run = await autonomousAgentEngine.executeMission({
+        goal,
+        source: 'self_chat',
+        dryRun: Boolean(options?.dryRun),
+      });
       return {
         finalReport: run.finalReport,
         tokensUsed: run.tokensUsed,
@@ -3006,10 +3052,44 @@ async function executeZeroTokenSelfChatTurn(params: {
     resolveApproval: async (id: string, approve: boolean) => {
       const resolved = harnessSuite.resolveApproval(id, approve);
       if (!resolved) {
-        return { ok: false, message: `⚠️ অ্যাপ্রুভাল আইডি "${id}" খুঁজে পাওয়া যায়নি।` };
+        return { ok: false, message: `⚠️ অ্যাপ্রুভাল আইডি "${id}" পাওয়া যায়নি বা আগেই প্রক্রিয়া সম্পন্ন হয়েছে।` };
       }
       if (!approve) {
+        liquidControlEngine.recordAudit({
+          source: 'self_chat',
+          goal: `Reject ${id}`,
+          providerUsed: 'zero_token',
+          modelUsed: 'approval_gate_101',
+          latencyMs: 1,
+          toolsUsed: ['approval_resolve'],
+          snapshotId: null,
+          status: 'completed',
+          summary: `Rejected ${resolved.contactName}`,
+        });
         return { ok: true, message: `🛑 *বাতিল করা হয়েছে:* ${resolved.id} (${resolved.contactName})` };
+      }
+      if (resolved.actionPayload && autonomousAgentEngine) {
+        const execRes = await autonomousAgentEngine.executeApprovedToolAction(
+          resolved.actionPayload.toolName,
+          resolved.actionPayload.args
+        );
+        liquidControlEngine.recordAudit({
+          source: 'self_chat',
+          goal: `Approve & execute ${resolved.actionPayload.toolName} (${id})`,
+          providerUsed: 'zero_token',
+          modelUsed: 'approval_gate_101',
+          latencyMs: 1,
+          toolsUsed: [resolved.actionPayload.toolName],
+          snapshotId: null,
+          status: execRes.ok ? 'completed' : 'failed',
+          summary: execRes.summary,
+        });
+        return {
+          ok: execRes.ok,
+          message: execRes.ok
+            ? `✅ *অনুমোদিত ও বাস্তবায়িত (${resolved.id}):* ${resolved.contactName}\n• ${execRes.summary}`
+            : `⚠️ *অনুমোদিত কিন্তু কার্যকর হয়নি (${resolved.id}):* ${execRes.summary}`,
+        };
       }
       if (resolved.jid.startsWith('agent:')) {
         return {
@@ -4733,6 +4813,18 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           text ||
           mediaInsight?.caption ||
           '';
+        if (unwrappedMsg?.audioMessage && !voiceTranscript && !text) {
+          const fallbackVoiceText =
+            '🎤 ভয়েস নোটটি এই মুহূর্তে টেক্সটে রূপান্তর করা যায়নি। `GROQ_API_KEY` সচল আছে কি না চেক করুন অথবা কমান্ডটি লিখে পাঠান।';
+          const replyFp = `${remoteJid}|${fallbackVoiceText.slice(0, 80)}`;
+          recentSelfBotTextCache.set(replyFp, Date.now() + 25_000);
+          await sendTrackedMessage(sock, remoteJid, { text: fallbackVoiceText }, { quoted: msg });
+          pushLog('autoreply', 'Self-Chat Voice', 'Voice note transcription unavailable (no Whisper transcript)', 'info');
+          return;
+        }
+        if (voiceTranscript) {
+          pushLog('autoreply', 'Self-Chat Voice', `🎤 Transcribed voice command: "${voiceTranscript.slice(0, 80)}"`, 'info');
+        }
         if (!effectiveText && !mediaInsight?.isMedia) return;
 
         if (botConfig.humanTypingEnabled) {
@@ -7986,8 +8078,8 @@ async function bootstrap() {
       recordSelfChatTurn({ role: 'assistant', text, actionSummary: 'Scheduled Autonomous Agent Report' });
       return true;
     },
-    enqueueApproval: (jid, contactName, draftText, reason) =>
-      harnessSuite.enqueueApproval(jid, contactName, draftText, reason),
+    enqueueApproval: (jid, contactName, draftText, reason, actionPayload) =>
+      harnessSuite.enqueueApproval(jid, contactName, draftText, reason, actionPayload),
     getPendingApprovals: () => harnessSuite.getApprovals(),
     tryAcquireActionLock: (scope, key, ttlMs) =>
       adaptiveEngine.tryAcquireIdempotencyKey(scope, key, ttlMs),
@@ -8030,6 +8122,7 @@ async function bootstrap() {
           'agentModeEnabled',
           'agentMaxSteps',
           'agentRequireApproval',
+          'dailyBriefingEnabled',
         ],
         snapshotId,
       };
@@ -8205,6 +8298,7 @@ async function bootstrap() {
       agentModeEnabled: botConfig.agentModeEnabled !== false,
       agentMaxSteps: botConfig.agentMaxSteps ?? 5,
       agentRequireApproval: botConfig.agentRequireApproval !== false,
+      dailyBriefingEnabled: botConfig.dailyBriefingEnabled !== false,
     },
     pendingApprovals: harnessSuite.getApprovals().filter((a) => a.status === 'pending').slice(0, 15),
     pendingApprovalsCount: harnessSuite.getApprovals().filter((a) => a.status === 'pending').length,
@@ -8213,6 +8307,18 @@ async function bootstrap() {
   app.get('/api/liquid/status', requireOwnerAuth, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(buildLiquidStatusPayload());
+  });
+
+  app.get('/api/liquid/briefing', requireOwnerAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const slotInfo = getDhakaBriefingSlot();
+    res.json({
+      ok: true,
+      briefing: buildLiquidBriefingText('manual'),
+      dateKey: slotInfo.dateKey,
+      slot: slotInfo.slot,
+      dailyBriefingEnabled: botConfig.dailyBriefingEnabled !== false,
+    });
   });
 
   app.get('/api/agent/status', requireOwnerAuth, (_req, res) => {
@@ -8281,7 +8387,8 @@ async function bootstrap() {
       return;
     }
     const source = req.body?.source === 'self_chat' ? 'self_chat' : 'dashboard';
-    const run = await autonomousAgentEngine.executeMission({ goal, source });
+    const dryRun = Boolean(req.body?.dryRun);
+    const run = await autonomousAgentEngine.executeMission({ goal, source, dryRun });
     res.json({
       ok: run.status === 'completed',
       run,
@@ -8294,11 +8401,21 @@ async function bootstrap() {
     const approve = Boolean(req.body?.approve);
     const resolved = harnessSuite.resolveApproval(id, approve);
     if (!resolved) {
-      res.status(404).json({ ok: false, error: 'অ্যাপ্রুভাল আইটেম পাওয়া যায়নি।' });
+      res.status(404).json({ ok: false, error: 'অ্যাপ্রুভাল আইটেম পাওয়া যায়নি বা আগেই প্রক্রিয়া সম্পন্ন হয়েছে।' });
       return;
     }
     let delivered = false;
-    if (approve && !resolved.jid.startsWith('agent:') && currentSocket && botStatus === 'connected') {
+    let executionOk = !approve ? true : false;
+    let executionSummary = '';
+    if (approve && resolved.actionPayload && autonomousAgentEngine) {
+      const execRes = await autonomousAgentEngine.executeApprovedToolAction(
+        resolved.actionPayload.toolName,
+        resolved.actionPayload.args
+      );
+      executionOk = execRes.ok;
+      delivered = execRes.ok;
+      executionSummary = execRes.summary;
+    } else if (approve && !resolved.jid.startsWith('agent:') && currentSocket && botStatus === 'connected') {
       try {
         await sendTrackedMessage(
           currentSocket,
@@ -8307,9 +8424,18 @@ async function bootstrap() {
           { bypassHarnessApproval: true }
         );
         delivered = true;
-      } catch {
+        executionOk = true;
+        executionSummary = `Sent WhatsApp text to ${resolved.contactName}`;
+      } catch (err) {
         delivered = false;
+        executionOk = false;
+        executionSummary = (err as Error).message || 'send failed';
       }
+    } else if (approve) {
+      executionOk = true;
+      executionSummary = resolved.jid.startsWith('agent:')
+        ? `Approved ${resolved.contactName} (no executable payload attached)`
+        : 'Approved (WhatsApp not connected)';
     }
     liquidControlEngine.recordAudit({
       source: 'dashboard',
@@ -8317,15 +8443,17 @@ async function bootstrap() {
       providerUsed: 'zero_token',
       modelUsed: 'approval_gate_101',
       latencyMs: 1,
-      toolsUsed: ['approval_resolve'],
+      toolsUsed: [resolved.actionPayload?.toolName || 'approval_resolve'],
       snapshotId: null,
-      status: 'completed',
-      summary: `${approve ? 'Approved' : 'Rejected'} ${resolved.contactName}${delivered ? ' (sent)' : ''}`,
+      status: executionOk ? 'completed' : 'failed',
+      summary: executionSummary || `${approve ? 'Approved' : 'Rejected'} ${resolved.contactName}${delivered ? ' (executed)' : ''}`,
     });
     res.json({
       ok: true,
       approval: resolved,
       delivered,
+      executionOk,
+      executionSummary,
       liquidStatus: buildLiquidStatusPayload(),
     });
   });
@@ -11775,6 +11903,38 @@ async function bootstrap() {
   let isDispatchingSchedules = false;
   const scheduleDispatcherTimer = setInterval(() => {
     if (isDispatchingSchedules || isShuttingDown || !currentSocket || botStatus !== 'connected') return;
+
+    // Auto Morning (09:00) & Night (22:00) Zero-Token Daily Briefing to Owner Self-Chat
+    if (botConfig.dailyBriefingEnabled !== false) {
+      const { dateKey, slot } = getDhakaBriefingSlot();
+      if (slot) {
+        const briefKey = `${dateKey}_${slot}`;
+        if (adaptiveEngine.tryAcquireIdempotencyKey('daily_briefing', briefKey, 36 * 60 * 60_000)) {
+          const myPn = normalizePhoneForWa(currentSocket.user?.id || currentPairingPhone);
+          if (myPn) {
+            const selfJid = `${myPn}@s.whatsapp.net`;
+            const briefText = buildLiquidBriefingText(slot);
+            const fp = `${selfJid}|${briefText.slice(0, 80)}`;
+            recentSelfBotTextCache.set(fp, Date.now() + 25_000);
+            void sendTrackedMessage(currentSocket, selfJid, { text: briefText })
+              .then(() => {
+                recordSelfChatTurn({
+                  role: 'assistant',
+                  text: briefText,
+                  actionSummary: `Auto Daily Briefing (${slot})`,
+                });
+                pushLog('autoreply', 'Daily Briefing', `Sent ${slot} zero-token briefing (${dateKey})`, 'success');
+              })
+              .catch(() => {
+                adaptiveEngine.releaseIdempotencyKey('daily_briefing', briefKey);
+              });
+          } else {
+            adaptiveEngine.releaseIdempotencyKey('daily_briefing', briefKey);
+          }
+        }
+      }
+    }
+
     const due = realtimeHub.getDueScheduledMessages();
     if (due.length === 0) return;
     isDispatchingSchedules = true;
@@ -11892,6 +12052,9 @@ async function bootstrap() {
         })
         .catch(() => {});
     }
+
+    // Hydrate Liquid Control Undo snapshots & audit history from Firestore (non-blocking)
+    void liquidControlEngine.hydrateFromCloud(true).catch(() => {});
 
     // Start Self-Ping Keep-Alive Engine so Render / Cloud instance stays awake 24/7
     selfPingEngine?.start();
