@@ -955,6 +955,7 @@ export interface SystemEnvStatusResponse {
     isTermux: boolean;
     isVercel?: boolean;
     isNetlify?: boolean;
+    isRender?: boolean;
     nodeVersion: string;
     port: number;
     nodeEnv: string;

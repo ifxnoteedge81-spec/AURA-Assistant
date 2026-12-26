@@ -167,8 +167,10 @@ import {
   clearCustomDashboardPin,
   clearRateLimit,
   createMathChallenge,
+  exportSecurityPinForCloud,
   getClientIp,
   getTelegramOwnerIds,
+  hydrateSecurityPinFromCloud,
   isPinConfigured,
   issuePreAuthToken,
   issueSessionToken,
@@ -2754,7 +2756,7 @@ async function executeZeroTokenSelfChatTurn(params: {
           const hfRes = await huggingFaceReader.generateRawCompletion({
             systemPrompt: systemInstruction,
             userPrompt: promptContent,
-            timeoutMs: 9_000,
+            timeoutMs: 18_000,
             maxTokens: 600,
             temperature: 0.4,
           });
@@ -3155,7 +3157,7 @@ function enqueuePrivateReply(chatJid: string, task: () => Promise<void>) {
       if (isShuttingDown) return;
       await acquireReplySlot();
       try {
-        await task();
+        await withTimeout(task(), 75_000, `Reply queue (${chatJid})`);
       } finally {
         releaseReplySlot();
       }
@@ -3181,6 +3183,8 @@ let currentPairingPhone: string | null = null;
 let lastBotError: string | null = null;
 let reconnectAttempts = 0;
 let manualDisconnect = false;
+let connectingStartedAtMs = 0;
+let connectionAttemptInFlight: Promise<{ pairingCode: string | null }> | null = null;
 
 function pushLog(
   category: BotLogEntry['category'],
@@ -3260,11 +3264,28 @@ function extractDigits(jid: string | undefined | null): string {
 function isOwnerOrSelf(msg: WAMessage, sock: WASocket): boolean {
   if (msg.key.fromMe) return true;
   const ownerNumber = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
-  if (!ownerNumber) return false;
-  const senderJid = msg.key.participant || msg.key.remoteJid;
-  const senderDigits = extractDigits(senderJid);
   const botDigits = extractDigits(sock.user?.id);
-  return senderDigits === ownerNumber || (Boolean(botDigits) && senderDigits === botDigits);
+  const botLidDigits = extractDigits((sock.user as { lid?: string } | undefined)?.lid);
+  const pairingDigits = extractDigits(currentPairingPhone);
+
+  const candidates = [
+    extractDigits(msg.key.participant || msg.key.remoteJid),
+    extractDigits((msg.key as { participantAlt?: string }).participantAlt),
+    extractDigits((msg.key as { remoteJidAlt?: string }).remoteJidAlt),
+  ].filter(Boolean);
+
+  for (const digits of [...candidates]) {
+    const mappedPn = lidToPhoneCache.get(digits);
+    if (mappedPn) candidates.push(mappedPn);
+  }
+
+  return candidates.some(
+    (digits) =>
+      (Boolean(ownerNumber) && digits === ownerNumber) ||
+      (Boolean(botDigits) && digits === botDigits) ||
+      (Boolean(botLidDigits) && digits === botLidDigits) ||
+      (Boolean(pairingDigits) && digits === pairingDigits)
+  );
 }
 
 async function getCachedGroupMetadata(sock: WASocket, groupJid: string): Promise<GroupMetadata> {
@@ -3272,13 +3293,24 @@ async function getCachedGroupMetadata(sock: WASocket, groupJid: string): Promise
   if (cached && cached.expiresAt > Date.now()) {
     return cached.metadata;
   }
-  const metadata = await sock.groupMetadata(groupJid);
-  groupMetadataCache.set(groupJid, {
-    metadata,
-    expiresAt: Date.now() + 30_000,
-  });
-  void recordParticipantsFromMetadataAsync(sock, groupJid, metadata);
-  return metadata;
+  try {
+    const metadata = await withTimeout(
+      sock.groupMetadata(groupJid),
+      8_000,
+      'Group metadata lookup'
+    );
+    groupMetadataCache.set(groupJid, {
+      metadata,
+      expiresAt: Date.now() + 30_000,
+    });
+    void recordParticipantsFromMetadataAsync(sock, groupJid, metadata);
+    return metadata;
+  } catch (err) {
+    if (cached?.metadata) {
+      return cached.metadata;
+    }
+    throw err;
+  }
 }
 
 function isParticipantAdmin(
@@ -3286,17 +3318,35 @@ function isParticipantAdmin(
   targetJid: string | undefined | null,
   targetLid: string | undefined | null = null
 ): boolean {
-  const targetDigits = extractDigits(targetJid);
-  const lidDigits = extractDigits(targetLid);
+  const rawTargets = [extractDigits(targetJid), extractDigits(targetLid)].filter(Boolean);
+  if (rawTargets.length === 0) return false;
+
+  const targetSet = new Set<string>(rawTargets);
+  for (const d of rawTargets) {
+    const pn = lidToPhoneCache.get(d);
+    if (pn) targetSet.add(pn);
+    const lid = phoneToLidCache.get(d);
+    if (lid) targetSet.add(lid);
+  }
 
   return metadata.participants.some((participant) => {
-    const pIdDigits = extractDigits(participant.id);
-    const pLidDigits = extractDigits((participant as { lid?: string }).lid);
-    const matches =
-      (Boolean(targetDigits) && (pIdDigits === targetDigits || pLidDigits === targetDigits)) ||
-      (Boolean(lidDigits) && (pIdDigits === lidDigits || pLidDigits === lidDigits));
+    if (participant.admin !== 'admin' && participant.admin !== 'superadmin') {
+      return false;
+    }
+    const pExtra = participant as { lid?: string; phoneNumber?: string };
+    const pDigits = [
+      extractDigits(participant.id),
+      extractDigits(pExtra.lid),
+      extractDigits(pExtra.phoneNumber),
+    ].filter(Boolean);
 
-    return matches && (participant.admin === 'admin' || participant.admin === 'superadmin');
+    return pDigits.some((d) => {
+      if (targetSet.has(d)) return true;
+      const mappedPn = lidToPhoneCache.get(d);
+      if (mappedPn && targetSet.has(mappedPn)) return true;
+      const mappedLid = phoneToLidCache.get(d);
+      return Boolean(mappedLid && targetSet.has(mappedLid));
+    });
   });
 }
 
@@ -3378,7 +3428,12 @@ async function askGemini(query: string): Promise<string> {
   }
   if (huggingFaceReader.hasKeys()) {
     try {
-      const res = await huggingFaceReader.generateRawCompletion({ systemPrompt: sysPrompt, userPrompt: query, maxTokens: 600 });
+      const res = await huggingFaceReader.generateRawCompletion({
+        systemPrompt: sysPrompt,
+        userPrompt: query,
+        timeoutMs: 18_000,
+        maxTokens: 600,
+      });
       if (res.usage) {
         tokenTelemetry.recordUsage({ provider: 'huggingface', model: res.modelUsed, keySlot: res.keySlotUsed, category: 'command', ...res.usage });
       }
@@ -3460,7 +3515,11 @@ async function sendTrackedMessage(
 
   const finalContent = { ...content, text: outboundText };
   try {
-    const sent = await sock.sendMessage(jid, finalContent, options);
+    const sent = await withTimeout(
+      sock.sendMessage(jid, finalContent, options),
+      20_000,
+      'WhatsApp sendMessage'
+    );
     const sentId = sent?.key?.id;
     if (sentId) {
       botSentMessageIds.add(sentId);
@@ -5365,7 +5424,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         const botIsAdmin = isParticipantAdmin(metadata, sock.user?.id, (sock.user as { lid?: string } | undefined)?.lid);
         const senderIsAdmin = isParticipantAdmin(metadata, senderJid, senderAlt);
         if (botIsAdmin && !senderIsAdmin) {
-          await sock.sendMessage(remoteJid, { delete: msg.key });
+          await withTimeout(sock.sendMessage(remoteJid, { delete: msg.key }), 15_000, 'Sticker flood delete');
           const strikes = harnessSuite.addGroupStrike(remoteJid, senderJid);
           pushLog(
             'antilink',
@@ -5386,16 +5445,23 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
   }
 
   // 1. Group Anti-Link Protection (Runs independently under Bot Guard Machine)
-  if (isGroup && botConfig.botGuardEnabled !== false && botConfig.antilinkGroups[remoteJid] === true && text) {
+  const linkScanText = [
+    text,
+    unwrappedMsg?.extendedTextMessage?.matchedText,
+    (unwrappedMsg?.extendedTextMessage as { canonicalUrl?: string | null } | undefined)?.canonicalUrl,
+  ]
+    .filter((v): v is string => Boolean(v && v.trim()))
+    .join('\n');
+  if (isGroup && botConfig.botGuardEnabled !== false && botConfig.antilinkGroups[remoteJid] === true && linkScanText) {
     const isAntiLinkCommand = text.toLowerCase().startsWith(`${PREFIX}antilink`);
-    if (!isAntiLinkCommand && !msg.key.fromMe && containsLink(text)) {
+    if (!isAntiLinkCommand && !msg.key.fromMe && containsLink(linkScanText)) {
       try {
         const metadata = await getCachedGroupMetadata(sock, remoteJid);
         const botIsAdmin = isParticipantAdmin(metadata, sock.user?.id, (sock.user as { lid?: string } | undefined)?.lid);
         const senderIsAdmin = isParticipantAdmin(metadata, senderJid, senderAlt);
 
         if (botIsAdmin && !senderIsAdmin) {
-          await sock.sendMessage(remoteJid, { delete: msg.key });
+          await withTimeout(sock.sendMessage(remoteJid, { delete: msg.key }), 15_000, 'Anti-Link delete');
           const senderTag = senderJid.split('@')[0];
           const strikes = harnessSuite.addGroupStrike(remoteJid, senderJid);
           if (botConfig.botModerationReplyEnabled !== false) {
@@ -5411,6 +5477,15 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
             'blocked'
           );
           return;
+        }
+        if (!botIsAdmin) {
+          pushThrottledGroupDiag(
+            `antilink_not_admin_${remoteJid}`,
+            120_000,
+            'Anti-Link',
+            `Skipped link deletion in "${metadata.subject || remoteJid}": bot account is not admin in group metadata.`,
+            'info'
+          );
         }
       } catch (err) {
         pushLog('antilink', remoteJid, `Failed anti-link deletion: ${(err as Error).message}`, 'error');
@@ -5429,7 +5504,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         const botIsAdmin = isParticipantAdmin(metadata, sock.user?.id, (sock.user as { lid?: string } | undefined)?.lid);
         const senderIsAdmin = isParticipantAdmin(metadata, senderJid, senderAlt);
         if (botIsAdmin && !senderIsAdmin) {
-          await sock.sendMessage(remoteJid, { delete: msg.key });
+          await withTimeout(sock.sendMessage(remoteJid, { delete: msg.key }), 15_000, 'Group guard delete');
           const senderTag = senderJid.split('@')[0];
           const warns = realtimeHub.incrementWarning(remoteJid, senderJid);
           if (warns >= 3) {
@@ -7099,9 +7174,16 @@ function cancelReconnectTimer() {
   }
 }
 
-async function restoreCredsFromCloudIfMissing() {
+async function restoreCredsFromCloudIfMissing(): Promise<boolean> {
   const credsPath = path.join(AUTH_DIR, 'creds.json');
-  if (fs.existsSync(credsPath)) return;
+  if (fs.existsSync(credsPath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(credsPath, 'utf8')) as { registered?: boolean };
+      if (existing?.registered) return true;
+    } catch {
+      // fall through to restore clean backup if local file got corrupted
+    }
+  }
   const firestoreDoc = await adminLoadDocument<{ credsData?: Record<string, unknown> }>('bot_sessions', 'primary');
   const credsData = firestoreDoc?.credsData || (await pgLoadSessionBackup('primary'));
   if (credsData) {
@@ -7117,7 +7199,9 @@ async function restoreCredsFromCloudIfMissing() {
       }
     }
     pushLog('cloud', 'Cloud/PG', 'Restored WhatsApp session credentials & sync keys from database backup.', 'success');
+    return Boolean((credsData as { registered?: boolean }).registered);
   }
+  return false;
 }
 
 async function startBaileysConnection(phoneNumber?: string, resetBackoff = true): Promise<{ pairingCode: string | null }> {
@@ -7125,157 +7209,186 @@ async function startBaileysConnection(phoneNumber?: string, resetBackoff = true)
     throw new Error('Server is shutting down.');
   }
 
-  if (resetBackoff) {
-    reconnectAttempts = 0;
-  }
-  manualDisconnect = false;
-  lastBotError = null;
-  currentPairingCode = null;
-  cancelReconnectTimer();
-
-  if (currentSocket) {
-    const staleSocket = currentSocket;
-    currentSocket = null;
-    try {
-      staleSocket.end(undefined);
-    } catch {
-      // ignore
-    }
+  if (!phoneNumber && connectionAttemptInFlight) {
+    return connectionAttemptInFlight;
   }
 
-  await restoreCredsFromCloudIfMissing();
-  fs.mkdirSync(AUTH_DIR, { recursive: true });
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-
-  let socketVersion;
-  try {
-    const { version } = await fetchLatestBaileysVersion();
-    socketVersion = version;
-  } catch {
-    // fall back to built-in version
-  }
-
-  botStatus = 'connecting';
-
-  const sock = makeWASocket({
-    ...(socketVersion ? { version: socketVersion } : {}),
-    logger: baileysLogger,
-    printQRInTerminal: false,
-    browser: Browsers.ubuntu('Chrome'),
-    auth: {
-      creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
-    },
-    markOnlineOnConnect: false,
-    syncFullHistory: false,
-    generateHighQualityLinkPreview: false,
-  });
-
-  currentSocket = sock;
-  sock.ev.on('creds.update', async () => {
-    await saveCreds();
-    scheduleCloudCredsBackup();
-  });
-
-  sock.ev.on('connection.update', async (update) => {
-    if (currentSocket !== sock || isShuttingDown) return;
-    const { connection, lastDisconnect } = update;
-
-    if (connection === 'open') {
-      botStatus = 'connected';
+  const runAttempt = (async (): Promise<{ pairingCode: string | null }> => {
+    if (resetBackoff) {
       reconnectAttempts = 0;
-      currentPairingCode = null;
-      lastBotError = null;
-      socketConnectedAtMs = Date.now();
-      await backupCredsToCloud();
-      pushLog('pairing', sock.user?.id || 'WhatsApp', 'WhatsApp device linked and online.', 'success');
-      setTimeout(() => {
-        if (currentSocket === sock && botStatus === 'connected' && !isShuttingDown) {
-          void runRealtimeDirectoryScan(sock, 'connection_open');
-        }
-      }, 1500);
+    }
+    manualDisconnect = false;
+    lastBotError = null;
+    currentPairingCode = null;
+    cancelReconnectTimer();
+
+    if (currentSocket) {
+      const staleSocket = currentSocket;
+      currentSocket = null;
+      try {
+        staleSocket.end(undefined);
+      } catch {
+        // ignore
+      }
     }
 
-    if (connection === 'close') {
-      socketConnectedAtMs = 0;
-      const errObj = lastDisconnect?.error as
-        | { output?: { statusCode?: number }; statusCode?: number; message?: string }
-        | undefined;
-      const statusCode = errObj?.output?.statusCode ?? errObj?.statusCode;
+    await restoreCredsFromCloudIfMissing();
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
-      if (manualDisconnect || isShuttingDown) {
-        botStatus = 'disconnected';
-        return;
+    let socketVersion;
+    try {
+      const { version } = await withTimeout(
+        fetchLatestBaileysVersion(),
+        8_000,
+        'Baileys WA version fetch'
+      );
+      socketVersion = version;
+    } catch {
+      // fall back to built-in version
+    }
+
+    botStatus = 'connecting';
+    connectingStartedAtMs = Date.now();
+
+    const sock = makeWASocket({
+      ...(socketVersion ? { version: socketVersion } : {}),
+      logger: baileysLogger,
+      printQRInTerminal: false,
+      browser: Browsers.ubuntu('Chrome'),
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
+      },
+      keepAliveIntervalMs: 25_000,
+      connectTimeoutMs: 30_000,
+      retryRequestDelayMs: 500,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      generateHighQualityLinkPreview: false,
+      getMessage: async (key) => {
+        const chatJid = key.remoteJid;
+        if (!chatJid) return undefined;
+        const mem = chatMemories[chatJid] || chatMemories[sanitizeId(chatJid)];
+        const lastTurn = mem?.turns?.slice(-1)[0];
+        return lastTurn?.text ? { conversation: lastTurn.text } : undefined;
+      },
+    });
+
+    currentSocket = sock;
+    sock.ev.on('creds.update', async () => {
+      await saveCreds();
+      scheduleCloudCredsBackup();
+    });
+
+    sock.ev.on('connection.update', async (update) => {
+      if (currentSocket !== sock || isShuttingDown) return;
+      const { connection, lastDisconnect } = update;
+
+      if (connection === 'open') {
+        botStatus = 'connected';
+        connectingStartedAtMs = 0;
+        reconnectAttempts = 0;
+        currentPairingCode = null;
+        lastBotError = null;
+        socketConnectedAtMs = Date.now();
+        await backupCredsToCloud();
+        pushLog('pairing', sock.user?.id || 'WhatsApp', 'WhatsApp device linked and online.', 'success');
+        setTimeout(() => {
+          if (currentSocket === sock && botStatus === 'connected' && !isShuttingDown) {
+            void runRealtimeDirectoryScan(sock, 'connection_open');
+          }
+        }, 1500);
       }
 
-      if (
-        statusCode === DisconnectReason.loggedOut ||
-        statusCode === DisconnectReason.forbidden ||
-        statusCode === DisconnectReason.badSession
-      ) {
-        botStatus = 'disconnected';
-        lastBotError = 'Session logged out or expired. Clear session and pair again.';
-        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        void adminDeleteDocument('bot_sessions', 'primary');
-        void adminDeleteDocument('bot_sessions', 'keys_backup');
-        void pgDeleteSessionBackup();
-        pushLog('pairing', 'WhatsApp', 'Session logged out; local + cloud/PG backups cleared.', 'error');
-        return;
-      }
+      if (connection === 'close') {
+        socketConnectedAtMs = 0;
+        const errObj = lastDisconnect?.error as
+          | { output?: { statusCode?: number }; statusCode?: number; message?: string }
+          | undefined;
+        const statusCode = errObj?.output?.statusCode ?? errObj?.statusCode;
 
-      if (statusCode === DisconnectReason.connectionReplaced) {
-        botStatus = 'disconnected';
-        lastBotError = 'Session replaced by another WhatsApp Web login.';
-        pushLog('pairing', 'WhatsApp', 'Connection replaced by another client.', 'error');
-        return;
-      }
+        if (manualDisconnect || isShuttingDown) {
+          connectingStartedAtMs = 0;
+          botStatus = 'disconnected';
+          return;
+        }
 
-      // Baileys 515 (restartRequired) happens normally right after pairing — reconnect immediately without counting as a failure
-      if (statusCode === DisconnectReason.restartRequired) {
+        if (
+          statusCode === DisconnectReason.loggedOut ||
+          statusCode === DisconnectReason.forbidden ||
+          statusCode === DisconnectReason.badSession
+        ) {
+          connectingStartedAtMs = 0;
+          botStatus = 'disconnected';
+          lastBotError = 'Session logged out or expired. Clear session and pair again.';
+          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+          void adminDeleteDocument('bot_sessions', 'primary');
+          void adminDeleteDocument('bot_sessions', 'keys_backup');
+          void pgDeleteSessionBackup();
+          pushLog('pairing', 'WhatsApp', 'Session logged out; local + cloud/PG backups cleared.', 'error');
+          return;
+        }
+
+        if (statusCode === DisconnectReason.connectionReplaced) {
+          connectingStartedAtMs = 0;
+          botStatus = 'disconnected';
+          lastBotError = 'Session replaced by another WhatsApp Web login.';
+          pushLog('pairing', 'WhatsApp', 'Connection replaced by another client.', 'error');
+          return;
+        }
+
+        // Baileys 515 (restartRequired) happens normally right after pairing — reconnect immediately without counting as a failure
+        if (statusCode === DisconnectReason.restartRequired) {
+          botStatus = 'connecting';
+          connectingStartedAtMs = Date.now();
+          pushLog('pairing', 'Baileys', 'Stream restart required (515) — reconnecting immediately.', 'info');
+          cancelReconnectTimer();
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            if (!manualDisconnect && !isShuttingDown) {
+              startBaileysConnection(currentPairingPhone || undefined, false).catch((err) => {
+                lastBotError = (err as Error).message;
+                connectingStartedAtMs = 0;
+                botStatus = 'disconnected';
+              });
+            }
+          }, 500);
+          return;
+        }
+
+        const encClass = harnessSuite.classifyEncryptionError(
+          `${statusCode || ''} ${errObj?.message || ''}`
+        );
+        if (encClass.category === 'bad_mac_signal_drift') {
+          pushLog('system', 'Harness #088', `${encClass.category}: ${encClass.recoveryHint}`, 'info');
+        }
+
+        reconnectAttempts += 1;
+        if (reconnectAttempts > 10) {
+          connectingStartedAtMs = 0;
+          botStatus = 'disconnected';
+          lastBotError = 'Stopped reconnecting after 10 consecutive failed attempts (Watchdog will retry).';
+          pushLog('system', 'Baileys', 'Reconnect limit reached; Watchdog will keep retrying every 5m.', 'error');
+          return;
+        }
+
         botStatus = 'connecting';
-        pushLog('pairing', 'Baileys', 'Stream restart required (515) — reconnecting immediately.', 'info');
+        connectingStartedAtMs = Date.now();
+        const delayMs = Math.min(2000 * Math.pow(1.5, reconnectAttempts - 1), 30_000);
         cancelReconnectTimer();
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
           if (!manualDisconnect && !isShuttingDown) {
             startBaileysConnection(currentPairingPhone || undefined, false).catch((err) => {
               lastBotError = (err as Error).message;
+              connectingStartedAtMs = 0;
               botStatus = 'disconnected';
             });
           }
-        }, 500);
-        return;
+        }, delayMs);
       }
-
-      const encClass = harnessSuite.classifyEncryptionError(
-        `${statusCode || ''} ${errObj?.message || ''}`
-      );
-      if (encClass.category === 'bad_mac_signal_drift') {
-        pushLog('system', 'Harness #088', `${encClass.category}: ${encClass.recoveryHint}`, 'info');
-      }
-
-      reconnectAttempts += 1;
-      if (reconnectAttempts > 10) {
-        botStatus = 'disconnected';
-        lastBotError = 'Stopped reconnecting after 10 consecutive failed attempts.';
-        pushLog('system', 'Baileys', 'Reconnect limit reached; waiting for manual retry.', 'error');
-        return;
-      }
-
-      botStatus = 'connecting';
-      const delayMs = Math.min(2000 * Math.pow(1.5, reconnectAttempts - 1), 30_000);
-      cancelReconnectTimer();
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        if (!manualDisconnect && !isShuttingDown) {
-          startBaileysConnection(currentPairingPhone || undefined, false).catch((err) => {
-            lastBotError = (err as Error).message;
-            botStatus = 'disconnected';
-          });
-        }
-      }, delayMs);
-    }
-  });
+    });
 
   sock.ev.on('messaging-history.set', ({ messages, contacts, lidPnMappings }) => {
     if (currentSocket !== sock || isShuttingDown) return;
@@ -7553,25 +7666,40 @@ async function startBaileysConnection(phoneNumber?: string, resetBackoff = true)
     }
   });
 
-  if (!sock.authState.creds.registered) {
-    const cleanNumber = (phoneNumber || currentPairingPhone || '').replace(/\D/g, '');
-    if (!cleanNumber || cleanNumber.length < 8) {
-      throw new Error('Enter a valid phone number with country code (e.g. 8801712345678).');
+    if (!sock.authState.creds.registered) {
+      const cleanNumber = (phoneNumber || currentPairingPhone || '').replace(/\D/g, '');
+      if (!cleanNumber || cleanNumber.length < 8) {
+        throw new Error('Enter a valid phone number with country code (e.g. 8801712345678).');
+      }
+      currentPairingPhone = cleanNumber;
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      if (currentSocket !== sock || isShuttingDown) {
+        throw new Error('Socket superseded before pairing code was issued.');
+      }
+      const rawCode = await withTimeout(
+        sock.requestPairingCode(cleanNumber),
+        15_000,
+        'Pairing code request'
+      );
+      const formatted = rawCode?.match(/.{1,4}/g)?.join('-') || rawCode;
+      currentPairingCode = formatted;
+      connectingStartedAtMs = 0;
+      botStatus = 'awaiting_pairing';
+      pushLog('pairing', `+${cleanNumber}`, `Generated 8-digit pairing code ${formatted}`, 'info');
+      return { pairingCode: formatted };
     }
-    currentPairingPhone = cleanNumber;
-    await new Promise((resolve) => setTimeout(resolve, 2500));
-    if (currentSocket !== sock || isShuttingDown) {
-      throw new Error('Socket superseded before pairing code was issued.');
-    }
-    const rawCode = await sock.requestPairingCode(cleanNumber);
-    const formatted = rawCode?.match(/.{1,4}/g)?.join('-') || rawCode;
-    currentPairingCode = formatted;
-    botStatus = 'awaiting_pairing';
-    pushLog('pairing', `+${cleanNumber}`, `Generated 8-digit pairing code ${formatted}`, 'info');
-    return { pairingCode: formatted };
-  }
 
-  return { pairingCode: null };
+    return { pairingCode: null };
+  })();
+
+  connectionAttemptInFlight = runAttempt;
+  try {
+    return await runAttempt;
+  } finally {
+    if (connectionAttemptInFlight === runAttempt) {
+      connectionAttemptInFlight = null;
+    }
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -7650,6 +7778,15 @@ async function hydrateFromCloudAdmin() {
       if (pgNotes.length > 0) {
         inboxNotes = pgNotes;
         persistNotes();
+      }
+      try {
+        const pgPin = (await pgLoadSessionBackup('security_pin')) as {
+          pinHash?: string;
+          pinUpdatedAt?: string;
+        } | null;
+        if (pgPin) hydrateSecurityPinFromCloud(pgPin);
+      } catch {
+        // non-fatal
       }
       pushLog('cloud', 'PostgreSQL', 'Hydrated persistent state from PostgreSQL.', 'success');
     } catch (err) {
@@ -7786,6 +7923,16 @@ async function hydrateFromCloudAdmin() {
         cloudLearnedPublicBaseUrl = normalizedCloudHost;
         selfPingEngine?.setLearnedPublicBaseUrl(normalizedCloudHost);
       }
+    } catch {
+      // non-fatal
+    }
+
+    try {
+      const cloudPin = await adminLoadDocument<{ pinHash?: string; pinUpdatedAt?: string }>(
+        'bot_settings',
+        'security_pin'
+      );
+      if (cloudPin) hydrateSecurityPinFromCloud(cloudPin);
     } catch {
       // non-fatal
     }
@@ -8661,6 +8808,8 @@ async function bootstrap() {
     getMemoryRssMb: () => Math.round(process.memoryUsage().rss / (1024 * 1024)),
     pruneRuntimeCaches: () => pruneRuntimeCaches(),
     getBotStatus: () => botStatus,
+    getConnectingDurationMs: () =>
+      botStatus === 'connecting' && connectingStartedAtMs > 0 ? Date.now() - connectingStartedAtMs : 0,
     isManualDisconnect: () => manualDisconnect,
     hasRegisteredCreds: () => {
       try {
@@ -8672,6 +8821,7 @@ async function bootstrap() {
         return false;
       }
     },
+    tryRestoreCredsIfMissing: () => restoreCredsFromCloudIfMissing(),
     hasPendingReconnectTimer: () => Boolean(reconnectTimer),
     triggerWhatsAppReconnect: async () => {
       await startBaileysConnection(currentPairingPhone || undefined);
@@ -8680,11 +8830,46 @@ async function bootstrap() {
       connectedAtMs: socketConnectedAtMs,
       lastInboundAtMs: lastInboundEventAtMs,
       inboundEventsCount,
-      deafThresholdMs: 6 * 60 * 60 * 1000,
+      deafThresholdMs: 8 * 60 * 1000,
     }),
+    probeSocketAlive: async () => {
+      const sock = currentSocket;
+      if (!sock || botStatus !== 'connected') return false;
+      const wsAny = (sock as unknown as { ws?: { isOpen?: boolean; readyState?: number } }).ws;
+      if (wsAny && (wsAny.isOpen === false || (typeof wsAny.readyState === 'number' && wsAny.readyState !== 1))) {
+        return false;
+      }
+      try {
+        await withTimeout(
+          sock.query({
+            tag: 'iq',
+            attrs: { to: 's.whatsapp.net', type: 'get', xmlns: 'w:p' },
+            content: [{ tag: 'ping', attrs: {} }],
+          }),
+          6_000,
+          'WA socket ping probe'
+        );
+        lastInboundEventAtMs = Date.now();
+        return true;
+      } catch (err) {
+        const msg = String((err as Error)?.message || '').toLowerCase();
+        if (
+          msg &&
+          !msg.includes('timed out') &&
+          !msg.includes('closed') &&
+          !msg.includes('not open') &&
+          !msg.includes('stream')
+        ) {
+          lastInboundEventAtMs = Date.now();
+          return true;
+        }
+        return false;
+      }
+    },
     forceResetDeafSocket: async (reason) => {
       pushLog('system', 'Deaf-Session Guard', `Resetting silent socket: ${reason}`, 'info');
       clearPendingReadReceiptTimers();
+      connectingStartedAtMs = 0;
       if (currentSocket) {
         try {
           currentSocket.end(undefined);
@@ -9194,12 +9379,18 @@ async function bootstrap() {
       const action = String(req.body?.action || 'set');
       if (action === 'clear') {
         clearCustomDashboardPin();
+        const pinSync = exportSecurityPinForCloud();
+        void adminSaveDocument('bot_settings', 'security_pin', pinSync);
+        void pgSaveSessionBackup('security_pin', activeCloudOwnerId, '', pinSync);
         pushLog('system', OWNER_EMAIL, 'Removed custom 2FA dashboard PIN.', 'info');
         res.json({ pinConfigured: isPinConfigured() });
         return;
       }
       const newPin = String(req.body?.pin || '');
       setCustomDashboardPin(newPin);
+      const pinSync = exportSecurityPinForCloud();
+      void adminSaveDocument('bot_settings', 'security_pin', pinSync);
+      void pgSaveSessionBackup('security_pin', activeCloudOwnerId, '', pinSync);
       pushLog('system', OWNER_EMAIL, 'Updated dashboard 2FA Security PIN.', 'success');
       res.json({ pinConfigured: isPinConfigured() });
     } catch (err) {
@@ -9240,6 +9431,8 @@ async function bootstrap() {
           process.env.TERMUX_VERSION || (process.env.PREFIX || '').includes('com.termux')
         ),
         isVercel: Boolean(process.env.VERCEL),
+        isNetlify: Boolean(process.env.NETLIFY),
+        isRender: Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL),
         nodeVersion: process.version,
         port: PORT,
         nodeEnv: process.env.NODE_ENV || 'development',
@@ -10697,7 +10890,7 @@ async function bootstrap() {
           const hf = await huggingFaceReader.generateRawCompletion({
             systemPrompt,
             userPrompt,
-            timeoutMs: 10_000,
+            timeoutMs: 18_000,
             maxTokens: 700,
             temperature: 0.2,
           });
@@ -12472,37 +12665,55 @@ async function bootstrap() {
     // Start Self-Ping Keep-Alive Engine so Render / Cloud instance stays awake 24/7
     selfPingEngine?.start();
 
-    // Wait briefly for cloud hydration without blocking HTTP server startup, then auto-resume WhatsApp
-    Promise.race([hydrationPromise, sleep(4000)])
-      .then(() => {
-        if (cloudLearnedPublicBaseUrl) {
-          selfPingEngine?.setLearnedPublicBaseUrl(cloudLearnedPublicBaseUrl);
-        }
-        selfPingEngine?.configure({
-          enabled: botConfig.selfPingEnabled !== false,
-          intervalMs: botConfig.selfPingIntervalMs,
-          customUrl: botConfig.selfPingCustomUrl,
-        });
-        return restoreCredsFromCloudIfMissing();
-      })
-      .then(() => {
-        if (isShuttingDown) return;
-        const credsPath = path.join(AUTH_DIR, 'creds.json');
-        if (fs.existsSync(credsPath)) {
-          try {
-            const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
-            if (creds?.registered) {
-              pushLog('pairing', 'Baileys', 'Resuming existing WhatsApp session...', 'info');
-              startBaileysConnection().catch((err) => {
-                lastBotError = (err as Error).message;
-                botStatus = 'disconnected';
-                pushLog('pairing', 'Baileys', `Auto-resume failed: ${lastBotError}`, 'error');
-              });
-            }
-          } catch {
-            // ignore malformed creds.json
+    const applyHydratedRuntimeAndResume = async () => {
+      if (cloudLearnedPublicBaseUrl) {
+        selfPingEngine?.setLearnedPublicBaseUrl(cloudLearnedPublicBaseUrl);
+      }
+      selfPingEngine?.configure({
+        enabled: botConfig.selfPingEnabled !== false,
+        intervalMs: botConfig.selfPingIntervalMs,
+        customUrl: botConfig.selfPingCustomUrl,
+      });
+      await restoreCredsFromCloudIfMissing();
+      if (isShuttingDown || manualDisconnect) return;
+      if (botStatus === 'connected' || botStatus === 'connecting' || connectionAttemptInFlight) return;
+      const credsPath = path.join(AUTH_DIR, 'creds.json');
+      if (fs.existsSync(credsPath)) {
+        try {
+          const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+          if (creds?.registered) {
+            pushLog('pairing', 'Baileys', 'Resuming existing WhatsApp session...', 'info');
+            await startBaileysConnection().catch((err) => {
+              lastBotError = (err as Error).message;
+              connectingStartedAtMs = 0;
+              botStatus = 'disconnected';
+              pushLog('pairing', 'Baileys', `Auto-resume failed: ${lastBotError}`, 'error');
+            });
           }
+        } catch {
+          // ignore malformed creds.json
         }
+      }
+    };
+
+    // Wait up to 12s for cloud hydration without blocking HTTP server port binding, then auto-resume WhatsApp
+    let hydrationSettled = false;
+    void hydrationPromise
+      .then(async () => {
+        const wasLate = hydrationSettled;
+        hydrationSettled = true;
+        if (wasLate) {
+          await applyHydratedRuntimeAndResume();
+        }
+      })
+      .catch(() => {
+        hydrationSettled = true;
+      });
+
+    Promise.race([hydrationPromise, sleep(12_000)])
+      .then(async () => {
+        hydrationSettled = true;
+        await applyHydratedRuntimeAndResume();
       })
       .catch(() => {});
 

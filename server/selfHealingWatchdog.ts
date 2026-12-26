@@ -15,11 +15,14 @@ export interface WatchdogHooks {
   getMemoryRssMb: () => number;
   pruneRuntimeCaches: () => void;
   getBotStatus: () => string;
+  getConnectingDurationMs?: () => number;
   isManualDisconnect: () => boolean;
   hasRegisteredCreds: () => boolean;
+  tryRestoreCredsIfMissing?: () => Promise<boolean>;
   hasPendingReconnectTimer: () => boolean;
   triggerWhatsAppReconnect: () => Promise<void>;
   forceResetDeafSocket?: (reason: string) => Promise<void>;
+  probeSocketAlive?: () => Promise<boolean>;
   getInboundEventHealth?: () => {
     connectedAtMs: number;
     lastInboundAtMs: number;
@@ -157,9 +160,46 @@ export class SelfHealingWatchdog {
         actionsTaken.push(qh);
       }
 
-      // 4. WhatsApp socket self-heal if registered session went idle disconnected
-      const currentStatus = this.hooks.getBotStatus();
+      // 4. Restore credentials from cloud/Postgres if ephemeral disk missed hydration during cold boot
       if (
+        !this.hooks.isManualDisconnect() &&
+        !this.hooks.hasRegisteredCreds() &&
+        this.hooks.tryRestoreCredsIfMissing
+      ) {
+        try {
+          const restored = await this.hooks.tryRestoreCredsIfMissing();
+          if (restored) {
+            actionsTaken.push('Restored missing WhatsApp creds from cloud/Postgres');
+          }
+        } catch (err) {
+          actionsTaken.push(`Cloud creds check deferred: ${(err as Error).message.slice(0, 70)}`);
+        }
+      }
+
+      // 5. WhatsApp socket self-heal if registered session went idle disconnected OR stuck in 'connecting'
+      const currentStatus = this.hooks.getBotStatus();
+      const connectingDurationMs = this.hooks.getConnectingDurationMs
+        ? this.hooks.getConnectingDurationMs()
+        : 0;
+      if (
+        !this.hooks.isManualDisconnect() &&
+        this.hooks.hasRegisteredCreds() &&
+        currentStatus === 'connecting' &&
+        !this.hooks.hasPendingReconnectTimer() &&
+        connectingDurationMs >= 90_000
+      ) {
+        const stuckSec = Math.round(connectingDurationMs / 1000);
+        try {
+          if (this.hooks.forceResetDeafSocket) {
+            await this.hooks.forceResetDeafSocket(`Stuck in connecting state for ${stuckSec}s`);
+          } else {
+            await this.hooks.triggerWhatsAppReconnect();
+          }
+          actionsTaken.push(`Recovered WhatsApp socket stuck in connecting (${stuckSec}s)`);
+        } catch (err) {
+          actionsTaken.push(`Stuck-connecting reset failed: ${(err as Error).message.slice(0, 80)}`);
+        }
+      } else if (
         !this.hooks.isManualDisconnect() &&
         this.hooks.hasRegisteredCreds() &&
         currentStatus === 'disconnected' &&
@@ -173,27 +213,36 @@ export class SelfHealingWatchdog {
         }
       }
 
-      // 5. Baileys "Deaf Session" Detector: catches WebSocket that stays "connected"
-      // while messages.upsert silently stalls past the configured silence threshold.
+      // 6. Baileys "Deaf Session" Detector: probes live socket IQ/WS before resetting half-open connections
       if (
         !this.hooks.isManualDisconnect() &&
         this.hooks.hasRegisteredCreds() &&
-        currentStatus === 'connected' &&
+        this.hooks.getBotStatus() === 'connected' &&
         this.hooks.getInboundEventHealth &&
         this.hooks.forceResetDeafSocket
       ) {
         const health = this.hooks.getInboundEventHealth();
-        const thresholdMs = health.deafThresholdMs ?? 6 * 60 * 60 * 1000; // default 6h silence
+        const thresholdMs = health.deafThresholdMs ?? 10 * 60 * 1000;
         const nowMs = Date.now();
         const refMs = Math.max(health.connectedAtMs || 0, health.lastInboundAtMs || 0);
         if (health.connectedAtMs > 0 && refMs > 0 && nowMs - refMs >= thresholdMs) {
           const silentMin = Math.round((nowMs - refMs) / 60_000);
-          try {
-            await this.hooks.forceResetDeafSocket(`No inbound Baileys events for ${silentMin}m while connected`);
-            this.deafReconnectsTriggered += 1;
-            actionsTaken.push(`Deaf-session guard reset socket cleanly (silent ${silentMin}m)`);
-          } catch (err) {
-            actionsTaken.push(`Deaf-session reset failed: ${(err as Error).message.slice(0, 80)}`);
+          let socketAlive = false;
+          if (this.hooks.probeSocketAlive) {
+            try {
+              socketAlive = await this.hooks.probeSocketAlive();
+            } catch {
+              socketAlive = false;
+            }
+          }
+          if (!socketAlive) {
+            try {
+              await this.hooks.forceResetDeafSocket(`Unresponsive socket after ${silentMin}m silence`);
+              this.deafReconnectsTriggered += 1;
+              actionsTaken.push(`Deaf-session guard reset dead socket cleanly (silent ${silentMin}m)`);
+            } catch (err) {
+              actionsTaken.push(`Deaf-session reset failed: ${(err as Error).message.slice(0, 80)}`);
+            }
           }
         }
       }

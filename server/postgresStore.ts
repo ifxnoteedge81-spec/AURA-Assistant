@@ -56,7 +56,7 @@ function getPool(): PgPool | null {
     ssl: isLocal ? false : { rejectUnauthorized: false },
     max: 6,
     idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 8_000,
+    connectionTimeoutMillis: 12_000,
   });
 
   pool.on('error', (err) => {

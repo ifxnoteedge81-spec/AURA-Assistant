@@ -9,6 +9,14 @@ const IS_SERVERLESS = Boolean(
     process.env.AWS_LAMBDA_FUNCTION_NAME ||
     process.env.LAMBDA_TASK_ROOT
 );
+const IS_EPHEMERAL_CLOUD =
+  IS_SERVERLESS ||
+  Boolean(
+    process.env.RENDER ||
+      process.env.RENDER_EXTERNAL_URL ||
+      process.env.RAILWAY_ENVIRONMENT ||
+      process.env.FLY_APP_NAME
+  );
 const RUNTIME_DIR = IS_SERVERLESS ? '/tmp' : '.';
 const SECURITY_FILE = path.resolve(RUNTIME_DIR, 'bot-security.json');
 const CONFIG_JSON_PATH = path.resolve('./firebase-applet-config.json');
@@ -72,10 +80,14 @@ function getSigningSecret(): string {
   const seed =
     process.env.TELEGRAM_BOT_TOKEN?.trim() ||
     process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ||
+    process.env.DATABASE_URL?.trim() ||
     process.env.GEMINI_API_KEY?.trim() ||
-    process.env.GEMINI_API_KEY_1?.trim();
-  if (IS_SERVERLESS && seed) {
-    return crypto.createHmac('sha256', seed).update('wanexus-serverless-auth-secret').digest('hex');
+    process.env.GEMINI_API_KEY_1?.trim() ||
+    process.env.HF_TOKEN?.trim() ||
+    process.env.GROQ_API_KEY?.trim() ||
+    process.env.OPENROUTER_API_KEY?.trim();
+  if (IS_EPHEMERAL_CLOUD && seed) {
+    return crypto.createHmac('sha256', seed).update('wanexus-cloud-auth-secret').digest('hex');
   }
   return securityState.secretKey;
 }
@@ -178,6 +190,31 @@ export function clearCustomDashboardPin() {
   delete securityState.pinHash;
   securityState.pinUpdatedAt = new Date().toISOString();
   persistSecurityState();
+}
+
+export function exportSecurityPinForCloud(): { pinHash?: string; pinUpdatedAt?: string } {
+  return {
+    pinHash: securityState.pinHash,
+    pinUpdatedAt: securityState.pinUpdatedAt,
+  };
+}
+
+export function hydrateSecurityPinFromCloud(ext?: { pinHash?: string; pinUpdatedAt?: string } | null) {
+  if (!ext || typeof ext !== 'object') return;
+  const extHash = typeof ext.pinHash === 'string' && ext.pinHash.includes(':') ? ext.pinHash : undefined;
+  const extTs = ext.pinUpdatedAt ? Date.parse(ext.pinUpdatedAt) : 0;
+  const localTs = securityState.pinUpdatedAt ? Date.parse(securityState.pinUpdatedAt) : 0;
+  if (extTs > localTs || (!securityState.pinHash && extHash)) {
+    if (extHash) {
+      securityState.pinHash = extHash;
+    } else if (extTs > localTs) {
+      delete securityState.pinHash;
+    }
+    if (ext.pinUpdatedAt) {
+      securityState.pinUpdatedAt = ext.pinUpdatedAt;
+    }
+    persistSecurityState();
+  }
 }
 
 export function getClientIp(req: Request): string {

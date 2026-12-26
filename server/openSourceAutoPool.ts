@@ -269,7 +269,7 @@ export class OpenSourceAutoPool {
     this.syncPromise = (async () => {
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 7_500);
+        const timer = setTimeout(() => controller.abort(), 14_000);
         try {
           const resp = await fetch(`${this.cfg.baseUrl}${this.cfg.modelsPath}`, {
             method: 'GET',
@@ -476,12 +476,6 @@ export class OpenSourceAutoPool {
     if (this.cfg.providerId === 'groq' && /qwen3|gpt-oss/.test(lower)) {
       return /gpt-oss/.test(lower) ? 'low' : 'none';
     }
-    if (
-      this.cfg.providerId === 'huggingface' &&
-      /deepseek-v4|qwen3\.|qwen4|kimi-k3|glm-5/i.test(lower)
-    ) {
-      return 'none';
-    }
     return undefined;
   }
 
@@ -507,8 +501,8 @@ export class OpenSourceAutoPool {
       : Math.min(8, Math.max(candidates.length, 3));
     const startedAt = Date.now();
     const maxTotalMs = params.isHealthCheck
-      ? Math.max(params.timeoutMs * 4, 22_000)
-      : Math.max(params.timeoutMs + 4_500, 14_000);
+      ? Math.max(params.timeoutMs * 3, 42_000)
+      : Math.max(params.timeoutMs * 2 + 8_000, 34_000);
     let attempts = 0;
     let lastErr: Error | null = null;
     const attemptErrors: string[] = [];
@@ -521,7 +515,11 @@ export class OpenSourceAutoPool {
       attempts += 1;
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), params.timeoutMs);
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, params.timeoutMs);
       try {
         const meta = this.modelMetaMap.get(model);
         const reasoningEffort = this.resolveReasoningEffortForModel(model);
@@ -560,12 +558,8 @@ export class OpenSourceAutoPool {
         };
 
         let { resp, rawBody } = await sendChat(Boolean(reasoningEffort));
-        // If a provider/model rejects reasoning_effort with HTTP 400, immediately retry without it
-        if (
-          resp.status === 400 &&
-          reasoningEffort &&
-          /reasoning_effort|reasoning|unsupported|unknown parameter|invalid value/i.test(rawBody)
-        ) {
+        // If any provider/model rejects reasoning_effort with 400 or 422, immediately retry cleanly without it
+        if ((resp.status === 400 || resp.status === 422) && reasoningEffort) {
           ({ resp, rawBody } = await sendChat(false));
         }
 
@@ -670,8 +664,11 @@ export class OpenSourceAutoPool {
           usage,
         };
       } catch (err) {
-        lastErr = err instanceof Error ? err : new Error(String(err));
-        const msg = lastErr.message;
+        const baseErr = err instanceof Error ? err : new Error(String(err));
+        const msg = timedOut
+          ? `timeout after ${params.timeoutMs}ms`
+          : baseErr.message;
+        lastErr = timedOut ? new Error(`${this.cfg.displayName} ${model}: ${msg}`) : baseErr;
         if (!msg.includes('HTTP ') && !msg.includes('empty content')) {
           attemptErrors.push(`${model}: ${msg.slice(0, 90)}`);
         }
@@ -695,7 +692,7 @@ export class OpenSourceAutoPool {
     return this.callChatCompletion({
       systemPrompt: `${params.systemInstruction}\n\nRespond ONLY with valid JSON: {"replyText":"...","detectedDistrict":"Standard","noteSummary":"","noteUrgency":"normal"}`,
       userPrompt: params.promptContent,
-      timeoutMs: 6_500,
+      timeoutMs: 16_000,
       maxTokens: 320,
     });
   }
@@ -707,7 +704,7 @@ export class OpenSourceAutoPool {
     return this.callChatCompletion({
       systemPrompt: `${params.systemInstruction}\n\nRespond ONLY with valid JSON: {"action":"reply|react|reply_and_react|silent","replyText":"...","reactionEmoji":"😂","shouldQuote":false,"detectedDistrict":"Standard","reason":"short reason"}`,
       userPrompt: params.promptContent,
-      timeoutMs: 9_000,
+      timeoutMs: 18_000,
       maxTokens: 280,
     });
   }
@@ -722,7 +719,7 @@ export class OpenSourceAutoPool {
     return this.callChatCompletion({
       systemPrompt: params.systemPrompt,
       userPrompt: params.userPrompt,
-      timeoutMs: params.timeoutMs ?? 8_500,
+      timeoutMs: params.timeoutMs ?? 18_000,
       maxTokens: params.maxTokens ?? 550,
       temperature: params.temperature ?? 0.45,
     });
@@ -750,8 +747,8 @@ export class OpenSourceAutoPool {
       const res = await this.callChatCompletion({
         systemPrompt: 'Reply strictly with: OK',
         userPrompt: 'Health ping',
-        timeoutMs: 5_500,
-        maxTokens: 256,
+        timeoutMs: 15_000,
+        maxTokens: 64,
         temperature: 0,
         isHealthCheck: true,
       });
@@ -936,28 +933,27 @@ export function createHuggingFaceAutoPool(): OpenSourceAutoPool {
     keyWarnings: warnings,
     preferredModel: process.env.HF_MODEL || 'auto',
     seedModels: [
-      'Qwen/Qwen3-235B-A22B-Instruct-2507',
-      'Qwen/Qwen3-Next-80B-A3B-Instruct',
-      'deepseek-ai/DeepSeek-V4.1-Flash-1214',
-      'Qwen/Qwen3.8-27B',
-      'Qwen/Qwen4-35B-A3B',
-      'deepseek-ai/DeepSeek-V4.1-Flash',
-      'zai-org/GLM-5.2',
-      'microsoft/phi-4',
+      'Qwen/Qwen2.5-72B-Instruct',
+      'Qwen/Qwen3-32B',
       'meta-llama/Llama-3.3-70B-Instruct',
+      'deepseek-ai/DeepSeek-V3-0324',
+      'mistralai/Mistral-Small-24B-Instruct-2501',
+      'Qwen/Qwen2.5-Coder-32B-Instruct',
+      'Qwen/Qwen2.5-7B-Instruct',
       'meta-llama/Llama-3.1-8B-Instruct',
+      'microsoft/phi-4',
+      'google/gemma-2-27b-it',
     ],
     priorityPatterns: [
-      { pattern: /qwen3-235b-a22b-instruct|qwen3-next-80b-a3b-instruct/i, score: 980 },
-      { pattern: /deepseek-v4\.1-flash-1214|deepseek-v4\.1-flash/i, score: 955 },
-      { pattern: /qwen3\.8-27b|qwen4-35b-a3b/i, score: 945 },
-      { pattern: /phi-4/i, score: 920 },
-      { pattern: /qwen2\.5-72b|qwen3-32b|qwen3-235b/i, score: 905 },
-      { pattern: /deepseek-v4|deepseek-v3/i, score: 890 },
-      { pattern: /glm-5\.2|glm-5\.3-flash|glm-4\.7-flash/i, score: 860 },
-      { pattern: /llama-3\.3-70b|llama-3\.1-8b/i, score: 820 },
+      { pattern: /qwen2\.5-72b-instruct|qwen3-32b/i, score: 960 },
+      { pattern: /deepseek-v3-0324|deepseek-v3/i, score: 945 },
+      { pattern: /mistral-small-24b|phi-4/i, score: 920 },
+      { pattern: /qwen2\.5-7b-instruct|qwen3-14b|qwen3-8b/i, score: 905 },
+      { pattern: /qwen3-235b|qwen3-next-80b/i, score: 880 },
+      { pattern: /llama-3\.3-70b|llama-3\.1-8b/i, score: 850 },
+      { pattern: /gemma-2-27b|gemma-3-27b/i, score: 810 },
       { pattern: /gpt-oss-20b|gpt-oss-120b/i, score: 780 },
-      { pattern: /mistral-small|nemotron/i, score: 760 },
+      { pattern: /nemotron|qwen/i, score: 740 },
       { pattern: /instruct|chat/i, score: 650 },
     ],
   });

@@ -2079,7 +2079,7 @@ export class AutonomousAgentEngine {
               const planRes = await this.adapters.huggingFaceReader.generateRawCompletion({
                 systemPrompt: reactSystem,
                 userPrompt: history.join('\n\n'),
-                timeoutMs: 14_000,
+                timeoutMs: 18_000,
                 maxTokens: 700,
                 temperature: 0.15,
               });

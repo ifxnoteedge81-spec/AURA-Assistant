@@ -129,7 +129,7 @@ export function LockScreen({ onUnlocked }: LockScreenProps) {
         }
       } else if (challengeRes.status === 401) {
         setError(
-          'HTTP 401 from hosting edge: Netlify Visitor Access / Site Protection is enabled and blocking /api/*. Set Visitor Access to Public in Netlify -> Site configuration -> Access & security -> Visitor access.'
+          'HTTP 401 from hosting gateway blocking /api/*. Verify public access or edge auth settings for this domain.'
         );
       } else {
         setError(`Security server returned HTTP ${challengeRes.status}. Tap Refresh to retry.`);
@@ -158,7 +158,7 @@ export function LockScreen({ onUnlocked }: LockScreenProps) {
       }
       if (res.status === 401) {
         setError(
-          'HTTP 401: Netlify Visitor Access is still turned ON and blocking API calls. Set Visitor Access to Public in Netlify Dashboard.'
+          'HTTP 401: Hosting edge is still blocking /api/* requests. Ensure public route access is allowed.'
         );
         return;
       }
@@ -264,7 +264,7 @@ export function LockScreen({ onUnlocked }: LockScreenProps) {
       const msg = (err as Error).message || '';
       if (msg.includes('unauthorized-domain')) {
         setError(
-          `Google Sign-In domain not authorized in Firebase Console. Add "${window.location.hostname}" under Firebase Auth -> Settings -> Authorized domains, or unlock via 2FA PIN / Telegram.`
+          `Google Sign-In domain not authorized in Firebase Console. Add "${window.location.hostname}" under Firebase Auth -> Settings -> Authorized domains (e.g. your *.onrender.com domain), or unlock via 2FA PIN / Telegram.`
         );
       } else if (
         isTelegramContext ||
