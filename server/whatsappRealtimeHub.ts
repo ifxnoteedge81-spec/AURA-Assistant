@@ -73,6 +73,8 @@ export interface PersistedRealtimeHubState {
   scheduledMessages: ScheduledWaMessage[];
   antiBadWordGroups: Record<string, boolean>;
   antiStickerGroups: Record<string, boolean>;
+  antiBadWordAllGroups: boolean;
+  antiStickerAllGroups: boolean;
   groupWarnings: Record<string, Record<string, number>>;
   groupFocusRules: Record<string, GroupFocusRuleRecord>;
   groupCustomRules: Record<string, string>;
@@ -233,6 +235,8 @@ function createEmptyState(): PersistedRealtimeHubState {
     scheduledMessages: [],
     antiBadWordGroups: {},
     antiStickerGroups: {},
+    antiBadWordAllGroups: false,
+    antiStickerAllGroups: false,
     groupWarnings: {},
     groupFocusRules: {},
     groupCustomRules: {},
@@ -267,6 +271,8 @@ export class WhatsappRealtimeHub {
           scheduledMessages: Array.isArray(parsed.scheduledMessages) ? parsed.scheduledMessages.slice(0, 120) : [],
           antiBadWordGroups: parsed.antiBadWordGroups || {},
           antiStickerGroups: parsed.antiStickerGroups || {},
+          antiBadWordAllGroups: parsed.antiBadWordAllGroups === true,
+          antiStickerAllGroups: parsed.antiStickerAllGroups === true,
           groupWarnings: parsed.groupWarnings || {},
           groupFocusRules: parsed.groupFocusRules || {},
           groupCustomRules: parsed.groupCustomRules || {},
@@ -516,7 +522,9 @@ export class WhatsappRealtimeHub {
 
   // --- Group Moderation Extensions ---
   public isAntiBadWordEnabled(groupJid: string): boolean {
-    return this.state.antiBadWordGroups[groupJid] === true;
+    if (this.state.antiBadWordGroups[groupJid] === true) return true;
+    if (this.state.antiBadWordGroups[groupJid] === false) return false;
+    return this.state.antiBadWordAllGroups === true;
   }
 
   public setAntiBadWord(groupJid: string, enabled: boolean) {
@@ -524,12 +532,48 @@ export class WhatsappRealtimeHub {
     this.persistNow();
   }
 
+  public isAntiBadWordAllEnabled(): boolean {
+    return this.state.antiBadWordAllGroups === true;
+  }
+
+  public setAntiBadWordAll(enabled: boolean, knownGroupJids: string[] = []) {
+    this.state.antiBadWordAllGroups = enabled;
+    for (const jid of knownGroupJids) {
+      if (jid) this.state.antiBadWordGroups[jid] = enabled;
+    }
+    if (!enabled) {
+      for (const jid of Object.keys(this.state.antiBadWordGroups)) {
+        this.state.antiBadWordGroups[jid] = false;
+      }
+    }
+    this.persistNow();
+  }
+
   public isAntiStickerEnabled(groupJid: string): boolean {
-    return this.state.antiStickerGroups[groupJid] === true;
+    if (this.state.antiStickerGroups[groupJid] === true) return true;
+    if (this.state.antiStickerGroups[groupJid] === false) return false;
+    return this.state.antiStickerAllGroups === true;
   }
 
   public setAntiSticker(groupJid: string, enabled: boolean) {
     this.state.antiStickerGroups[groupJid] = enabled;
+    this.persistNow();
+  }
+
+  public isAntiStickerAllEnabled(): boolean {
+    return this.state.antiStickerAllGroups === true;
+  }
+
+  public setAntiStickerAll(enabled: boolean, knownGroupJids: string[] = []) {
+    this.state.antiStickerAllGroups = enabled;
+    for (const jid of knownGroupJids) {
+      if (jid) this.state.antiStickerGroups[jid] = enabled;
+    }
+    if (!enabled) {
+      for (const jid of Object.keys(this.state.antiStickerGroups)) {
+        this.state.antiStickerGroups[jid] = false;
+      }
+    }
     this.persistNow();
   }
 
@@ -579,6 +623,8 @@ export class WhatsappRealtimeHub {
       realtimeFeedCount: this.state.realtimeFeed.length,
       mediaVaultCount: this.state.mediaVault.length,
       pendingSchedulesCount: this.listScheduledMessages(false).length,
+      antiBadWordAllGroups: this.state.antiBadWordAllGroups === true,
+      antiStickerAllGroups: this.state.antiStickerAllGroups === true,
       antiBadWordGroupsCount: Object.values(this.state.antiBadWordGroups).filter(Boolean).length,
       antiStickerGroupsCount: Object.values(this.state.antiStickerGroups).filter(Boolean).length,
       groupFocusRulesCount: Object.keys(this.state.groupFocusRules).length,

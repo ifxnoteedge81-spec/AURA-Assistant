@@ -713,6 +713,9 @@ export interface ClientBotItem {
   phoneNumber: string;
   active: boolean;
   clientAccessKey: string;
+  ownerLocked?: boolean;
+  hasOwnerPin?: boolean;
+  deviceMemoryOnly?: boolean;
   moderateAllGroups: boolean;
   defaultModeration: Omit<ClientGroupRule, 'groupJid' | 'groupName' | 'userWarnings'>;
   groupRules: Record<string, ClientGroupRule>;

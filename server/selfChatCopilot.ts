@@ -69,7 +69,7 @@ export interface SelfChatPendingDraft {
   draftSubject?: string;
   draftBody?: string;
   confirmAction?: {
-    actionType: 'send_dm' | 'group_mod' | 'schedule_wa' | 'cancel_schedule';
+    actionType: 'send_dm' | 'send_group' | 'group_mod' | 'schedule_wa' | 'cancel_schedule' | 'client_bot';
     payload: Record<string, unknown>;
     description: string;
   };
@@ -201,6 +201,31 @@ export interface SelfChatCopilotContext {
     id: string,
     approve: boolean
   ) => Promise<{ ok: boolean; message: string }>;
+  sendApprovalCard?: (params: {
+    approvalId?: string;
+    targetLabel: string;
+    draftText: string;
+    reason: string;
+    actionPayload?: { toolName: string; args: Record<string, unknown> };
+  }) => Promise<{ ok: boolean; approvalId?: string; message: string }>;
+  clientBotsSummary?: Array<{
+    botId: string;
+    clientName: string;
+    phoneNumber: string;
+    status: string;
+    active: boolean;
+    ownerLocked: boolean;
+    deviceMemoryOnly: boolean;
+  }>;
+  manageClientBot?: (params: {
+    action: 'add_pair' | 'list' | 'remove' | 'suspend' | 'resume';
+    phone?: string;
+    name?: string;
+  }) => Promise<{ ok: boolean; message: string }>;
+  searchPhoneRealtime?: (params: {
+    query: string;
+    phoneOrName?: string;
+  }) => Promise<{ ok: boolean; summaryText: string }>;
   scanDirectoryNow?: () => Promise<{
     contactsCount: number;
     groupsCount: number;
@@ -367,16 +392,87 @@ function extractTargetsFromText(
   return targets.slice(0, 15);
 }
 
+function normalizeBanglaFuzzy(input: string): string {
+  return String(input || '')
+    .toLowerCase()
+    .replace(/[\uFE00-\uFE0F\u200D]/g, '')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
+    .replace(/ৎ/g, 'ত')
+    .replace(/ড়/g, 'র')
+    .replace(/ঢ়/g, 'র')
+    .replace(/য়/g, 'য')
+    .replace(/ঁ/g, '')
+    .replace(/ং/g, 'ঙ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isAllGroupsTarget(text: string): boolean {
+  const norm = normalizeBanglaFuzzy(text);
+  return (
+    norm === 'all' ||
+    norm === 'all groups' ||
+    /(?:সব\s*(?:গুলো)?\s*(?:গ্রুপ|গুরুপ|গুরূপ)|সকল\s*(?:গ্রুপ|গুরুপ|গুরূপ)|অল\s*(?:গ্রুপ|গুরুপ|গুরূপ)|প্রতিটি\s*(?:গ্রুপ|গুরুপ)|every\s*group|all\s*groups?)/iu.test(
+      norm
+    )
+  );
+}
+
 function findMatchedGroup(text: string, knownGroups: SelfChatKnownGroup[]): SelfChatKnownGroup | undefined {
   const lower = (text || '').trim().toLowerCase();
   if (!lower) return undefined;
   const byJid = knownGroups.find((g) => g.jid && lower.includes(g.jid.toLowerCase()));
   if (byJid) return byJid;
+
   const sorted = [...knownGroups].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
-  return (
+  const exactSubstring =
     sorted.find((g) => g.name && g.name.trim().length >= 2 && lower.includes(g.name.toLowerCase())) ||
-    sorted.find((g) => g.name && g.name.trim().length >= 2 && g.name.toLowerCase().includes(lower))
-  );
+    sorted.find((g) => g.name && g.name.trim().length >= 2 && g.name.toLowerCase().includes(lower));
+  if (exactSubstring) return exactSubstring;
+
+  const qFuzzy = normalizeBanglaFuzzy(text);
+  if (!qFuzzy) return undefined;
+
+  // Strip generic filler words before fuzzy comparison
+  const stripGroupStopWords = (s: string) =>
+    s
+      .split(/\s+/)
+      .filter(
+        (w) =>
+          w.length >= 2 &&
+          !/^(?:গ্রুপ|গ্রুপে|গ্রুপের|গুরুপ|গুরূপ|গুরূপে|গুরুপে|নাম|এই|ওই|একটা|লিখে|পাঠাও|পাঠিয়ে|দাও|করো|group|groups|in|to|the|and|hi|হাই|হ্যালো)$/iu.test(
+            w
+          )
+      );
+
+  const qTokens = stripGroupStopWords(qFuzzy);
+  const qClean = qTokens.join(' ');
+
+  for (const g of sorted) {
+    const gFuzzy = normalizeBanglaFuzzy(g.name || '');
+    if (gFuzzy.length < 2) continue;
+    if (qFuzzy.includes(gFuzzy) || gFuzzy.includes(qFuzzy)) return g;
+    if (qClean.length >= 2 && (gFuzzy.includes(qClean) || qClean.includes(gFuzzy))) return g;
+  }
+
+  let bestGroup: SelfChatKnownGroup | undefined;
+  let bestScore = 0;
+  for (const g of sorted) {
+    const gTokens = stripGroupStopWords(normalizeBanglaFuzzy(g.name || ''));
+    if (gTokens.length === 0 || qTokens.length === 0) continue;
+    let matched = 0;
+    for (const gt of gTokens) {
+      if (qTokens.some((qt) => qt === gt || (qt.length >= 3 && gt.includes(qt)) || (gt.length >= 3 && qt.includes(gt)))) {
+        matched += 1;
+      }
+    }
+    const score = matched / Math.max(1, gTokens.length);
+    if (matched >= 1 && score >= 0.5 && score > bestScore) {
+      bestScore = score;
+      bestGroup = g;
+    }
+  }
+  return bestGroup;
 }
 
 function extractJsonObject(raw: string): string {
@@ -600,28 +696,92 @@ async function executeConfirmedOrPlannedAction(
   payload: Record<string, unknown>,
   rawInstruction: string
 ): Promise<{ message: string; ok: boolean }> {
-  if (actionType === 'send_dm') {
-    const targetRef = String(payload.target || '').trim();
+  if (actionType === 'send_dm' || actionType === 'send_group') {
+    const targetRef = String(payload.target || payload.groupName || '').trim();
     const messageText = String(payload.message || '').trim();
-    const targets = extractTargetsFromText(targetRef, ctx.directoryContacts);
-    if (targets.length === 0 || !messageText) {
-      return { ok: false, message: '⚠️ প্রাপক বা মেসেজের টেক্সট অস্পষ্ট—আবার স্পষ্ট করে নাম/নাম্বার ও মেসেজ লিখুন।' };
+    if (!messageText) {
+      return { ok: false, message: '⚠️ কী মেসেজ পাঠাতে হবে তা স্পষ্ট করে লিখুন।' };
     }
-    const res = await ctx.dispatchDirectDm({ targets, messageText, originalInstruction: rawInstruction });
+
+    const prefersGroup =
+      actionType === 'send_group' ||
+      targetRef.endsWith('@g.us') ||
+      /(?:গ্রুপ|গুরুপ|গুরূপ|group)/iu.test(targetRef);
+    const prioritizedGroup = prefersGroup ? findMatchedGroup(targetRef || rawInstruction, ctx.knownGroups) : undefined;
+    const contactTargets =
+      !prioritizedGroup && actionType === 'send_dm'
+        ? extractTargetsFromText(targetRef, ctx.directoryContacts, ctx.knownGroups)
+        : [];
+    const matchedGrp =
+      prioritizedGroup ||
+      (contactTargets.length === 0 ? findMatchedGroup(targetRef || rawInstruction, ctx.knownGroups) : undefined);
+
+    if (contactTargets.length > 0) {
+      const res = await ctx.dispatchDirectDm({
+        targets: contactTargets,
+        messageText,
+        originalInstruction: rawInstruction,
+      });
+      return {
+        ok: true,
+        message: `✅ *${res.targetLabels.join(', ')}*-কে মেসেজ ${res.deliveredCount > 0 ? 'পাঠানো হয়েছে' : 'ড্রাফট হয়েছে'}:\n"${messageText}"`,
+      };
+    }
+
+    if (matchedGrp) {
+      const res = await ctx.dispatchDirectDm({
+        targets: [{ jid: matchedGrp.jid, phone: '', name: matchedGrp.name }],
+        messageText,
+        originalInstruction: rawInstruction,
+      });
+      return {
+        ok: true,
+        message: `✅ *${matchedGrp.name}* গ্রুপে মেসেজ ${res.deliveredCount > 0 ? 'পাঠানো হয়েছে' : 'ড্রাফট হয়েছে'}:\n"${messageText}"`,
+      };
+    }
+
+    const sampleGroups = ctx.knownGroups.slice(0, 4).map((g) => `"${g.name}"`).join(', ');
     return {
-      ok: true,
-      message: `✅ *${res.targetLabels.join(', ')}*-কে মেসেজ ${res.deliveredCount > 0 ? 'পাঠানো হয়েছে' : 'ড্রাফট হয়েছে'}:\n"${messageText}"`,
+      ok: false,
+      message: `⚠️ "${targetRef || 'অনির্দিষ্ট'}" প্রাপক বা গ্রুপ খুঁজে পাওয়া যায়নি।${sampleGroups ? ` (পরিচিত গ্রুপ: ${sampleGroups})` : ''}`,
     };
   }
 
   if (actionType === 'group_mod') {
     const grpName = String(payload.groupName || '').trim();
-    const matchedGrp = findMatchedGroup(grpName || rawInstruction, ctx.knownGroups);
     const modAction = String(payload.groupAction || '') as GroupModActionType;
     const targetMember = String(payload.targetMember || '').trim();
     const extraText = String(payload.extraText || '').trim();
+
+    const applyAllRequested = isAllGroupsTarget(grpName) || (!grpName && isAllGroupsTarget(rawInstruction));
+    if (applyAllRequested && ctx.groupModerationAction) {
+      const globalSupported = new Set<GroupModActionType>([
+        'antilink_on',
+        'antilink_off',
+        'antisticker_on',
+        'antisticker_off',
+        'antibad_on',
+        'antibad_off',
+        'groupai_on',
+        'groupai_off',
+        'mute_lock',
+        'unmute_unlock',
+      ]);
+      if (globalSupported.has(modAction)) {
+        const res = await ctx.groupModerationAction({
+          action: modAction,
+          groupJid: '__all__',
+          groupName: 'সব গ্রুপ (All Groups)',
+          targetPhoneOrName: targetMember,
+          extraText,
+        });
+        return { ok: res.ok, message: res.message };
+      }
+    }
+
+    const matchedGrp = findMatchedGroup(grpName || rawInstruction, ctx.knownGroups);
     if (!matchedGrp) {
-      const sample = ctx.knownGroups.slice(0, 4).map((g) => `"${g.name}"`).join(', ');
+      const sample = ctx.knownGroups.slice(0, 5).map((g) => `"${g.name}"`).join(', ');
       return { ok: false, message: `⚠️ কোন গ্রুপের কথা বলছেন বুঝতে পারিনি।${sample ? ` (পরিচিত গ্রুপ: ${sample})` : ''}` };
     }
     if (modAction === 'group_summary') {
@@ -648,7 +808,7 @@ async function executeConfirmedOrPlannedAction(
     const targetRef = String(payload.target || '').trim();
     const msgText = String(payload.message || '').trim();
     const timeText = String(payload.timeText || '').trim();
-    const targets = extractTargetsFromText(targetRef, ctx.directoryContacts);
+    const targets = extractTargetsFromText(targetRef, ctx.directoryContacts, ctx.knownGroups);
     const grp = targets.length === 0 ? findMatchedGroup(targetRef, ctx.knownGroups) : undefined;
     const parsedTime = parseDhakaScheduleTimestamp(timeText);
     if ((!targets[0] && !grp) || !msgText || !parsedTime) {
@@ -673,6 +833,16 @@ async function executeConfirmedOrPlannedAction(
     return { ok: true, message: n > 0 ? `🚫 *${n}টি* পেন্ডিং শিডিউল বাতিল করা হয়েছে।` : 'ℹ️ কোনো পেন্ডিং শিডিউল পাওয়া যায়নি।' };
   }
 
+  if (actionType === 'client_bot' && ctx.manageClientBot) {
+    const act = String(payload.clientAction || 'list') as 'add_pair' | 'list' | 'remove' | 'suspend' | 'resume';
+    const res = await ctx.manageClientBot({
+      action: act,
+      phone: payload.phone ? String(payload.phone) : undefined,
+      name: payload.name ? String(payload.name) : undefined,
+    });
+    return { ok: res.ok, message: res.message };
+  }
+
   return { ok: false, message: '⚠️ এই অ্যাকশনটি সাপোর্ট করা যায়নি।' };
 }
 
@@ -682,6 +852,7 @@ interface AiPlannedResponse {
     | 'chat'
     | 'update_settings'
     | 'send_dm'
+    | 'send_group'
     | 'group_mod'
     | 'schedule_wa'
     | 'list_schedules'
@@ -689,6 +860,8 @@ interface AiPlannedResponse {
     | 'contact_policy'
     | 'save_contact'
     | 'scan_directory'
+    | 'realtime_search'
+    | 'client_bot'
     | 'clear_takeovers'
     | 'run_self_heal'
     | 'delegate_liquid_engine';
@@ -713,6 +886,11 @@ interface AiPlannedResponse {
   saveName?: string;
   startLongChat?: boolean;
   initialMessage?: string;
+  searchQuery?: string;
+  searchPhoneOrName?: string;
+  clientAction?: 'add_pair' | 'list' | 'remove' | 'suspend' | 'resume';
+  clientPhone?: string;
+  clientName?: string;
 }
 
 export async function runZeroTokenSelfChatCopilot(
@@ -724,7 +902,7 @@ export async function runZeroTokenSelfChatCopilot(
   const asciiLower = banglaDigitsToAscii(lower);
 
   // 1. Cancel any active pending confirmation/draft
-  if (ctx.pendingDraft && /^(?:বাতিল|cancel|না|no|থাক|বাদ দাও|ক্যান্সেল)$/iu.test(lower)) {
+  if (ctx.pendingDraft && /^(?:বাতিল|cancel|না|no|থাক|বাদ দাও|ক্যান্সেল|দরকার\s*নেই)$/iu.test(lower)) {
     return {
       replyText: '✅ আগের পেন্ডিং অ্যাকশন/কনফার্মেশন বাতিল করা হয়েছে।',
       actionSummary: 'Cancelled Pending Action',
@@ -733,12 +911,14 @@ export async function runZeroTokenSelfChatCopilot(
     };
   }
 
-  // 2. Confirm pending destructive/high-stakes action
+  // 2. Confirm pending destructive/high-stakes action (natural Bangla phrases like "হ্যাঁ দাও", "পাঠিয়ে দাও", "করে দাও")
   if (
     ctx.pendingDraft?.kind === 'confirm_action' &&
     ctx.pendingDraft.confirmAction &&
     ctx.pendingDraft.expiresAt > Date.now() &&
-    /^(?:হ্যাঁ|হ্যা|হা|জি|জ্বি|yes|ok|okay|confirm|কনফার্ম|পাঠাও|করো|করে দাও|ঠিক আছে)$/iu.test(lower)
+    /^(?:হ্যাঁ|হ্যা|হা|জি|জ্বি|yes|ok|okay|confirm|কনফার্ম|দাও|পাঠাও|পাঠা|পাঠিয়ে\s*দাও|পাঠিয়ে\s*দাও|করো|করে\s*দাও|ঠিক\s*আছে|চালু\s*করো|হ্যাঁ\s*(?:দাও|করো|করে\s*দাও|পাঠাও|পাঠিয়ে\s*দাও|পাঠিয়ে\s*দাও|ঠিক\s*আছে))$/iu.test(
+      lower
+    )
   ) {
     const ca = ctx.pendingDraft.confirmAction;
     const res = await executeConfirmedOrPlannedAction(ctx, ca.actionType, ca.payload, safeDisplayText);
@@ -902,19 +1082,19 @@ export async function runZeroTokenSelfChatCopilot(
       nextPendingDraft: null,
     };
   }
-  if (/^(?:agent\s*approval|এজেন্ট\s*অ্যাপ্রুভাল)\s*(?:on|enable|অন|চালু)$/iu.test(lower)) {
+  if (/^(?:agent\s*approval|এজেন্ট\s*অ্যাপ্রুভাল|অ্যাপ্রুভাল\s*গেট|approval\s*(?:gate|card)|সরাসরি\s*অ্যাপ্রুভাল)\s*(?:on|enable|অন|চালু)$/iu.test(lower)) {
     await ctx.updateSystemSettings({ agentRequireApproval: true } as Partial<ExtendedSelfChatConfig>);
     return {
-      replyText: '🛡️ *Approval Gate ON!* ঝুঁকিপূর্ণ/আউটবাউন্ড অ্যাকশন এখন অনুমোদন ছাড়া যাবে না।',
+      replyText: '🛡️ *WhatsApp Approval Card Gate ON!* এখন আউটবাউন্ড মেসেজ বা ঝুঁকিপূর্ণ কাজের আগে এই সেলফ-চ্যাটে Interactive Approval Card ও ১-ট্যাপ Poll আসবে—আপনার অনুমতি ছাড়া কিছুই যাবে না।',
       actionSummary: 'Enabled Agent Approval Gate',
       tokensUsed: 0,
       nextPendingDraft: null,
     };
   }
-  if (/^(?:agent\s*approval|এজেন্ট\s*অ্যাপ্রুভাল)\s*(?:off|disable|অফ|বন্ধ)$/iu.test(lower)) {
+  if (/^(?:agent\s*approval|এজেন্ট\s*অ্যাপ্রুভাল|অ্যাপ্রুভাল\s*গেট|approval\s*(?:gate|card)|সরাসরি\s*অ্যাপ্রুভাল)\s*(?:off|disable|অফ|বন্ধ)$/iu.test(lower)) {
     await ctx.updateSystemSettings({ agentRequireApproval: false } as Partial<ExtendedSelfChatConfig>);
     return {
-      replyText: '⚠️ *Approval Gate OFF!* অনুমোদন ছাড়াই এজেন্ট আউটবাউন্ড টুল চালাতে পারবে—সাবধানে ব্যবহার করুন।',
+      replyText: '⚠️ *WhatsApp Approval Card Gate OFF!* আপনার স্পষ্ট কমান্ডের মেসেজ সরাসরি চলে যাবে।',
       actionSummary: 'Disabled Agent Approval Gate',
       tokensUsed: 0,
       nextPendingDraft: null,
@@ -1107,13 +1287,117 @@ export async function runZeroTokenSelfChatCopilot(
     };
   }
 
+  // 6A-0. Multi-Number Client Bot Management directly from Self-Chat (Pair / List / Remove / Suspend / Resume)
+  if (ctx.manageClientBot) {
+    if (/^(?:ক্লায়েন্ট\s*লিস্ট|ক্লায়েন্ট\s*লিস্ট|ক্লায়েন্ট\s*নাম্বার|client\s*(?:list|bots?)|connected\s*numbers?)$/iu.test(lower)) {
+      const res = await ctx.manageClientBot({ action: 'list' });
+      return {
+        replyText: res.message,
+        actionSummary: 'Listed Client Bot Numbers',
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+
+    const asciiForPair = banglaDigitsToAscii(rawText);
+    const phoneMatchForClient = asciiForPair.match(/(?:\+?88)?01[3-9]\d{8}|\b8801[3-9]\d{8}\b|\b\d{10,15}\b/);
+    const wantsPairClient =
+      Boolean(phoneMatchForClient) &&
+      /(?:কানেক্ট|পেয়ার|পেয়ার|যুক্ত\s*করো?|অ্যাড\s*করো?|বট\s*বানা|ক্লায়েন্ট|ক্লায়েন্ট|pair|connect\s*(?:number|bot|client)|add\s*client)/iu.test(
+        lower
+      ) &&
+      !/(?:সেভ|save\s*contact|লং\s*চ্যাট)/iu.test(lower);
+    if (wantsPairClient && phoneMatchForClient) {
+      const nameHit = rawText.match(/(?:নামে|নাম|name)\s*[:\-–]?\s*([a-zA-Z\u0980-\u09FF0-9\s._-]{2,40})/iu);
+      const res = await ctx.manageClientBot({
+        action: 'add_pair',
+        phone: phoneMatchForClient[0],
+        name: nameHit?.[1]?.trim() || undefined,
+      });
+      return {
+        replyText: res.message,
+        actionSummary: `Paired Client Number (${phoneMatchForClient[0]})`,
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+
+    const wantsRemoveClient =
+      Boolean(phoneMatchForClient) &&
+      /(?:রিমুভ|ডিলিট|ডিলেট|মুছে|বাদ\s*দাও|remove|delete|unbind|unlink)/iu.test(lower);
+    if (wantsRemoveClient && phoneMatchForClient) {
+      const res = await ctx.manageClientBot({ action: 'remove', phone: phoneMatchForClient[0] });
+      return {
+        replyText: res.message,
+        actionSummary: `Removed Client Number (${phoneMatchForClient[0]})`,
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+
+    const wantsSuspendClient =
+      Boolean(phoneMatchForClient) && /(?:সাসপেন্ড|বন্ধ\s*কর|পজ|suspend|pause\s*client)/iu.test(lower);
+    if (wantsSuspendClient && phoneMatchForClient) {
+      const res = await ctx.manageClientBot({ action: 'suspend', phone: phoneMatchForClient[0] });
+      return {
+        replyText: res.message,
+        actionSummary: `Suspended Client Number (${phoneMatchForClient[0]})`,
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+
+    const wantsResumeClient =
+      Boolean(phoneMatchForClient) && /(?:চালু\s*কর|অ্যাক্টিভ|resume\s*client|activate\s*client)/iu.test(lower);
+    if (wantsResumeClient && phoneMatchForClient) {
+      const res = await ctx.manageClientBot({ action: 'resume', phone: phoneMatchForClient[0] });
+      return {
+        replyText: res.message,
+        actionSummary: `Resumed Client Number (${phoneMatchForClient[0]})`,
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+  }
+
+  // 6A-1. Instant 0-Token All-Groups Moderation Toggles ("সব গ্রুপে স্টিকার মোড অন করে দাও" / "অল গ্রুপ অ্যান্টি-লিঙ্ক অফ")
+  if (ctx.groupModerationAction && isAllGroupsTarget(rawText)) {
+    const wantsOn = /(?:অন|চালু|\bon\b|enable)/iu.test(lower);
+    const wantsOff = /(?:অফ|বন্ধ|\boff\b|disable)/iu.test(lower);
+    if (wantsOn || wantsOff) {
+      let allAction: GroupModActionType | null = null;
+      if (/(?:স্টিকার|sticker)/iu.test(lower)) {
+        allAction = wantsOff && !wantsOn ? 'antisticker_off' : 'antisticker_on';
+      } else if (/(?:লিঙ্ক|লিংক|link)/iu.test(lower)) {
+        allAction = wantsOff && !wantsOn ? 'antilink_off' : 'antilink_on';
+      } else if (/(?:ব্যাড\s*ওয়ার্ড|খারাপ\s*শব্দ|গালি|bad\s*word)/iu.test(lower)) {
+        allAction = wantsOff && !wantsOn ? 'antibad_off' : 'antibad_on';
+      } else if (/(?:গ্রুপ\s*এআই|group\s*ai|groupai)/iu.test(lower)) {
+        allAction = wantsOff && !wantsOn ? 'groupai_off' : 'groupai_on';
+      }
+      if (allAction) {
+        const res = await ctx.groupModerationAction({
+          action: allAction,
+          groupJid: '__all__',
+          groupName: 'সব গ্রুপ (All Groups)',
+        });
+        return {
+          replyText: res.message,
+          actionSummary: `All-Groups Mod (${allAction})`,
+          tokensUsed: 0,
+          nextPendingDraft: null,
+        };
+      }
+    }
+  }
+
   // Save unsaved number & optional long-chat shortcut ("সেভ: 017... রহিম" or "017... কে রহিম নামে সেভ করো")
   if (ctx.saveAndStartContact) {
     const saveColonMatch = asciiLower.match(/^(?:সেভ\s*করো|সেভ|save)\s*[:\-–]\s*(.+)$/iu);
-    const saveNaturalMatch = rawText.match(/(?:\+?88)?0?1[3-9]\d{8}|(?:\+?8801[3-9]\d{8})/);
+    const saveNaturalMatch = banglaDigitsToAscii(rawText).match(/(?:\+?88)?0?1[3-9]\d{8}|(?:\+?8801[3-9]\d{8})/);
     const wantsSaveOrLongChat =
       Boolean(saveColonMatch) ||
-      (/(?:সেভ|save|যুক্ত\s*করো)/iu.test(lower) && Boolean(saveNaturalMatch)) ||
+      (/(?:সেভ|save)/iu.test(lower) && Boolean(saveNaturalMatch)) ||
       (/(?:লং\s*(?:টাইম\s*)?চ্যাট|দীর্ঘ\s*কথা|গল্প\s*করো|long[\s\-]*chat|long[\s\-]*engage)/iu.test(lower) &&
         Boolean(saveNaturalMatch));
     if (wantsSaveOrLongChat) {
@@ -1451,27 +1735,58 @@ export async function runZeroTokenSelfChatCopilot(
       ? `ATTACHED MEDIA IN SELF-CHAT: kind=${ctx.mediaInsight.kind}, scene=${ctx.mediaInsight.banglaSceneLabel}, caption="${ctx.mediaInsight.caption || ''}", summary="${ctx.mediaInsight.compactContextLine}"`
       : '';
 
+    const pendingApprovalsList = ctx.getPendingApprovals
+      ? ctx.getPendingApprovals().filter((a) => a.status === 'pending')
+      : [];
+    const pendingApprovalsLine =
+      pendingApprovalsList.length > 0
+        ? pendingApprovalsList
+            .slice(0, 6)
+            .map((a) => `${a.id} -> ${a.contactName}: "${a.draftText.slice(0, 60)}"`)
+            .join(' | ')
+        : 'none';
+    const clientBotsLine =
+      ctx.clientBotsSummary && ctx.clientBotsSummary.length > 0
+        ? ctx.clientBotsSummary
+            .slice(0, 10)
+            .map(
+              (b) =>
+                `${b.clientName} (+${b.phoneNumber || 'unpaired'}, ${b.status}${b.ownerLocked ? ', OWNER_LOCKED' : ''}${b.deviceMemoryOnly ? ', LOCAL_MEM' : ''})`
+            )
+            .join(' | ')
+        : 'none';
+    const cfgExt = cfg as AssistantConfigFields & { antilinkGroups?: Record<string, boolean> };
+    const realtimeAntiStickerAll = ctx.realtimeHub?.getStatusSnapshot().antiStickerAllGroups === true;
+    const realtimeAntiBadAll = ctx.realtimeHub?.getStatusSnapshot().antiBadWordAllGroups === true;
+    const antiLinkAll = cfgExt.antilinkGroups?.['__all__'] === true;
+
     const systemInstruction = [
       `You are WaNexus — ${cfg.ownerName || 'Sir'}'s personal Executive AI Control & Physical Action Copilot running 24/7 inside WhatsApp Self-Chat ("Message yourself").`,
       `Answer warmly, smartly, naturally, and concisely in Bengali (or Banglish/English matching the owner's style).`,
-      `FULL OWNER CONTROL + ISOLATION BOUNDARY: Inside this owner Self-Chat, you control WhatsApp (DMs, Group Moderation, Group Mentions, Stories, Channels, Contacts/LID, Schedules, Settings) AND you can delegate Chrome browser tasks, web search, URL extraction, email outreach, AI image generation, and multi-step missions to the Dynamic Liquid Agent via actionType="delegate_liquid_engine". Meanwhile, live replies to OTHER contacts/groups remain strictly WhatsApp-only.`,
-      `SELF-CHAT MEMORY & CONTINUITY RULE (CRITICAL): Read ALL turns in "SELF-CHAT HISTORY" carefully before answering! The owner often refers back to earlier lines ("আগের কথাটা", "ওই নাম্বার", "আমি একটু আগে কী বললাম", follow-up questions). Remember EVERY prior turn in SELF-CHAT HISTORY and reply with 100% continuity — NEVER say you forgot or didn't see what is already in SELF-CHAT HISTORY!`,
-      `SELF-IDENTITY: If asked your name ("তোমার নাম কি?"), introduce yourself warmly as WaNexus — ${cfg.ownerName || 'Sir'}-এর পার্সোনাল AI অ্যাসিস্ট্যান্ট!`,
+      `WHY THIS SYSTEM EXISTS (DYNAMIC LIQUID ENGINE): Inside this owner Self-Chat, you give ${cfg.ownerName || 'Sir'} 100% live control over WhatsApp (DMs, Group plain messages, Group Moderation, Mentions, Stories, Channels, Contacts/LID, Schedules, Multi-Number Client Pairing/Removal, Real-Time Phone SMS/Contact Search) + Dynamic Liquid Engine tools (Chrome browser tasks, web search, URL lead extraction, email outreach, AI image generation, API checks, rollback) via actionType="delegate_liquid_engine". Meanwhile, live replies to OTHER contacts remain strictly WhatsApp-only.`,
+      `SELF-CHAT MEMORY & CONTINUITY RULE (CRITICAL): Read ALL turns in "SELF-CHAT HISTORY" carefully, BUT NEVER falsely re-execute an old failed message when the owner is asking a conversational question now (e.g. "তুমি কি বুঝতে পারতেছ?" -> actionType="chat")!`,
+      `APPROVAL CARD & APPROVAL GATE RULE (CRITICAL): This app has a real "WhatsApp Approval Card + 1-Tap Poll" system controlled by agentRequireApproval (${Boolean(cfg.agentRequireApproval)}). When agentRequireApproval is ON, risky/outbound actions pause and send an interactive Approval Card + Poll (ID: apr_...) to Self-Chat; the owner can tap Approve/Reject, react 👍/👎, swipe-reply "হ্যাঁ"/"না", or type "pending" / "approve <id>" / "এজেন্ট অ্যাপ্রুভাল অন/অফ". If the owner asks about "সরাসরি মেসেজ / অ্যাপ্রুভাল / Approval", ALWAYS explain this exact Approval Card & Approval Gate status—NEVER confuse it with Auto-reply or Group AI!`,
+      `CRITICAL CONFIRMATION RULE: NEVER ask a fake question like "আমি কি এখন পাঠিয়ে দেব?" inside actionType="chat"! If you want owner confirmation before acting, you MUST set the real actionType ("send_group"|"send_dm"|"group_mod"|"client_bot"|"schedule_wa"), fill ALL payload fields (dmTarget/groupName/dmMessage/groupAction), AND set needsConfirmation=true with confirmQuestion! Otherwise, for clear explicit requests, set needsConfirmation=false and execute immediately!`,
       `RULES:`,
-      `1. If the owner asks a casual question, recalls an earlier line in self-chat, asks who someone is (Name / Phone / LID / Group), or asks about chats/channels/stories/vault/logs -> actionType="chat" and give a real, direct, helpful answer from SELF-CHAT HISTORY and live context.`,
-      `2. If the owner asks to change ANY setting/timer/delay/cooldown/toggle/tone -> actionType="update_settings" with exact settingsPatch keys: autoreply (bool), aiAssistantEnabled (bool), groupAiEnabled (bool), groupAiMode ("smart_blend"|"mention_only"|"active_chat"), dmReactionEnabled (bool), groupReactionEnabled (bool), storyAutoReactEnabled (bool), storyAutoReplyEnabled (bool), storyAutoReadEnabled (bool), humanTypingEnabled (bool), humanAutoPacingEnabled (bool), dmCooldownAuto (bool), groupCooldownAuto (bool), burstDebounceEnabled (bool), styleLearningEnabled (bool), smartEscalationEnabled (bool), conditionalVisionEnabled (bool), cognitiveReflectionEnabled (bool), botGuardEnabled (bool), botModerationReplyEnabled (bool), botStaticFallbackEnabled (bool), callAutoReplyEnabled (bool), replyDelayMs (0..120000), cooldownMs (0..3600000), groupCooldownMs (0..3600000), dailyReplyLimit (1..5000), assistantTone ("witty_flirty"|"warm_polite"|"executive_formal"|"sharp_shut_down"), ownerName (string), safeMode (bool), quietHours (bool).`,
-      `3. If the owner asks to save an unsaved phone number (with optional name), verify it on WhatsApp, or start long-term autonomous chatting ("এই নাম্বার সেভ করে ওর সাথে লং টাইম কথা বলো" / "save 017... and chat") -> actionType="save_contact" with savePhone, saveName, startLongChat (bool), initialMessage (optional opener SMS if asked to text immediately).`,
-      `4. If the owner asks to scan/refresh WhatsApp contacts & groups live -> actionType="scan_directory".`,
-      `5. If the owner asks to send a DM or perform a group moderation action (kick, add, promote, demote, warn, resetwarn, mute_lock, unmute_unlock, antilink_on, antilink_off, antisticker_on, antisticker_off, antibad_on, antibad_off, groupai_on, groupai_off, tagall, hidetag, group_rule, group_summary) -> use "send_dm" or "group_mod".`,
-      `6. If the owner asks for ANY Chrome browser task (open site, login, signup, fill form, click), AI image generation, web search, URL lead extraction, email outreach, scheduled agent mission, conversation/number scanning, live AI API check, rollback/undo, neuron tuning, Liquid status, or multi-step physical planning -> actionType="delegate_liquid_engine" with missionGoal set to the owner's clear goal!`,
-      `7. SAFETY & ZERO-MISTAKE: Only set needsConfirmation=true if the target/action is genuinely unclear or permanently destructive (kick/demote/lock); for clear explicit owner requests (DM, Chrome, image, research, antilink, warn, etc.), execute immediately without unnecessary stalls!`,
-      `8. Output ONLY valid JSON with these fields:`,
-      `{"replyText":"...","actionType":"chat|update_settings|save_contact|scan_directory|send_dm|group_mod|schedule_wa|list_schedules|cancel_schedule|contact_policy|clear_takeovers|run_self_heal|delegate_liquid_engine","missionGoal":"","needsConfirmation":false,"confirmQuestion":"","settingsPatch":{},"savePhone":"","saveName":"","startLongChat":false,"initialMessage":"","dmTarget":"","dmMessage":"","groupName":"","groupAction":"","targetMember":"","extraText":"","scheduleTarget":"","scheduleTimeText":"","scheduleMessage":"","cancelScheduleQuery":"","contactPolicyTarget":"","contactPolicyMode":"","contactPolicyNote":""}`,
+      `1. Casual Q&A, explaining features, status, or conversational questions -> actionType="chat".`,
+      `2. Changing ANY setting/timer/delay/cooldown/toggle/tone/approvalGate -> actionType="update_settings" with exact settingsPatch keys: autoreply, aiAssistantEnabled, groupAiEnabled, groupAiMode ("smart_blend"|"mention_only"|"active_chat"), dmReactionEnabled, groupReactionEnabled, storyAutoReactEnabled, storyAutoReplyEnabled, storyAutoReadEnabled, humanTypingEnabled, humanAutoPacingEnabled, dmCooldownAuto, groupCooldownAuto, burstDebounceEnabled, styleLearningEnabled, smartEscalationEnabled, conditionalVisionEnabled, cognitiveReflectionEnabled, botGuardEnabled, botModerationReplyEnabled, botStaticFallbackEnabled, callAutoReplyEnabled, agentModeEnabled, agentRequireApproval, replyDelayMs (0..120000), cooldownMs (0..3600000), groupCooldownMs (0..3600000), dailyReplyLimit (1..5000), assistantTone ("witty_flirty"|"warm_polite"|"executive_formal"|"sharp_shut_down"), ownerName (string), safeMode (bool), quietHours (bool).`,
+      `3. Save an unsaved contact number to phone/directory (NOT connecting a secondary bot) -> actionType="save_contact" with savePhone, saveName, startLongChat, initialMessage.`,
+      `4. Add/Pair a new WhatsApp number (especially 8801.../01... to run an isolated Group Controller + Saved Auto-Reply client bot, with client Owner Lock & device-local memory), OR list/remove/suspend/resume client numbers -> actionType="client_bot" with clientAction ("add_pair"|"list"|"remove"|"suspend"|"resume"), clientPhone, clientName.`,
+      `5. Live real-time search on phone WhatsApp contacts, groups & archived/synced phone messages (e.g. "017... এর সাথে কী কথা হয়েছে?", "মেসেজে 'টাকা' খুঁজো", "ফোনের রিয়েল-টাইম ডেটা সার্চ করো") -> actionType="realtime_search" with searchQuery and optional searchPhoneOrName.`,
+      `6. Refresh contacts & groups live from phone -> actionType="scan_directory".`,
+      `7. Send a plain text message to a PRIVATE contact -> actionType="send_dm" with dmTarget + dmMessage. Send a plain text message to a WHATSAPP GROUP -> actionType="send_group" with groupName (from KNOWN GROUPS) + dmMessage! (Be careful to match Banglish/Bengali spelling like "ক্যাপশন জগত" -> "✨ ক্যাপশন জগৎ ✨🫴 Group 🥰"!)`,
+      `8. Group moderation/settings -> actionType="group_mod" with groupName (use "all" if owner says "সব গ্রুপ" / "অল গ্রুপ" / "all groups"!), groupAction ("kick"|"add"|"promote"|"demote"|"warn"|"resetwarn"|"mute_lock"|"unmute_unlock"|"antilink_on"|"antilink_off"|"antisticker_on"|"antisticker_off"|"antibad_on"|"antibad_off"|"groupai_on"|"groupai_off"|"tagall"|"hidetag"|"group_rule"|"group_summary"), targetMember, extraText.`,
+      `9. Schedule/cancel WhatsApp message -> actionType="schedule_wa" / "list_schedules" / "cancel_schedule".`,
+      `10. Chrome browser tasks, AI image generation, web search, URL lead extraction, email outreach, API check, undo/rollback, multi-step missions -> actionType="delegate_liquid_engine" with missionGoal.`,
+      `11. Output ONLY valid JSON with these fields:`,
+      `{"replyText":"...","actionType":"chat|update_settings|save_contact|scan_directory|realtime_search|client_bot|send_dm|send_group|group_mod|schedule_wa|list_schedules|cancel_schedule|contact_policy|clear_takeovers|run_self_heal|delegate_liquid_engine","missionGoal":"","needsConfirmation":false,"confirmQuestion":"","settingsPatch":{},"savePhone":"","saveName":"","startLongChat":false,"initialMessage":"","searchQuery":"","searchPhoneOrName":"","clientAction":"list","clientPhone":"","clientName":"","dmTarget":"","dmMessage":"","groupName":"","groupAction":"","targetMember":"","extraText":"","scheduleTarget":"","scheduleTimeText":"","scheduleMessage":"","cancelScheduleQuery":"","contactPolicyTarget":"","contactPolicyMode":"","contactPolicyNote":""}`,
     ].join('\n');
 
     const promptContent = [
       `CURRENT SETTINGS:`,
-      `botStatus=${ctx.botStatus}, autoreply=${cfg.autoreply}, aiBrain=${cfg.aiAssistantEnabled}, replyDelayMs=${cfg.replyDelayMs || 0}, dmCooldownAuto=${Boolean(cfg.dmCooldownAuto)}, cooldownMs=${cfg.cooldownMs || 0}, groupCooldownAuto=${Boolean(cfg.groupCooldownAuto)}, groupCooldownMs=${cfg.groupCooldownMs || 6000}, dmReact=${cfg.dmReactionEnabled !== false}, groupReact=${cfg.groupReactionEnabled !== false}, storyReact=${cfg.storyAutoReactEnabled !== false}, storyReply=${cfg.storyAutoReplyEnabled !== false}, groupAi=${cfg.groupAiEnabled} (${cfg.groupAiMode || 'smart_blend'}), tone=${cfg.assistantTone}, dailyLimit=${ctx.dailyStats.limit}, todayCount=${ctx.dailyStats.count}, humanTyping=${cfg.humanTypingEnabled}, botGuard=${cfg.botGuardEnabled !== false}, botStaticFallback=${cfg.botStaticFallbackEnabled !== false}, callAutoReply=${cfg.callAutoReplyEnabled !== false}, safeMode=${ctx.getHarnessSafeMode ? ctx.getHarnessSafeMode() : false}`,
+      `botStatus=${ctx.botStatus}, autoreply=${cfg.autoreply}, aiBrain=${cfg.aiAssistantEnabled}, agentMode=${Boolean(cfg.agentModeEnabled)}, agentRequireApproval=${Boolean(cfg.agentRequireApproval)}, pendingApprovalsCount=${pendingApprovalsList.length}, replyDelayMs=${cfg.replyDelayMs || 0}, dmCooldownAuto=${Boolean(cfg.dmCooldownAuto)}, cooldownMs=${cfg.cooldownMs || 0}, groupCooldownAuto=${Boolean(cfg.groupCooldownAuto)}, groupCooldownMs=${cfg.groupCooldownMs || 6000}, dmReact=${cfg.dmReactionEnabled !== false}, groupReact=${cfg.groupReactionEnabled !== false}, storyReact=${cfg.storyAutoReactEnabled !== false}, storyReply=${cfg.storyAutoReplyEnabled !== false}, groupAi=${cfg.groupAiEnabled} (${cfg.groupAiMode || 'smart_blend'}), tone=${cfg.assistantTone}, dailyLimit=${ctx.dailyStats.limit}, todayCount=${ctx.dailyStats.count}, humanTyping=${cfg.humanTypingEnabled}, botGuard=${cfg.botGuardEnabled !== false}, antiLinkAllGroups=${antiLinkAll}, antiStickerAllGroups=${realtimeAntiStickerAll}, antiBadWordAllGroups=${realtimeAntiBadAll}, botStaticFallback=${cfg.botStaticFallbackEnabled !== false}, callAutoReply=${cfg.callAutoReplyEnabled !== false}, safeMode=${ctx.getHarnessSafeMode ? ctx.getHarnessSafeMode() : false}`,
+      `PENDING APPROVAL CARDS: ${pendingApprovalsLine}`,
+      `CONNECTED CLIENT BOT NUMBERS: ${clientBotsLine}`,
       `KNOWN GROUPS: ${knownGroupsList}`,
       `KNOWN CONTACTS (Name + Phone + LID): ${knownContactsList}`,
       `RECENT CHATS:\n${recentMemLines}`,
@@ -1480,7 +1795,7 @@ export async function runZeroTokenSelfChatCopilot(
       `MEDIA VAULT: ${vaultSummary}`,
       `UNREAD NOTES: ${ctx.unreadNotes.slice(0, 5).map((n) => `${n.contactName}: ${n.summary}`).join('; ') || 'none'}`,
       `PENDING SCHEDULES: ${ctx.realtimeHub?.listScheduledMessages(false).length || 0}`,
-      `SELF-CHAT HISTORY (previous ${Math.min(24, priorHistory.length)} turns — remember ALL of these!):\n${historyLines || 'none'}`,
+      `SELF-CHAT HISTORY (previous ${Math.min(24, priorHistory.length)} turns — use as context only, do NOT repeat past failed actions unless asked):\n${historyLines || 'none'}`,
       mediaLine,
       `OWNER MESSAGE NOW: "${rawText}"`,
     ]
@@ -1523,6 +1838,56 @@ export async function runZeroTokenSelfChatCopilot(
             .filter(Boolean)
             .join('\n'),
           actionSummary: `AI Scanned Directory (${scan.contactsCount} contacts, ${scan.groupsCount} groups)`,
+          tokensUsed: aiRes.tokensUsed,
+          nextPendingDraft: null,
+        };
+      }
+
+      if (actionType === 'realtime_search' && ctx.searchPhoneRealtime) {
+        const searchRes = await ctx.searchPhoneRealtime({
+          query: (plan.searchQuery || rawText).trim(),
+          phoneOrName: plan.searchPhoneOrName?.trim() || undefined,
+        });
+        return {
+          replyText: plan.replyText && plan.replyText.length > 40 ? `${plan.replyText}\n\n${searchRes.summaryText}` : searchRes.summaryText,
+          actionSummary: `AI Real-Time Phone Search (${(plan.searchQuery || rawText).slice(0, 40)})`,
+          tokensUsed: aiRes.tokensUsed,
+          nextPendingDraft: null,
+        };
+      }
+
+      if (actionType === 'client_bot' && ctx.manageClientBot) {
+        const act = plan.clientAction || 'list';
+        const needsConfirm = Boolean(plan.needsConfirmation) || act === 'remove';
+        const payload = {
+          clientAction: act,
+          phone: plan.clientPhone || plan.dmTarget || '',
+          name: plan.clientName || plan.saveName || '',
+        };
+        if (needsConfirm && act === 'remove') {
+          const q =
+            plan.confirmQuestion ||
+            `⚠️ আপনি কি নিশ্চিতভাবে *${payload.phone || payload.name || 'এই'}* ক্লায়েন্ট নাম্বারটি রিমুভ করতে চান?\n• কনফার্ম করতে লিখুন *"হ্যাঁ"*, বাতিল করতে *"বাতিল"*।`;
+          return {
+            replyText: q,
+            actionSummary: 'AI Requested Confirmation (client_bot remove)',
+            tokensUsed: aiRes.tokensUsed,
+            nextPendingDraft: {
+              kind: 'confirm_action',
+              targets: [],
+              confirmAction: { actionType: 'client_bot', payload, description: q.slice(0, 120) },
+              expiresAt: Date.now() + 5 * 60_000,
+            },
+          };
+        }
+        const cbRes = await ctx.manageClientBot({
+          action: act,
+          phone: payload.phone || undefined,
+          name: payload.name || undefined,
+        });
+        return {
+          replyText: cbRes.message,
+          actionSummary: `AI Client Bot (${act})`,
           tokensUsed: aiRes.tokensUsed,
           nextPendingDraft: null,
         };
@@ -1617,10 +1982,20 @@ export async function runZeroTokenSelfChatCopilot(
         };
       }
 
-      if (actionType === 'send_dm' || actionType === 'group_mod' || actionType === 'schedule_wa' || actionType === 'cancel_schedule') {
+      if (
+        actionType === 'send_dm' ||
+        actionType === 'send_group' ||
+        actionType === 'group_mod' ||
+        actionType === 'schedule_wa' ||
+        actionType === 'cancel_schedule'
+      ) {
         const payload: Record<string, unknown> =
-          actionType === 'send_dm'
-            ? { target: plan.dmTarget || '', message: plan.dmMessage || '' }
+          actionType === 'send_dm' || actionType === 'send_group'
+            ? {
+                target: plan.groupName || plan.dmTarget || '',
+                groupName: plan.groupName || '',
+                message: plan.dmMessage || '',
+              }
             : actionType === 'group_mod'
               ? {
                   groupName: plan.groupName || '',
@@ -1630,7 +2005,7 @@ export async function runZeroTokenSelfChatCopilot(
                 }
               : actionType === 'schedule_wa'
                 ? {
-                    target: plan.scheduleTarget || plan.dmTarget || '',
+                    target: plan.scheduleTarget || plan.groupName || plan.dmTarget || '',
                     timeText: plan.scheduleTimeText || rawText,
                     message: plan.scheduleMessage || plan.dmMessage || '',
                   }
@@ -1640,10 +2015,48 @@ export async function runZeroTokenSelfChatCopilot(
           actionType === 'group_mod' &&
           (plan.groupAction === 'kick' || plan.groupAction === 'demote' || plan.groupAction === 'mute_lock');
 
-        if (plan.needsConfirmation || isDestructive) {
+        // If Approval Gate is ON for outbound messaging or explicit confirmation is requested -> create real confirm_action draft (+ Approval Card)
+        const approvalGateHold =
+          Boolean((cfg as { agentRequireApproval?: boolean }).agentRequireApproval) &&
+          (actionType === 'send_dm' || actionType === 'send_group' || isDestructive);
+
+        if (plan.needsConfirmation || isDestructive || approvalGateHold) {
+          const targetDesc = String(payload.target || payload.groupName || 'Selected Target');
+          const msgPreview = String(payload.message || payload.groupAction || '').slice(0, 120);
+          if (approvalGateHold && ctx.sendApprovalCard && (actionType === 'send_dm' || actionType === 'send_group')) {
+            const matchedGrp = findMatchedGroup(targetDesc || rawText, ctx.knownGroups);
+            const contactHits = extractTargetsFromText(targetDesc, ctx.directoryContacts, ctx.knownGroups);
+            const resolvedLabel = matchedGrp ? matchedGrp.name : contactHits[0]?.name || targetDesc;
+            const cardRes = await ctx.sendApprovalCard({
+              targetLabel: resolvedLabel,
+              draftText: String(payload.message || msgPreview),
+              reason: `Approval Gate ON: Owner requested ${actionType} from Self-Chat`,
+              actionPayload: {
+                toolName: 'send_whatsapp_message',
+                args: {
+                  targetPhonesOrNames: [matchedGrp ? matchedGrp.jid : contactHits[0]?.jid || targetDesc],
+                  messageText: String(payload.message || ''),
+                },
+              },
+            });
+            if (cardRes.ok) {
+              return {
+                replyText: `🛡️ *অ্যাপ্রুভাল কার্ড পাঠানো হয়েছে (${cardRes.approvalId || 'pending'})!*\nউপরের কার্ডে *✅ Approve* ট্যাপ করুন অথবা লিখুন *"হ্যাঁ দাও"*।`,
+                actionSummary: `Sent Approval Card (${cardRes.approvalId})`,
+                tokensUsed: aiRes.tokensUsed,
+                nextPendingDraft: {
+                  kind: 'confirm_action',
+                  targets: [],
+                  confirmAction: { actionType, payload, description: `${actionType}: ${resolvedLabel}` },
+                  expiresAt: Date.now() + 5 * 60_000,
+                },
+              };
+            }
+          }
+
           const q =
             plan.confirmQuestion ||
-            `⚠️ আপনি কি নিশ্চিতভাবে এই কাজটি করতে চান?\n• অ্যাকশন: *${actionType}${plan.groupAction ? ` (${plan.groupAction})` : ''}*\n• কনফার্ম করতে লিখুন *"হ্যাঁ"*, বাতিল করতে *"বাতিল"*।`;
+            `⚠️ আপনি কি নিশ্চিতভাবে এই কাজটি করতে চান?\n• টার্গেট: *${targetDesc}*\n• কাজ: *${actionType}${msgPreview ? ` — "${msgPreview}"` : ''}*\n• কনফার্ম করতে লিখুন *"হ্যাঁ দাও"*, বাতিল করতে *"বাতিল"*।`;
           return {
             replyText: q,
             actionSummary: `AI Requested Confirmation (${actionType})`,

@@ -184,7 +184,7 @@ import {
   verifyPreAuthToken,
   verifyTelegramWebAppInitData,
 } from './server/authSecurity.ts';
-import { ClientBotManager, type ClientBotPatchInput } from './server/clientBotManager.ts';
+import { ClientBotManager, normalizeClientPhoneDigits, type ClientBotPatchInput } from './server/clientBotManager.ts';
 import {
   TelegramBotController,
   getTelegramBotToken,
@@ -1661,6 +1661,22 @@ function collectDirectoryContacts(): Array<{ jid: string; lid?: string; phone: s
     .slice(0, 600);
 }
 
+function isGroupAntilinkEnabled(groupJid: string): boolean {
+  if (!groupJid || groupJid === '__all__') return false;
+  const val = botConfig.antilinkGroups?.[groupJid];
+  if (val === true) return true;
+  if (val === false) return false;
+  return botConfig.antilinkGroups?.['__all__'] === true;
+}
+
+function isGroupAiEnabledForGroup(groupJid: string): boolean {
+  if (!groupJid || groupJid === '__all__' || !botConfig.groupAiEnabled) return false;
+  const val = botConfig.groupAiGroups?.[groupJid];
+  if (val === true) return true;
+  if (val === false) return false;
+  return botConfig.groupAiGroups?.['__all__'] === true;
+}
+
 function collectAllKnownGroupSummaries(): Array<{ jid: string; name: string }> {
   const byJid = new Map<string, string>();
   const add = (jid: string, name?: string) => {
@@ -2178,48 +2194,93 @@ async function executeGroupModerationAction(
   }
 ): Promise<{ ok: boolean; message: string }> {
   const { action, groupJid, groupName, targetPhoneOrName = '', extraText = '' } = params;
+  const isAllGroups = groupJid === '__all__';
+  const allGroups = isAllGroups ? collectAllKnownGroupSummaries() : [];
 
   if (action === 'group_summary') {
     return { ok: true, message: harnessSuite.getGroupSummary(groupJid).summaryText };
   }
   if (action === 'antilink_on') {
+    if (isAllGroups) {
+      botConfig.antilinkGroups['__all__'] = true;
+      for (const g of allGroups) botConfig.antilinkGroups[g.jid] = true;
+      persistConfig(true);
+      return { ok: true, message: `🛡️ *সব গ্রুপে (${allGroups.length}টি পরিচিত + নতুন)* Anti-Link *ON* করা হয়েছে।` };
+    }
     botConfig.antilinkGroups[groupJid] = true;
     persistConfig(true);
     return { ok: true, message: `🛡️ *${groupName}* গ্রুপে *Anti-Link ON* করা হয়েছে।` };
   }
   if (action === 'antilink_off') {
+    if (isAllGroups) {
+      botConfig.antilinkGroups['__all__'] = false;
+      for (const g of allGroups) botConfig.antilinkGroups[g.jid] = false;
+      persistConfig(true);
+      return { ok: true, message: `🛑 *সব গ্রুপে* Anti-Link *OFF* করা হয়েছে।` };
+    }
     botConfig.antilinkGroups[groupJid] = false;
     persistConfig(true);
     return { ok: true, message: `🛑 *${groupName}* গ্রুপে *Anti-Link OFF* করা হয়েছে।` };
   }
   if (action === 'antisticker_on') {
+    if (isAllGroups) {
+      realtimeHub.setAntiStickerAll(true, allGroups.map((g) => g.jid));
+      return { ok: true, message: `🛡️ *সব গ্রুপে (${allGroups.length}টি পরিচিত + নতুন)* Anti-Sticker *ON* করা হয়েছে।` };
+    }
     realtimeHub.setAntiSticker(groupJid, true);
     return { ok: true, message: `🛡️ *${groupName}* গ্রুপে *Anti-Sticker ON* করা হয়েছে।` };
   }
   if (action === 'antisticker_off') {
+    if (isAllGroups) {
+      realtimeHub.setAntiStickerAll(false, allGroups.map((g) => g.jid));
+      return { ok: true, message: `🛑 *সব গ্রুপে* Anti-Sticker *OFF* করা হয়েছে।` };
+    }
     realtimeHub.setAntiSticker(groupJid, false);
     return { ok: true, message: `🛑 *${groupName}* গ্রুপে *Anti-Sticker OFF* করা হয়েছে।` };
   }
   if (action === 'antibad_on') {
+    if (isAllGroups) {
+      realtimeHub.setAntiBadWordAll(true, allGroups.map((g) => g.jid));
+      return { ok: true, message: `🛡️ *সব গ্রুপে (${allGroups.length}টি পরিচিত + নতুন)* Anti-BadWord *ON* করা হয়েছে (3 ওয়ার্নিংয়ে অটো-কিক)।` };
+    }
     realtimeHub.setAntiBadWord(groupJid, true);
     return { ok: true, message: `🛡️ *${groupName}* গ্রুপে *Anti-BadWord ON* করা হয়েছে (3 ওয়ার্নিংয়ে অটো-কিক)।` };
   }
   if (action === 'antibad_off') {
+    if (isAllGroups) {
+      realtimeHub.setAntiBadWordAll(false, allGroups.map((g) => g.jid));
+      return { ok: true, message: `🛑 *সব গ্রুপে* Anti-BadWord *OFF* করা হয়েছে।` };
+    }
     realtimeHub.setAntiBadWord(groupJid, false);
     return { ok: true, message: `🛑 *${groupName}* গ্রুপে *Anti-BadWord OFF* করা হয়েছে।` };
   }
   if (action === 'groupai_on') {
     botConfig.groupAiEnabled = true;
+    if (isAllGroups) {
+      botConfig.groupAiGroups['__all__'] = true;
+      for (const g of allGroups) botConfig.groupAiGroups[g.jid] = true;
+      persistConfig(true);
+      return { ok: true, message: `🤖 *সব গ্রুপে (${allGroups.length}টি পরিচিত + নতুন)* Group AI Clone *ON* করা হয়েছে।` };
+    }
     botConfig.groupAiGroups[groupJid] = true;
     persistConfig(true);
     return { ok: true, message: `🤖 *${groupName}* গ্রুপে *Group AI Clone ON* করা হয়েছে।` };
   }
   if (action === 'groupai_off') {
+    if (isAllGroups) {
+      botConfig.groupAiGroups['__all__'] = false;
+      for (const g of allGroups) botConfig.groupAiGroups[g.jid] = false;
+      persistConfig(true);
+      return { ok: true, message: `🛑 *সব গ্রুপে* Group AI Clone *OFF* করা হয়েছে।` };
+    }
     botConfig.groupAiGroups[groupJid] = false;
     persistConfig(true);
     return { ok: true, message: `🛑 *${groupName}* গ্রুপে *Group AI Clone OFF* করা হয়েছে।` };
   }
   if (action === 'group_rule') {
+    if (isAllGroups) {
+      return { ok: false, message: '⚠️ কাস্টম রুল সেট করতে নির্দিষ্ট একটি গ্রুপের নাম বলুন।' };
+    }
     realtimeHub.setGroupCustomRule(groupJid, extraText || targetPhoneOrName);
     return {
       ok: true,
@@ -2231,6 +2292,31 @@ async function executeGroupModerationAction(
 
   if (!sock || botStatus !== 'connected') {
     return { ok: false, message: '⚠️ WhatsApp কানেক্টেড নেই।' };
+  }
+
+  if (isAllGroups && (action === 'mute_lock' || action === 'unmute_unlock')) {
+    let changedCount = 0;
+    for (const g of allGroups.slice(0, 25)) {
+      try {
+        const meta = await getCachedGroupMetadata(sock, g.jid);
+        const botIsAdm = isParticipantAdmin(meta, sock.user?.id, (sock.user as { lid?: string } | undefined)?.lid);
+        if (!botIsAdm) continue;
+        await sock.groupSettingUpdate(g.jid, action === 'mute_lock' ? 'announcement' : 'not_announcement');
+        changedCount += 1;
+      } catch {
+        // skip groups where permission failed
+      }
+    }
+    return {
+      ok: changedCount > 0,
+      message:
+        changedCount > 0
+          ? `${action === 'mute_lock' ? '🔒' : '🔓'} মোট *${changedCount}টি* অ্যাডমিন গ্রুপ ${action === 'mute_lock' ? 'লক' : 'আনলক'} করা হয়েছে।`
+          : '⛔ কোনো গ্রুপেই বট অ্যাডমিন না থাকায় লক/আনলক করা যায়নি।',
+    };
+  }
+  if (isAllGroups) {
+    return { ok: false, message: '⚠️ এই অ্যাকশনের জন্য নির্দিষ্ট একটি গ্রুপের নাম বলুন।' };
   }
 
   try {
@@ -2634,6 +2720,289 @@ async function executeZeroTokenSelfChatTurn(params: {
     setHarnessSafeMode: (enabled) => harnessSuite.setSafeMode(enabled),
     setHarnessQuietHours: (enabled) => harnessSuite.setQuietHours(enabled),
     getGroupSummary: (gJid) => harnessSuite.getGroupSummary(gJid).summaryText,
+    clientBotsSummary: clientBotManager.listBots().map((b) => ({
+      botId: b.botId,
+      clientName: b.clientName,
+      phoneNumber: b.phoneNumber,
+      status: b.status,
+      active: b.active,
+      ownerLocked: b.ownerLocked,
+      deviceMemoryOnly: b.deviceMemoryOnly,
+    })),
+    manageClientBot: async ({ action, phone, name }) => {
+      const portalBase = normalizeKeepAliveBaseUrl(process.env.RENDER_EXTERNAL_URL || cloudLearnedPublicBaseUrl || '');
+      const buildPortalUrl = (botId: string, accessKey: string, locked: boolean) => {
+        if (locked) return '(Owner Locked — ক্লায়েন্টের কাছে নিজস্ব পোর্টাল লিংক ও PIN রয়েছে)';
+        const rel = `/?portal=${encodeURIComponent(botId)}&access=${encodeURIComponent(accessKey)}`;
+        return portalBase ? `${portalBase}${rel}` : rel;
+      };
+
+      if (action === 'list') {
+        const bots = clientBotManager.listBots();
+        if (bots.length === 0) {
+          return { ok: true, message: 'ℹ️ এখনো কোনো ক্লায়েন্ট নাম্বার যুক্ত করা হয়নি। পেয়ার করতে শুধু নাম্বার দিয়ে বলুন (যেমন: *8801712345678 কানেক্ট করো*)।' };
+        }
+        return {
+          ok: true,
+          message:
+            `📱 *কানেক্টেড ক্লায়েন্ট নাম্বারসমূহ (${bots.length}টি):*\n` +
+            bots
+              .map(
+                (b, i) =>
+                  `${i + 1}. *${b.clientName}* (+${b.phoneNumber || 'Unpaired'})\n   ◦ Status: *${b.status}* | ${b.ownerLocked ? '🔒 Owner Locked' : '🔓 Unlocked'} | ${b.deviceMemoryOnly ? '📱 Phone Memory' : '☁️ Synced'}`
+              )
+              .join('\n'),
+        };
+      }
+
+      if (action === 'add_pair') {
+        const digits = normalizeClientPhoneDigits(phone || '');
+        if (digits.length < 8 || digits.length > 15) {
+          return { ok: false, message: '⚠️ পেয়ার করতে সঠিক ফোন নাম্বার দিন (যেমন: 8801712345678 বা 01712345678)।' };
+        }
+        let target = clientBotManager.findBotByPhone(digits);
+        if (!target) {
+          target = clientBotManager.createBot({
+            clientName: name || `Client +${digits}`,
+            phoneNumber: digits,
+            moderateAllGroups: true,
+            savedReplyEnabled: false,
+          });
+        }
+        if (!target.active) {
+          clientBotManager.updateBot(target.botId, { active: true }, 'Master Self-Chat');
+        }
+        try {
+          const paired = await clientBotManager.pairBot(target.botId, digits);
+          const portalUrl = buildPortalUrl(paired.botId, paired.clientAccessKey, paired.ownerLocked);
+          return {
+            ok: true,
+            message: [
+              `🔗 *ক্লায়েন্ট পেয়ারিং কোড তৈরি হয়েছে!*`,
+              `• নাম: *${paired.clientName}* (+${digits})`,
+              `• Pairing Code: *${paired.pairingCode || 'কানেক্টিং...'}*`,
+              `• ব্যবহারের নিয়ম: WhatsApp → Linked Devices → Link with phone number → উপরের কোড দিন।`,
+              `• সুবিধা: শুধু *Group Controller + Personal DM Auto-Reply* (সম্পূর্ণ আলাদা, ফোন মেমোরি ও Owner Lock সমর্থিত)।`,
+              `• Client Portal: ${portalUrl}`,
+            ].join('\n'),
+          };
+        } catch (err) {
+          return { ok: false, message: `⚠️ ক্লায়েন্ট পেয়ারিং ব্যর্থ: ${(err as Error).message}` };
+        }
+      }
+
+      const found = clientBotManager.findBotByPhone(phone || name || '');
+      if (!found) {
+        return { ok: false, message: `⚠️ "${phone || name || 'অনির্দিষ্ট'}" নামে কোনো ক্লায়েন্ট স্লট পাওয়া যায়নি। লিস্ট দেখতে লিখুন *ক্লায়েন্ট লিস্ট*।` };
+      }
+
+      if (action === 'remove') {
+        const deleted = await clientBotManager.deleteBot(found.botId);
+        return {
+          ok: deleted,
+          message: deleted
+            ? `🗑️ ক্লায়েন্ট স্লট *${found.clientName}* (+${found.phoneNumber || found.botId}) সফলভাবে রিমুভ করা হয়েছে।`
+            : '⚠️ ক্লায়েন্ট স্লট রিমুভ করা যায়নি।',
+        };
+      }
+      if (action === 'suspend') {
+        clientBotManager.updateBot(found.botId, { active: false }, 'Master Self-Chat');
+        return {
+          ok: true,
+          message: `⏸️ ক্লায়েন্ট *${found.clientName}* (+${found.phoneNumber || found.botId}) সাময়িকভাবে সাসপেন্ড করা হয়েছে।`,
+        };
+      }
+      if (action === 'resume') {
+        clientBotManager.updateBot(found.botId, { active: true }, 'Master Self-Chat');
+        return {
+          ok: true,
+          message: `▶️ ক্লায়েন্ট *${found.clientName}* (+${found.phoneNumber || found.botId}) আবার চালু করা হয়েছে।`,
+        };
+      }
+      return { ok: false, message: '⚠️ অজানা ক্লায়েন্ট অ্যাকশন।' };
+    },
+    searchPhoneRealtime: async ({ query, phoneOrName }) => {
+      const qRaw = (phoneOrName || query || '').trim();
+      const qLower = qRaw.toLowerCase();
+      const qDigits = normalizePhoneForWa(qRaw);
+      const qTail = qDigits.slice(-10);
+
+      // 1. Resolve matching contacts / chats from live RAM & directory
+      const matchedContacts = directoryContacts.filter((c) => {
+        const cPhone = normalizePhoneForWa(c.phone || c.jid);
+        return (
+          (qTail.length >= 6 && (cPhone.endsWith(qTail) || c.jid.includes(qTail))) ||
+          (qLower.length >= 2 && c.name.toLowerCase().includes(qLower))
+        );
+      });
+      const matchedGroups = knownGroups.filter(
+        (g) => qLower.length >= 2 && (g.name.toLowerCase().includes(qLower) || g.jid.toLowerCase().includes(qLower))
+      );
+
+      // Candidate chat JIDs from RAM, Archive & contacts
+      const candidateJids = new Set<string>();
+      for (const c of matchedContacts.slice(0, 4)) candidateJids.add(c.jid);
+      for (const g of matchedGroups.slice(0, 3)) candidateJids.add(g.jid);
+      for (const mem of Object.values(chatMemories)) {
+        const mPhone = normalizePhoneForWa(mem.contactJid);
+        if (
+          (qTail.length >= 6 && mPhone.endsWith(qTail)) ||
+          (qLower.length >= 2 && (mem.contactName || '').toLowerCase().includes(qLower))
+        ) {
+          candidateJids.add(mem.contactJid);
+        }
+      }
+      for (const archJid of getAllArchivedChatIds()) {
+        const aPhone = normalizePhoneForWa(archJid);
+        if (qTail.length >= 6 && aPhone.endsWith(qTail)) candidateJids.add(archJid);
+      }
+
+      // 2. If connected and a target chat has an anchor with sparse local archive, pull deeper directly from connected phone
+      let pulledFromPhone = 0;
+      if (currentSocket && botStatus === 'connected') {
+        for (const cid of Array.from(candidateJids).slice(0, 2)) {
+          const anchor = chatScannerAnchors.getAnchor(cid);
+          const beforeCount = getArchiveCount(cid);
+          if (anchor && beforeCount < 8) {
+            const cd = chatScannerAnchors.checkAndMarkPullCooldown(cid, 12_000);
+            if (cd.allowed) {
+              try {
+                const sockAny = currentSocket as unknown as {
+                  fetchMessageHistory?: (
+                    count: number,
+                    oldestMsgKey: { remoteJid: string; fromMe: boolean; id: string; participant?: string },
+                    oldestMsgTimestamp: number
+                  ) => Promise<unknown>;
+                };
+                if (typeof sockAny.fetchMessageHistory === 'function') {
+                  await sockAny.fetchMessageHistory(
+                    35,
+                    {
+                      remoteJid: anchor.remoteJid,
+                      fromMe: anchor.fromMe,
+                      id: anchor.id,
+                      ...(anchor.participant ? { participant: anchor.participant } : {}),
+                    },
+                    anchor.timestampMs
+                  );
+                  await sleep(1600);
+                  pulledFromPhone += Math.max(0, getArchiveCount(cid) - beforeCount);
+                }
+              } catch {
+                // non-fatal
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Collect turns from Local RAM + Local Disk Archive + Postgres + Firebase Firestore
+      const snippets: string[] = [];
+      const searchKeywords = qLower.split(/\s+/).filter((w) => w.length >= 2);
+      const inspectTurns = (label: string, turns: ChatTurn[], sourceTag: string) => {
+        const sorted = [...turns].slice(-40);
+        for (const t of sorted.reverse()) {
+          const txt = (t.text || '').trim();
+          if (!txt) continue;
+          const matchesKeyword =
+            candidateJids.size > 0 ||
+            searchKeywords.some((kw) => txt.toLowerCase().includes(kw) || label.toLowerCase().includes(kw));
+          if (matchesKeyword) {
+            snippets.push(`[${sourceTag}] *${label}* (${t.role === 'assistant' ? 'আপনি/বট' : 'প্রাপক'}): ${txt.slice(0, 140)}`);
+            if (snippets.length >= 10) break;
+          }
+        }
+      };
+
+      for (const cid of Array.from(candidateJids).slice(0, 4)) {
+        const memRec = chatMemories[sanitizeId(cid)];
+        const label = memRec?.contactName || matchedContacts.find((c) => c.jid === cid)?.name || cid;
+        if (memRec?.turns?.length) inspectTurns(label, memRec.turns, 'RAM');
+        const archTurns = getArchiveTurns(cid);
+        if (archTurns.length) inspectTurns(label, archTurns, 'LocalArchive');
+
+        if (isPostgresConfigured()) {
+          const pgRec = await withTimeout(pgLoadSingleContact(cid), 700, 'PG Realtime Search').catch(() => null);
+          if (pgRec && Array.isArray((pgRec as { turns?: ChatTurn[] }).turns)) {
+            inspectTurns(label, (pgRec as { turns: ChatTurn[] }).turns, 'Postgres');
+          }
+        }
+
+        const fsTurns = await adminLoadSubCollection<ChatTurn>('chat_memories', sanitizeId(cid), 'turns', 25).catch(() => []);
+        if (fsTurns.length > 0) {
+          inspectTurns(label, fsTurns, 'Firebase');
+        }
+      }
+
+      // Fallback text scan across all RAM memories + Local Archives + Realtime Hub if query wasn't a specific contact name
+      if (snippets.length < 4 && searchKeywords.length > 0) {
+        for (const mem of Object.values(chatMemories)) {
+          if (snippets.length >= 10) break;
+          for (const t of [...(mem.turns || [])].reverse()) {
+            if (searchKeywords.some((kw) => t.text.toLowerCase().includes(kw))) {
+              snippets.push(`[RAM] *${mem.contactName}*: ${t.text.slice(0, 140)}`);
+              break;
+            }
+          }
+        }
+        if (snippets.length < 8) {
+          for (const archJid of getAllArchivedChatIds().slice(0, 60)) {
+            if (snippets.length >= 10) break;
+            const arch = getArchiveTurns(archJid);
+            for (const t of [...arch].reverse().slice(0, 30)) {
+              if (searchKeywords.some((kw) => t.text.toLowerCase().includes(kw))) {
+                snippets.push(`[LocalArchive] *${archJid.split('@')[0]}*: ${t.text.slice(0, 140)}`);
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      const uniqueSnippets = Array.from(new Set(snippets)).slice(0, 8);
+      const lines: string[] = [
+        `🔍 *রিয়েল-টাইম সার্চ ফলাফল: "${qRaw}"*`,
+        `• উৎস: *Local RAM + Disk Archive + Firebase/Cloud*${pulledFromPhone > 0 ? ` (+${pulledFromPhone}টি মেসেজ ফোন থেকে লাইভ টানা হয়েছে)` : ''}`,
+      ];
+      if (matchedContacts.length > 0) {
+        lines.push('', '*কন্টাক্ট ম্যাচ:*');
+        for (const c of matchedContacts.slice(0, 4)) {
+          lines.push(`• *${c.name}* (+${c.phone || extractDigits(c.jid)}) \`${c.jid}\``);
+        }
+      }
+      if (matchedGroups.length > 0) {
+        lines.push('', '*গ্রুপ ম্যাচ:*');
+        for (const g of matchedGroups.slice(0, 4)) {
+          lines.push(`• *${g.name}* (${g.members?.length || 0} সদস্য) \`${g.jid}\``);
+        }
+      }
+      if (uniqueSnippets.length > 0) {
+        lines.push('', '*মেসেজ ইতিহাস (Local + Firebase):*', ...uniqueSnippets.map((s) => `• ${s}`));
+      } else if (matchedContacts.length === 0 && matchedGroups.length === 0) {
+        lines.push('', 'ℹ️ এই নামে বা বিষয়ে কন্টাক্ট বা মেসেজ পাওয়া যায়নি। চাইলে *স্ক্যান করো* লিখে ফোনের কন্টাক্ট ও গ্রুপ রিফ্রেশ করতে পারেন।');
+      }
+      return { ok: true, summaryText: lines.join('\n') };
+    },
+    sendApprovalCard: async ({ targetLabel, draftText, reason, actionPayload }) => {
+      const item = harnessSuite.enqueueApproval(
+        'agent:manual_approval_card',
+        targetLabel,
+        draftText,
+        reason,
+        actionPayload
+      );
+      const dispatched = await dispatchWhatsAppApprovalCard(item);
+      return {
+        ok: dispatched.cardSent || dispatched.pollSent || Boolean(item.id),
+        approvalId: item.id,
+        cardSent: dispatched.cardSent,
+        pollSent: dispatched.pollSent,
+        message:
+          dispatched.cardSent || dispatched.pollSent
+            ? `WhatsApp Approval Card sent (${item.id}).`
+            : `Approval ${item.id} queued.`,
+      };
+    },
     aiInvoke: async ({ systemInstruction, promptContent }) => {
       if (geminiPool.hasKeys()) {
         for (const modelSpec of [
@@ -2837,7 +3206,7 @@ async function executeZeroTokenSelfChatTurn(params: {
         await recordZeroTokenMediaExchange({
           chatJid: targetJid,
           displayName: target.name || `+${target.phone}`,
-          isGroup: false,
+          isGroup: targetJid.endsWith('@g.us'),
           incomingSummary: `[Self-Chat Direct Command]: ${originalInstruction}`,
           replyText: messageText,
         });
@@ -3729,6 +4098,9 @@ async function resolveApprovalDecision(
   message: string;
 }> {
   const resolved = harnessSuite.resolveApproval(id, approve);
+  if (resolved) {
+    pendingSelfChatDraft = null;
+  }
   if (!resolved) {
     return {
       ok: false,
@@ -5452,7 +5824,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
   ]
     .filter((v): v is string => Boolean(v && v.trim()))
     .join('\n');
-  if (isGroup && botConfig.botGuardEnabled !== false && botConfig.antilinkGroups[remoteJid] === true && linkScanText) {
+  if (isGroup && botConfig.botGuardEnabled !== false && isGroupAntilinkEnabled(remoteJid) && linkScanText) {
     const isAntiLinkCommand = text.toLowerCase().startsWith(`${PREFIX}antilink`);
     if (!isAntiLinkCommand && !msg.key.fromMe && containsLink(linkScanText)) {
       try {
@@ -5629,7 +6001,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         sock,
         remoteJid,
         {
-          text: `🛡️ *Anti-Link Status:* ${botConfig.antilinkGroups[remoteJid] ? 'ON' : 'OFF'}\nUsage: *${PREFIX}antilink delete on* | *${PREFIX}antilink delete off*`,
+          text: `🛡️ *Anti-Link Status:* ${isGroupAntilinkEnabled(remoteJid) ? 'ON' : 'OFF'}\nUsage: *${PREFIX}antilink delete on* | *${PREFIX}antilink delete off*`,
         },
         { quoted: msg }
       );
@@ -5752,7 +6124,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         return;
       }
 
-      const isEnabledHere = botConfig.groupAiEnabled && botConfig.groupAiGroups[remoteJid] === true;
+      const isEnabledHere = isGroupAiEnabledForGroup(remoteJid);
       await sendTrackedMessage(
         sock,
         remoteJid,
@@ -5999,7 +6371,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       unwrappedMsg?.reactionMessage
   );
 
-  if (isGroup && !msg.key.fromMe && botConfig.groupAiEnabled && botConfig.groupAiGroups[remoteJid] !== true) {
+  if (isGroup && !msg.key.fromMe && botConfig.groupAiEnabled && !isGroupAiEnabledForGroup(remoteJid)) {
     if (text || (hasNonTextMedia && botConfig.mediaIntelligenceEnabled)) {
       pushThrottledGroupDiag(
         `grp_not_enabled:${remoteJid}`,
@@ -6011,7 +6383,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
     }
   }
 
-  if (isGroup && botConfig.groupAiEnabled && botConfig.groupAiGroups[remoteJid] === true) {
+  if (isGroup && isGroupAiEnabledForGroup(remoteJid)) {
     if (msg.key.fromMe) return;
     if (!text && (!hasNonTextMedia || !botConfig.mediaIntelligenceEnabled)) return;
 
@@ -6056,7 +6428,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
     const isDirectlyAddressed = isDirectlyAddressedInGroup(msg, sock, text, botConfig.ownerName);
 
     enqueuePrivateReply(remoteJid, async () => {
-      if (!botConfig.groupAiEnabled || botConfig.groupAiGroups[remoteJid] !== true || currentSocket !== sock) {
+      if (!isGroupAiEnabledForGroup(remoteJid) || currentSocket !== sock) {
         return;
       }
 
@@ -8283,7 +8655,102 @@ async function bootstrap() {
     next();
   };
 
-  app.get('/api/client-portal/:botId', requireClientPortalAccess, (req, res) => {
+  const requireClientPinIfLocked = (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    const botId = String(req.params.botId || '').trim();
+    const view = clientBotManager.getBotView(botId);
+    if (!view) {
+      res.status(404).json({ error: 'Client bot not found.' });
+      return;
+    }
+    if (!view.ownerLocked) {
+      next();
+      return;
+    }
+    const candidatePin = String(req.headers['x-client-owner-pin'] || '').trim();
+    if (!candidatePin || !clientBotManager.verifyOwnerPin(botId, candidatePin)) {
+      res.status(403).json({
+        error: 'এই বটটি Owner Lock PIN দিয়ে সুরক্ষিত। প্রবেশ করতে সঠিক PIN দিন।',
+        code: 'OWNER_PIN_REQUIRED',
+        clientName: view.clientName,
+        ownerLocked: true,
+      });
+      return;
+    }
+    next();
+  };
+
+  app.post('/api/client-portal/:botId/unlock', requireClientPortalAccess, (req, res) => {
+    const botId = String(req.params.botId);
+    const pin = String(req.body?.pin || '').trim();
+    const view = clientBotManager.getBotView(botId);
+    if (!view) {
+      res.status(404).json({ error: 'Client bot not found.' });
+      return;
+    }
+    if (view.ownerLocked && !clientBotManager.verifyOwnerPin(botId, pin)) {
+      res.status(403).json({ error: 'ভুল Owner Lock PIN।', code: 'INVALID_OWNER_PIN' });
+      return;
+    }
+    res.json({ ok: true, bot: view });
+  });
+
+  app.post(
+    '/api/client-portal/:botId/owner-lock',
+    requireClientPortalAccess,
+    requireClientPinIfLocked,
+    (req, res) => {
+      const botId = String(req.params.botId);
+      const enabled = Boolean(req.body?.enabled);
+      const pin = String(req.body?.pin || req.headers['x-client-owner-pin'] || '').trim();
+      const currentPin = String(req.body?.currentPin || req.headers['x-client-owner-pin'] || '').trim();
+      const outcome = clientBotManager.setOwnerLock(botId, {
+        enabled,
+        pin,
+        currentPin,
+        actor: 'Client Portal',
+      });
+      if (!outcome.ok || !outcome.bot) {
+        res.status(400).json({ error: outcome.error || 'Could not update Owner Lock.' });
+        return;
+      }
+      res.json({ bot: outcome.bot });
+    }
+  );
+
+  app.post(
+    '/api/client-portal/:botId/sync-local-state',
+    requireClientPortalAccess,
+    requireClientPinIfLocked,
+    (req, res) => {
+      const botId = String(req.params.botId);
+      const body = (req.body || {}) as ClientBotPatchInput;
+      const updated = clientBotManager.importLocalState(
+        botId,
+        {
+          deviceMemoryOnly: typeof body.deviceMemoryOnly === 'boolean' ? body.deviceMemoryOnly : undefined,
+          moderateAllGroups: body.moderateAllGroups,
+          defaultModeration: body.defaultModeration,
+          groupRules: body.groupRules,
+          savedReplyEnabled: body.savedReplyEnabled,
+          savedReplyMessage: body.savedReplyMessage,
+          savedReplyCooldownMs: body.savedReplyCooldownMs,
+          keywordReplies: body.keywordReplies,
+        },
+        'Phone Local Backup'
+      );
+      if (!updated) {
+        res.status(404).json({ error: 'Client bot not found.' });
+        return;
+      }
+      res.json({ bot: updated });
+    }
+  );
+
+  app.get('/api/client-portal/:botId', requireClientPortalAccess, requireClientPinIfLocked, (req, res) => {
     const view = clientBotManager.getBotView(String(req.params.botId));
     if (!view) {
       res.status(404).json({ error: 'Client bot not found.' });
@@ -8292,11 +8759,12 @@ async function bootstrap() {
     res.json({ bot: view });
   });
 
-  app.patch('/api/client-portal/:botId', requireClientPortalAccess, (req, res) => {
+  app.patch('/api/client-portal/:botId', requireClientPortalAccess, requireClientPinIfLocked, (req, res) => {
     const body = (req.body || {}) as ClientBotPatchInput;
     const updated = clientBotManager.updateBot(
       String(req.params.botId),
       {
+        deviceMemoryOnly: body.deviceMemoryOnly,
         moderateAllGroups: body.moderateAllGroups,
         defaultModeration: body.defaultModeration,
         groupRules: body.groupRules,
@@ -8316,7 +8784,7 @@ async function bootstrap() {
     res.json({ bot: updated });
   });
 
-  app.post('/api/client-portal/:botId/pair', requireClientPortalAccess, async (req, res) => {
+  app.post('/api/client-portal/:botId/pair', requireClientPortalAccess, requireClientPinIfLocked, async (req, res) => {
     try {
       const bot = await clientBotManager.pairBot(
         String(req.params.botId),
@@ -8328,7 +8796,7 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/client-portal/:botId/disconnect', requireClientPortalAccess, (req, res) => {
+  app.post('/api/client-portal/:botId/disconnect', requireClientPortalAccess, requireClientPinIfLocked, (req, res) => {
     const bot = clientBotManager.disconnectBot(String(req.params.botId));
     if (!bot) {
       res.status(404).json({ error: 'Client bot not found.' });
@@ -8337,7 +8805,7 @@ async function bootstrap() {
     res.json({ bot });
   });
 
-  app.post('/api/client-portal/:botId/reset-session', requireClientPortalAccess, async (req, res) => {
+  app.post('/api/client-portal/:botId/reset-session', requireClientPortalAccess, requireClientPinIfLocked, async (req, res) => {
     const bot = await clientBotManager.resetBotSession(String(req.params.botId));
     if (!bot) {
       res.status(404).json({ error: 'Client bot not found.' });
@@ -8346,7 +8814,7 @@ async function bootstrap() {
     res.json({ bot });
   });
 
-  app.get('/api/client-portal/:botId/groups', requireClientPortalAccess, async (req, res) => {
+  app.get('/api/client-portal/:botId/groups', requireClientPortalAccess, requireClientPinIfLocked, async (req, res) => {
     const groups = await clientBotManager.fetchLiveGroups(String(req.params.botId));
     res.json({ groups });
   });
@@ -8354,6 +8822,7 @@ async function bootstrap() {
   app.post(
     '/api/client-portal/:botId/groups/:groupJid/reset-warnings',
     requireClientPortalAccess,
+    requireClientPinIfLocked,
     (req, res) => {
       const bot = clientBotManager.resetGroupWarnings(
         String(req.params.botId),
@@ -8623,7 +9092,7 @@ async function bootstrap() {
     enqueueApproval: (jid, contactName, draftText, reason, actionPayload) =>
       harnessSuite.enqueueApproval(jid, contactName, draftText, reason, actionPayload),
     getPendingApprovals: () => harnessSuite.getApprovals(),
-    sendApprovalCard: async ({ approvalId, targetLabel, draftText, reason }) => {
+    sendApprovalCard: async ({ approvalId, targetLabel, draftText, reason, actionPayload }) => {
       let item = approvalId
         ? harnessSuite.getApprovals().find((a) => a.id === approvalId && a.status === 'pending') || null
         : null;
@@ -8632,7 +9101,8 @@ async function bootstrap() {
           'agent:manual_approval_card',
           targetLabel,
           draftText,
-          reason || 'Owner approval card requested'
+          reason || 'Owner approval card requested',
+          actionPayload
         );
       }
       if (!item) {
@@ -9253,7 +9723,7 @@ async function bootstrap() {
   // Owner Multi-Number Client Bot Management Endpoints (Unlimited Zero-AI Client Slots)
   app.get('/api/client-bots', (_req, res) => {
     res.json({
-      bots: clientBotManager.listBots(),
+      bots: clientBotManager.listBots().map((b) => clientBotManager.sanitizeForMasterView(b)),
       summary: clientBotManager.getSummaryCounts(),
     });
   });
@@ -9271,20 +9741,35 @@ async function bootstrap() {
       savedReplyEnabled: Boolean(req.body?.savedReplyEnabled),
       savedReplyMessage: req.body?.savedReplyMessage ? String(req.body.savedReplyMessage) : undefined,
     });
-    res.status(201).json({ bot });
+    res.status(201).json({ bot: clientBotManager.sanitizeForMasterView(bot) });
   });
 
   app.patch('/api/client-bots/:botId', (req, res) => {
-    const bot = clientBotManager.updateBot(
-      String(req.params.botId),
-      (req.body || {}) as ClientBotPatchInput,
-      'Owner'
-    );
+    const botId = String(req.params.botId);
+    const existing = clientBotManager.getBotView(botId);
+    if (!existing) {
+      res.status(404).json({ error: 'Client bot not found.' });
+      return;
+    }
+    const body = (req.body || {}) as ClientBotPatchInput;
+    if (existing.ownerLocked) {
+      const allowedKeysWhenLocked = new Set(['active', 'clientName']);
+      const attemptedKeys = Object.keys(body).filter((k) => (body as Record<string, unknown>)[k] !== undefined);
+      const hasDisallowed = attemptedKeys.some((k) => !allowedKeysWhenLocked.has(k));
+      if (hasDisallowed) {
+        res.status(403).json({
+          error: 'এই ক্লায়েন্ট বটটি Owner-Locked। মাস্টার প্যানেল থেকে শুধু Active/Suspend, Pair, বা Remove করা যাবে।',
+          code: 'OWNER_LOCKED',
+        });
+        return;
+      }
+    }
+    const bot = clientBotManager.updateBot(botId, body, 'Owner');
     if (!bot) {
       res.status(404).json({ error: 'Client bot not found.' });
       return;
     }
-    res.json({ bot });
+    res.json({ bot: clientBotManager.sanitizeForMasterView(bot) });
   });
 
   app.post('/api/client-bots/:botId/pair', async (req, res) => {
@@ -9293,7 +9778,7 @@ async function bootstrap() {
         String(req.params.botId),
         String(req.body?.phoneNumber || '')
       );
-      res.json({ bot });
+      res.json({ bot: clientBotManager.sanitizeForMasterView(bot) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -9305,7 +9790,7 @@ async function bootstrap() {
       res.status(404).json({ error: 'Client bot not found.' });
       return;
     }
-    res.json({ bot });
+    res.json({ bot: clientBotManager.sanitizeForMasterView(bot) });
   });
 
   app.post('/api/client-bots/:botId/reset-session', async (req, res) => {
@@ -9314,16 +9799,25 @@ async function bootstrap() {
       res.status(404).json({ error: 'Client bot not found.' });
       return;
     }
-    res.json({ bot });
+    res.json({ bot: clientBotManager.sanitizeForMasterView(bot) });
   });
 
   app.post('/api/client-bots/:botId/rotate-key', (req, res) => {
+    const existing = clientBotManager.getBotView(String(req.params.botId));
+    if (!existing) {
+      res.status(404).json({ error: 'Client bot not found.' });
+      return;
+    }
+    if (existing.ownerLocked) {
+      res.status(403).json({ error: 'Owner-Locked অবস্থায় Client Portal Key পরিবর্তন করা যাবে না।', code: 'OWNER_LOCKED' });
+      return;
+    }
     const bot = clientBotManager.rotateAccessKey(String(req.params.botId));
     if (!bot) {
       res.status(404).json({ error: 'Client bot not found.' });
       return;
     }
-    res.json({ bot });
+    res.json({ bot: clientBotManager.sanitizeForMasterView(bot) });
   });
 
   app.delete('/api/client-bots/:botId', async (req, res) => {
@@ -9341,6 +9835,15 @@ async function bootstrap() {
   });
 
   app.post('/api/client-bots/:botId/groups/:groupJid/reset-warnings', (req, res) => {
+    const existing = clientBotManager.getBotView(String(req.params.botId));
+    if (!existing) {
+      res.status(404).json({ error: 'Client bot not found.' });
+      return;
+    }
+    if (existing.ownerLocked) {
+      res.status(403).json({ error: 'Owner-Locked বটের ওয়ার্নিং শুধু ক্লায়েন্ট পোর্টাল থেকে রিসেট করা যাবে।', code: 'OWNER_LOCKED' });
+      return;
+    }
     const bot = clientBotManager.resetGroupWarnings(
       String(req.params.botId),
       decodeURIComponent(String(req.params.groupJid)),
@@ -9350,7 +9853,7 @@ async function bootstrap() {
       res.status(404).json({ error: 'Client bot not found.' });
       return;
     }
-    res.json({ bot });
+    res.json({ bot: clientBotManager.sanitizeForMasterView(bot) });
   });
 
   app.get('/api/security/stats', (_req, res) => {
@@ -9887,35 +10390,38 @@ async function bootstrap() {
     };
 
     // 1. Seed from saved configs, group directives & memories
-    for (const [jid, enabled] of Object.entries(botConfig.antilinkGroups || {})) {
+    for (const [jid] of Object.entries(botConfig.antilinkGroups || {})) {
+      if (!jid.endsWith('@g.us')) continue;
       map.set(jid, {
         jid,
         name: chatMemories[sanitizeId(jid)]?.contactName || jid,
         participantCount: 0,
-        antilinkEnabled: Boolean(enabled),
-        groupAiEnabled: Boolean(botConfig.groupAiGroups[jid]),
+        antilinkEnabled: isGroupAntilinkEnabled(jid),
+        groupAiEnabled: isGroupAiEnabledForGroup(jid),
         members: getMembersForGroup(jid),
       });
     }
-    for (const [jid, enabled] of Object.entries(botConfig.groupAiGroups || {})) {
+    for (const [jid] of Object.entries(botConfig.groupAiGroups || {})) {
+      if (!jid.endsWith('@g.us')) continue;
       const existing = map.get(jid);
       map.set(jid, {
         jid,
         name: existing?.name || chatMemories[sanitizeId(jid)]?.contactName || jid,
         participantCount: existing?.participantCount || 0,
-        antilinkEnabled: existing?.antilinkEnabled ?? false,
-        groupAiEnabled: Boolean(enabled),
+        antilinkEnabled: existing?.antilinkEnabled ?? isGroupAntilinkEnabled(jid),
+        groupAiEnabled: isGroupAiEnabledForGroup(jid),
         members: getMembersForGroup(jid),
       });
     }
     for (const jid of Object.keys(botConfig.groupDirectives || {})) {
+      if (!jid.endsWith('@g.us')) continue;
       if (!map.has(jid)) {
         map.set(jid, {
           jid,
           name: chatMemories[sanitizeId(jid)]?.contactName || jid,
           participantCount: 0,
-          antilinkEnabled: Boolean(botConfig.antilinkGroups[jid]),
-          groupAiEnabled: Boolean(botConfig.groupAiGroups[jid]),
+          antilinkEnabled: isGroupAntilinkEnabled(jid),
+          groupAiEnabled: isGroupAiEnabledForGroup(jid),
           members: getMembersForGroup(jid),
         });
       }
@@ -9926,8 +10432,8 @@ async function bootstrap() {
           jid: mem.contactJid,
           name: mem.contactName || mem.contactJid,
           participantCount: 0,
-          antilinkEnabled: Boolean(botConfig.antilinkGroups[mem.contactJid]),
-          groupAiEnabled: Boolean(botConfig.groupAiGroups[mem.contactJid]),
+          antilinkEnabled: isGroupAntilinkEnabled(mem.contactJid),
+          groupAiEnabled: isGroupAiEnabledForGroup(mem.contactJid),
           members: getMembersForGroup(mem.contactJid),
         });
       }
@@ -9950,8 +10456,8 @@ async function bootstrap() {
             jid,
             name: meta.subject || existing?.name || jid,
             participantCount: Array.isArray(meta.participants) ? meta.participants.length : members.length,
-            antilinkEnabled: Boolean(botConfig.antilinkGroups[jid]),
-            groupAiEnabled: Boolean(botConfig.groupAiGroups[jid]),
+            antilinkEnabled: isGroupAntilinkEnabled(jid),
+            groupAiEnabled: isGroupAiEnabledForGroup(jid),
             members,
           });
         }
@@ -11894,7 +12400,7 @@ async function bootstrap() {
       }
 
       // 1. Group Anti-Link Evaluation
-      if (isGroup && botConfig.botGuardEnabled !== false && botConfig.antilinkGroups[groupJid] === true) {
+      if (isGroup && botConfig.botGuardEnabled !== false && isGroupAntilinkEnabled(groupJid)) {
         const isAntiLinkCmd = text.toLowerCase().startsWith(`${PREFIX}antilink`);
         if (!isAntiLinkCmd && containsLink(text)) {
           const matches = findMatchedLinks(text);
@@ -12014,7 +12520,7 @@ async function bootstrap() {
           }
           res.json({
             deleted: false,
-            reply: `🛡️ *Anti-Link Status:* ${botConfig.antilinkGroups[groupJid] ? 'ON' : 'OFF'}`,
+            reply: `🛡️ *Anti-Link Status:* ${isGroupAntilinkEnabled(groupJid) ? 'ON' : 'OFF'}`,
             ruleTriggered: 'ANTILINK_STATUS',
             config: botConfig,
           });
@@ -12092,7 +12598,7 @@ async function bootstrap() {
           }
           res.json({
             deleted: false,
-            reply: `🎭 *Group AI Clone Status:* ${botConfig.groupAiEnabled && botConfig.groupAiGroups[groupJid] ? 'ON' : 'OFF'} (Mode: ${botConfig.groupAiMode})`,
+            reply: `🎭 *Group AI Clone Status:* ${isGroupAiEnabledForGroup(groupJid) ? 'ON' : 'OFF'} (Mode: ${botConfig.groupAiMode})`,
             ruleTriggered: 'GROUP_AI_STATUS',
             config: botConfig,
           });
@@ -12141,7 +12647,7 @@ async function bootstrap() {
       }
 
       // 3A. Group AI Clone Simulator Evaluation
-      if (isGroup && botConfig.groupAiEnabled && botConfig.groupAiGroups[groupJid] === true) {
+      if (isGroup && isGroupAiEnabledForGroup(groupJid)) {
         const simSenderJid = body?.senderJid || contactJid;
         const simGroupPolicy = findMatchingContactPolicy({
           jids: [simSenderJid],

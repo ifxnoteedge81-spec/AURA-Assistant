@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
+  HardDrive,
   KeyRound,
   Link2,
+  Lock,
   MessageSquareText,
   Phone,
   Plus,
@@ -34,6 +36,9 @@ interface ClientBotControlsEditorProps {
   onResetWarnings: (groupJid: string, userKey?: string) => Promise<void>;
   onRotateKey?: () => Promise<void>;
   onDeleteBot?: () => Promise<void>;
+  onToggleOwnerLock?: (enabled: boolean, pin: string) => Promise<void>;
+  localBackupAvailable?: boolean;
+  onRestoreLocalMemory?: () => Promise<void>;
 }
 
 function createEmptyGroupRule(
@@ -68,11 +73,15 @@ export function ClientBotControlsEditor({
   onResetWarnings,
   onRotateKey,
   onDeleteBot,
+  onToggleOwnerLock,
+  localBackupAvailable,
+  onRestoreLocalMemory,
 }: ClientBotControlsEditorProps) {
   const [phoneInput, setPhoneInput] = useState(bot.phoneNumber || '');
   const [clientNameInput, setClientNameInput] = useState(bot.clientName);
   const [moderateAllGroups, setModerateAllGroups] = useState(bot.moderateAllGroups);
   const [defaultMod, setDefaultMod] = useState(bot.defaultModeration);
+  const [lockPinInput, setLockPinInput] = useState('');
 
   const [savedReplyEnabled, setSavedReplyEnabled] = useState(bot.savedReplyEnabled);
   const [savedReplyMessage, setSavedReplyMessage] = useState(bot.savedReplyMessage);
@@ -95,6 +104,8 @@ export function ClientBotControlsEditor({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
+
+  const isMasterLockedView = mode === 'owner' && Boolean(bot.ownerLocked);
 
   const isDefaultsDirtyRef = useRef(false);
   const isRuleDirtyRef = useRef(false);
@@ -309,9 +320,19 @@ export function ClientBotControlsEditor({
               <span className={`text-xs font-semibold tabular-nums ${statusColorClass}`}>
                 • {statusText}
               </span>
+              {bot.ownerLocked && (
+                <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                  🔒 Owner Locked
+                </span>
+              )}
+              {bot.deviceMemoryOnly && (
+                <span className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                  📱 Phone Memory Only
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
-              ID: {bot.botId} · Zero-AI Mode (0 API Tokens) · {bot.connectedUser || 'Not linked'}
+              ID: {bot.botId} · Group Controller &amp; Personal DM · {bot.connectedUser || 'Not linked'}
             </p>
           </div>
 
@@ -353,38 +374,46 @@ export function ClientBotControlsEditor({
           )}
         </div>
 
-        {/* Shareable Client Portal Link (Owner Only) */}
+        {/* Shareable Client Portal Link (Owner Only, hidden once Owner Lock is enabled) */}
         {mode === 'owner' && (
           <div className="pt-3 border-t border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wider mb-1">
-                Scoped Client Self-Service Portal Link (Single Bot Only — No AI Access)
+            {isMasterLockedView ? (
+              <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2.5 w-full">
+                🔒 এই ক্লায়েন্ট তার বটে <strong>Owner Lock</strong> চালু করেছেন। তাই পোর্টাল লিংক, ব্যক্তিগত SMS ও রুলস মাস্টার অ্যাডমিন থেকে লুকানো। আপনি এখান থেকে শুধু নাম্বার <strong>Pair / Suspend / Disconnect / Delete</strong> করতে পারবেন।
               </div>
-              <div className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-slate-700 truncate">
-                {portalUrl}
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={handleCopyPortalUrl}
-                className="px-3 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {copiedKey ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedKey ? 'Copied Link' : 'Copy Portal Link'}
-              </button>
-              {onRotateKey && (
-                <button
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={() => runAction('rotateKey', onRotateKey, 'Access key rotated; old portal link revoked.')}
-                  className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <KeyRound className="w-3.5 h-3.5" />
-                  Rotate Key
-                </button>
-              )}
-            </div>
+            ) : (
+              <>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wider mb-1">
+                    Scoped Client Self-Service Portal Link (Single Bot Only — No AI Access)
+                  </div>
+                  <div className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-slate-700 truncate">
+                    {portalUrl}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleCopyPortalUrl}
+                    className="px-3 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {copiedKey ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedKey ? 'Copied Link' : 'Copy Portal Link'}
+                  </button>
+                  {onRotateKey && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => runAction('rotateKey', onRotateKey, 'Access key rotated; old portal link revoked.')}
+                      className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      Rotate Key
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
 
@@ -484,7 +513,104 @@ export function ClientBotControlsEditor({
         )}
       </div>
 
-      {/* Section 2: Default Group Moderation Settings */}
+      {/* Portal-Only: Owner Lock PIN & Phone-Local Memory Mode */}
+      {mode === 'portal' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-emerald-600" />
+              <div>
+                <h4 className="text-sm font-semibold text-slate-900">
+                  Owner Lock &amp; Phone-Local Memory (প্রাইভেসি ও নিজস্ব মেমোরি)
+                </h4>
+                <p className="text-xs text-slate-500">
+                  ডেটা আপনার নিজের ফোনেই সেভ থাকবে (মাস্টার ক্লাউডে নয়) এবং Owner Lock দিলে মাস্টার অ্যাডমিনও আপনার মেসেজ/রুলস দেখতে পারবে না।
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                  <HardDrive className="w-3.5 h-3.5 text-emerald-600" />
+                  Phone-Local Memory Mode
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(bot.deviceMemoryOnly)}
+                  onChange={(e) =>
+                    runAction(
+                      'toggleLocalMem',
+                      () => onUpdate({ deviceMemoryOnly: e.target.checked }),
+                      e.target.checked ? 'Phone-Local Memory ON (ক্লাউড সিঙ্ক বন্ধ)।' : 'Cloud Backup ON করা হয়েছে।'
+                    )
+                  }
+                  className="accent-emerald-600 w-4 h-4 cursor-pointer"
+                />
+              </div>
+              <p className="text-[11px] text-slate-600">
+                চালু থাকলে আপনার রুলস, কিওয়ার্ড ও অটো-রিপ্লাই এই ফোনের ব্রাউজার মেমোরিতে সেভ থাকবে এবং মাস্টার ডাটাবেসে যাবে না।
+              </p>
+              {localBackupAvailable && onRestoreLocalMemory && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    runAction('restoreMem', onRestoreLocalMemory, 'ফোনের মেমোরি থেকে রুলস ও রিপ্লাই রিস্টোর হয়েছে।')
+                  }
+                  className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-800 rounded-lg hover:bg-slate-100 cursor-pointer"
+                >
+                  Restore Saved Rules from Phone Memory
+                </button>
+              )}
+            </div>
+
+            {onToggleOwnerLock && (
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+                <div className="text-xs font-semibold text-slate-900">
+                  Owner Lock Status: {bot.ownerLocked ? '🔒 LOCKED' : '🔓 UNLOCKED'}
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="password"
+                    value={lockPinInput}
+                    onChange={(e) => setLockPinInput(e.target.value)}
+                    placeholder={bot.ownerLocked ? 'Current PIN to unlock' : 'Set 4-20 digit PIN'}
+                    className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-emerald-600"
+                  />
+                  <button
+                    type="button"
+                    disabled={busyAction !== null || lockPinInput.trim().length < 4}
+                    onClick={() =>
+                      runAction(
+                        'ownerLock',
+                        async () => {
+                          await onToggleOwnerLock(!bot.ownerLocked, lockPinInput.trim());
+                          setLockPinInput('');
+                        },
+                        !bot.ownerLocked ? 'Owner Lock চালু হয়েছে।' : 'Owner Lock বন্ধ করা হয়েছে।'
+                      )
+                    }
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg text-white whitespace-nowrap disabled:opacity-50 cursor-pointer ${
+                      bot.ownerLocked ? 'bg-amber-600 hover:bg-amber-700' : 'bg-slate-900 hover:bg-slate-800'
+                    }`}
+                  >
+                    {bot.ownerLocked ? 'Unlock' : 'Enable Lock'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  WhatsApp Self-Chat থেকেও `ownerlock on 1234` / `ownerlock off 1234` লিখতে পারবেন।
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Section 2: Default Group Moderation Settings (Hidden in Master view when Owner Locked) */}
+      {!isMasterLockedView && (
       <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -648,8 +774,10 @@ export function ClientBotControlsEditor({
           </div>
         </div>
       </div>
+      )}
 
       {/* Section 3: Per-Group Custom Rules (Group Admin Choice) */}
+      {!isMasterLockedView && (
       <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -919,8 +1047,10 @@ export function ClientBotControlsEditor({
           </div>
         )}
       </div>
+      )}
 
       {/* Section 4: Saved Auto-Reply SMS & Keyword Rules */}
+      {!isMasterLockedView && (
       <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -1053,39 +1183,40 @@ export function ClientBotControlsEditor({
           )}
         </div>
       </div>
+      )}
 
       {/* Section 5: WhatsApp Admin Commands Reference */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
         <div className="flex items-center gap-2">
           <Terminal className="w-4 h-4 text-slate-700" />
           <h4 className="text-sm font-semibold text-slate-900">
-            WhatsApp Group Admin Commands (Type Directly Inside Connected WhatsApp)
+            WhatsApp Commands (Group `.mod` &amp; Your Own Self-Chat)
           </h4>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs font-mono text-slate-700">
           <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-            <span className="font-semibold text-slate-900">.mod status</span> — View group moderation rules
+            <span className="font-semibold text-slate-900">help / status / groups</span> — Self-Chat menu &amp; status
           </div>
           <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-            <span className="font-semibold text-slate-900">.mod on / .mod off</span> — Enable or pause group bot
+            <span className="font-semibold text-slate-900">antilink on/off · antisticker on/off</span> — Self-Chat guard
           </div>
           <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-            <span className="font-semibold text-slate-900">.mod link on / off</span> — Toggle link deletion
+            <span className="font-semibold text-slate-900">autoreply on/off · setreply &lt;text&gt;</span> — Personal DM reply
           </div>
           <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-            <span className="font-semibold text-slate-900">.mod sticker on / off</span> — Toggle sticker deletion
+            <span className="font-semibold text-slate-900">addkw &lt;kw&gt; | &lt;reply&gt;</span> — Keyword DM reply
           </div>
           <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-            <span className="font-semibold text-slate-900">.mod media on / off</span> — Toggle photo/video deletion
+            <span className="font-semibold text-slate-900">ownerlock on/off &lt;pin&gt;</span> — Lock/unlock from Master
           </div>
           <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-            <span className="font-semibold text-slate-900">.mod warn 5 / .mod warn off</span> — Set max warnings
+            <span className="font-semibold text-slate-900">localmode on/off</span> — Phone-only memory toggle
           </div>
           <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-            <span className="font-semibold text-slate-900">.mod kick on / off</span> — Auto-kick on limit
+            <span className="font-semibold text-slate-900">.mod status / link / sticker / media / warn 5 / kick</span> — Inside Group
           </div>
           <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-            <span className="font-semibold text-slate-900">.savedreply set &lt;text&gt;</span> — Update DM SMS from phone
+            <span className="font-semibold text-slate-900">.savedreply set &lt;text&gt;</span> — Update DM SMS anywhere
           </div>
         </div>
       </div>

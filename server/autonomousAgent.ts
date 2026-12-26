@@ -214,6 +214,7 @@ export interface AutonomousAgentAdapters {
     targetLabel?: string;
     draftText?: string;
     reason?: string;
+    actionPayload?: { toolName: string; args: Record<string, unknown> };
   }) => Promise<{ ok: boolean; approvalId?: string; cardSent: boolean; pollSent: boolean; message: string }>;
   tryAcquireActionLock?: (scope: string, key: string, ttlMs?: number) => boolean;
   releaseActionLock?: (scope: string, key: string) => void;
@@ -977,10 +978,43 @@ export class AutonomousAgentEngine {
           }
 
           const contacts = this.adapters.getDirectoryContacts();
+          const knownGroups = this.adapters.getKnownGroups();
+          const normalizeFuzzy = (s: string) =>
+            String(s || '')
+              .toLowerCase()
+              .replace(/[\uFE00-\uFE0F\u200D]/g, '')
+              .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
+              .replace(/ৎ/g, 'ত')
+              .replace(/ড়/g, 'র')
+              .replace(/ঢ়/g, 'র')
+              .replace(/য়/g, 'য')
+              .replace(/\s+/g, ' ')
+              .trim();
+          const findFuzzyGroup = (q: string) => {
+            const ql = q.toLowerCase();
+            const qf = normalizeFuzzy(q);
+            return (
+              knownGroups.find((g) => g.jid.toLowerCase() === ql) ||
+              knownGroups.find((g) => g.name && (g.name.toLowerCase().includes(ql) || ql.includes(g.name.toLowerCase()))) ||
+              knownGroups.find((g) => {
+                const gf = normalizeFuzzy(g.name);
+                return gf.length >= 2 && qf.length >= 2 && (gf.includes(qf) || qf.includes(gf));
+              })
+            );
+          };
+
           const targets: Array<{ jid: string; phone: string; name: string }> = [];
           const seen = new Set<string>();
 
           for (const rawTarget of targetInputs) {
+            if (rawTarget.endsWith('@g.us')) {
+              const g = knownGroups.find((grp) => grp.jid === rawTarget);
+              if (!seen.has(rawTarget)) {
+                seen.add(rawTarget);
+                targets.push({ jid: rawTarget, phone: '', name: g?.name || rawTarget });
+              }
+              continue;
+            }
             const norm = normalizePhone(rawTarget);
             if (norm.length >= 7) {
               const key = norm.slice(-10);
@@ -1001,6 +1035,12 @@ export class AutonomousAgentEngine {
                 if (normalizedExcludes.some((ex) => ex.slice(-10) === key) || seen.has(key)) continue;
                 seen.add(key);
                 targets.push({ jid: match.jid, phone: pn, name: match.name });
+              } else {
+                const grpMatch = findFuzzyGroup(rawTarget);
+                if (grpMatch && !seen.has(grpMatch.jid)) {
+                  seen.add(grpMatch.jid);
+                  targets.push({ jid: grpMatch.jid, phone: '', name: grpMatch.name });
+                }
               }
             }
           }
@@ -1061,12 +1101,39 @@ export class AutonomousAgentEngine {
               data: { groups: groups.slice(0, 12).map((g) => ({ jid: g.jid, name: g.name, membersCount: g.members?.length || 0 })) },
             };
           }
-          const groupQuery = String(args.groupNameOrJid || '').toLowerCase();
-          const group = groups.find((g) => g.jid.toLowerCase() === groupQuery || g.name.toLowerCase().includes(groupQuery));
+          const rawGroupQuery = String(args.groupNameOrJid || '').trim();
+          const groupQuery = rawGroupQuery.toLowerCase();
+          const isAllGroups =
+            groupQuery === 'all' ||
+            groupQuery === '__all__' ||
+            groupQuery === 'all groups' ||
+            /(?:সব\s*(?:গুলো)?\s*(?:গ্রুপ|গুরুপ)|সকল\s*গ্রুপ|অল\s*গ্রুপ|every\s*group)/iu.test(groupQuery);
+
+          const normalizeGroupFuzzy = (s: string) =>
+            s
+              .toLowerCase()
+              .replace(/[\uFE00-\uFE0F\u200D]/g, '')
+              .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
+              .replace(/ৎ/g, 'ত')
+              .replace(/ড়/g, 'র')
+              .replace(/ঢ়/g, 'র')
+              .replace(/য়/g, 'য')
+              .replace(/\s+/g, ' ')
+              .trim();
+
+          const qFuzzy = normalizeGroupFuzzy(rawGroupQuery);
+          const group = isAllGroups
+            ? { jid: '__all__', name: 'All Groups (সব গ্রুপ)', members: [] }
+            : groups.find((g) => g.jid.toLowerCase() === groupQuery || g.name.toLowerCase().includes(groupQuery)) ||
+              groups.find((g) => {
+                const gf = normalizeGroupFuzzy(g.name);
+                return gf.length >= 2 && qFuzzy.length >= 2 && (gf.includes(qFuzzy) || qFuzzy.includes(gf));
+              });
           if (!group) {
             return { ok: false, summary: `Group "${args.groupNameOrJid}" not found.`, data: {} };
           }
           if (action === 'kick_member') {
+            if (isAllGroups) return { ok: false, summary: 'Specify a single group for kick_member.', data: {} };
             const target = String(args.targetPhoneOrName || '').trim();
             if (this.adapters.groupModerationAction) {
               const r = await this.adapters.groupModerationAction({
@@ -1127,6 +1194,7 @@ export class AutonomousAgentEngine {
             return { ok: r.ok, summary: r.message, data: r as unknown as Record<string, unknown> };
           }
           if (action === 'mute_member') {
+            if (isAllGroups) return { ok: false, summary: 'Specify a single group for mute_member.', data: {} };
             const target = String(args.targetPhoneOrName || '').trim();
             const pn = normalizePhone(target);
             const matched = (group.members || []).find(
@@ -1149,7 +1217,14 @@ export class AutonomousAgentEngine {
                 [`Anti-Link (${group.name})`]
               );
             }
-            await this.adapters.updateSystemSettings({ antilinkGroups: { ...(cfg.antilinkGroups || {}), [group.jid]: enabled } });
+            const nextMap: Record<string, boolean> = { ...(cfg.antilinkGroups || {}) };
+            if (isAllGroups) {
+              nextMap['__all__'] = enabled;
+              for (const g of groups) nextMap[g.jid] = enabled;
+            } else {
+              nextMap[group.jid] = enabled;
+            }
+            await this.adapters.updateSystemSettings({ antilinkGroups: nextMap });
             return { ok: true, summary: `Anti-Link in ${group.name} -> ${enabled ? 'ON' : 'OFF'}`, data: { groupName: group.name, enabled, snapshotId: this.lastCapturedSnapshotId } };
           }
           if (action === 'set_group_ai') {
@@ -1162,9 +1237,16 @@ export class AutonomousAgentEngine {
                 [`Group AI (${group.name})`]
               );
             }
+            const nextMap: Record<string, boolean> = { ...(cfg.groupAiGroups || {}) };
+            if (isAllGroups) {
+              nextMap['__all__'] = enabled;
+              for (const g of groups) nextMap[g.jid] = enabled;
+            } else {
+              nextMap[group.jid] = enabled;
+            }
             await this.adapters.updateSystemSettings({
               ...(enabled ? { groupAiEnabled: true } : {}),
-              groupAiGroups: { ...(cfg.groupAiGroups || {}), [group.jid]: enabled },
+              groupAiGroups: nextMap,
             });
             return {
               ok: true,
@@ -1173,6 +1255,7 @@ export class AutonomousAgentEngine {
             };
           }
           if (action === 'group_mention') {
+            if (isAllGroups) return { ok: false, summary: 'Specify a single group for group_mention.', data: {} };
             const msg = String(args.messageText || 'সবাই একটু খেয়াল করুন।');
             const res = await this.adapters.dispatchGroupMention({
               groupJid: group.jid,

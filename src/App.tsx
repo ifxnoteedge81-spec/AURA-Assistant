@@ -208,7 +208,8 @@ class PanelErrorBoundary extends Component<
 export default function App() {
   const portalParams =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const portalBotId = portalParams?.get('portal')?.trim() || '';
+  const portalBotId =
+    portalParams?.get('portal')?.trim() || portalParams?.get('clientBot')?.trim() || '';
   const portalAccessKey = portalParams?.get('access')?.trim() || '';
 
   const [unlockedEmail, setUnlockedEmail] = useState<string | null>(() =>
@@ -681,7 +682,12 @@ export default function App() {
           {section === 'clients' && (
             <ClientBotsPanel
               onCloudSyncBot={
-                firebaseUser ? (bot) => saveCloudClientBot(firebaseUser.uid, bot) : undefined
+                firebaseUser
+                  ? (bot) =>
+                      bot.deviceMemoryOnly || bot.ownerLocked
+                        ? deleteCloudClientBot(bot.botId)
+                        : saveCloudClientBot(firebaseUser.uid, bot)
+                  : undefined
               }
               onCloudDeleteBot={
                 firebaseUser ? (botId) => deleteCloudClientBot(botId) : undefined

@@ -261,20 +261,23 @@ export function ClientBotsPanel({ onCloudSyncBot, onCloudDeleteBot }: ClientBots
                           >
                             {bot.status}
                           </span>
+                          {bot.ownerLocked ? ' · 🔒 Locked' : bot.deviceMemoryOnly ? ' · 📱 Local' : ''}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleCopyQuickLink(bot);
-                        }}
-                        className="px-2 py-1 text-[11px] font-medium bg-white border border-slate-200 rounded-md hover:bg-slate-100 text-slate-700 flex items-center gap-1 shrink-0 cursor-pointer"
-                        title="Copy Client Self-Service Portal Link"
-                      >
-                        <Copy className="w-3 h-3" />
-                        {copiedBotId === bot.botId ? 'Copied' : 'Link'}
-                      </button>
+                      {!bot.ownerLocked && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCopyQuickLink(bot);
+                          }}
+                          className="px-2 py-1 text-[11px] font-medium bg-white border border-slate-200 rounded-md hover:bg-slate-100 text-slate-700 flex items-center gap-1 shrink-0 cursor-pointer"
+                          title="Copy Client Self-Service Portal Link"
+                        >
+                          <Copy className="w-3 h-3" />
+                          {copiedBotId === bot.botId ? 'Copied' : 'Link'}
+                        </button>
+                      )}
                     </div>
                   </div>
                 );

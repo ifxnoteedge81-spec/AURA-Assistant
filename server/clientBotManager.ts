@@ -71,6 +71,9 @@ export interface ClientBotRecord {
   phoneNumber: string;
   active: boolean;
   clientAccessKey: string;
+  ownerLocked: boolean;
+  ownerLockPinHash: string;
+  deviceMemoryOnly: boolean;
   moderateAllGroups: boolean;
   defaultModeration: Omit<ClientGroupRule, 'groupJid' | 'groupName' | 'userWarnings'>;
   groupRules: Record<string, ClientGroupRule>;
@@ -99,7 +102,8 @@ export interface ClientKnownGroup {
   botIsAdmin: boolean;
 }
 
-export interface ClientBotRuntimeView extends ClientBotRecord {
+export interface ClientBotRuntimeView extends Omit<ClientBotRecord, 'ownerLockPinHash'> {
+  hasOwnerPin: boolean;
   status: ClientConnectionStatus;
   connectedUser: string | null;
   pairingCode: string | null;
@@ -113,6 +117,7 @@ export interface ClientBotRuntimeView extends ClientBotRecord {
 export interface ClientBotPatchInput {
   clientName?: string;
   active?: boolean;
+  deviceMemoryOnly?: boolean;
   moderateAllGroups?: boolean;
   defaultModeration?: Partial<Omit<ClientGroupRule, 'groupJid' | 'groupName' | 'userWarnings'>>;
   groupRules?: Record<string, Partial<ClientGroupRule>>;
@@ -155,6 +160,39 @@ function sanitizeBotId(raw: string): string {
 
 function generateAccessKey(): string {
   return crypto.randomBytes(18).toString('base64url');
+}
+
+export function normalizeClientPhoneDigits(raw: string): string {
+  const ascii = String(raw || '').replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
+  let digits = ascii.replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.length === 11 && digits.startsWith('01')) {
+    digits = `88${digits}`;
+  } else if (digits.length === 10 && /^1[3-9]\d{8}$/.test(digits)) {
+    digits = `880${digits}`;
+  }
+  return digits.slice(0, 15);
+}
+
+function hashOwnerPin(pin: string): string {
+  const clean = String(pin || '').trim();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(clean, salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyOwnerPinHash(pin: string, storedHash: string): boolean {
+  const clean = String(pin || '').trim();
+  if (!clean || !storedHash || !storedHash.includes(':')) return false;
+  const [salt, hex] = storedHash.split(':');
+  if (!salt || !hex) return false;
+  try {
+    const derived = crypto.scryptSync(clean, salt, 32);
+    const expected = Buffer.from(hex, 'hex');
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 function extractDigits(jid: string | undefined | null): string {
@@ -339,12 +377,15 @@ function normalizeClientBot(raw: Partial<ClientBotRecord>, fallbackOwnerId: stri
       typeof raw.clientName === 'string' && raw.clientName.trim()
         ? raw.clientName.trim().slice(0, 120)
         : `Client ${botId}`,
-    phoneNumber: typeof raw.phoneNumber === 'string' ? raw.phoneNumber.replace(/\D/g, '').slice(0, 20) : '',
+    phoneNumber: typeof raw.phoneNumber === 'string' ? normalizeClientPhoneDigits(raw.phoneNumber) : '',
     active: typeof raw.active === 'boolean' ? raw.active : true,
     clientAccessKey:
       typeof raw.clientAccessKey === 'string' && raw.clientAccessKey.length >= 16
         ? raw.clientAccessKey
         : generateAccessKey(),
+    ownerLocked: Boolean(raw.ownerLocked),
+    ownerLockPinHash: typeof raw.ownerLockPinHash === 'string' ? raw.ownerLockPinHash : '',
+    deviceMemoryOnly: typeof raw.deviceMemoryOnly === 'boolean' ? raw.deviceMemoryOnly : true,
     moderateAllGroups: typeof raw.moderateAllGroups === 'boolean' ? raw.moderateAllGroups : true,
     defaultModeration,
     groupRules,
@@ -397,9 +438,11 @@ function isParticipantAdmin(
   return metadata.participants.some((participant) => {
     const pIdDigits = extractDigits(participant.id);
     const pLidDigits = extractDigits((participant as { lid?: string }).lid);
+    const pPhoneDigits = extractDigits((participant as { phoneNumber?: string }).phoneNumber);
+    const candidates = [pIdDigits, pLidDigits, pPhoneDigits].filter(Boolean);
     const matches =
-      (Boolean(targetDigits) && (pIdDigits === targetDigits || pLidDigits === targetDigits)) ||
-      (Boolean(lidDigits) && (pIdDigits === lidDigits || pLidDigits === lidDigits));
+      (Boolean(targetDigits) && candidates.includes(targetDigits)) ||
+      (Boolean(lidDigits) && candidates.includes(lidDigits));
 
     return matches && (participant.admin === 'admin' || participant.admin === 'superadmin');
   });
@@ -501,11 +544,25 @@ export class ClientBotManager {
     this.persistLocalAll();
     if (!syncCloud) return;
     const ownerId = record.ownerId || this.ownerIdGetter();
-    void pgSaveClientBot(record.botId, ownerId, record as unknown as Record<string, unknown>);
-    void adminSaveDocument('client_bots', record.botId, {
-      ...record,
-      ownerId,
-    });
+    const { ownerLockPinHash: _pinHash, ...safeBase } = record;
+    const isPrivateMemory = record.deviceMemoryOnly || record.ownerLocked;
+    // When Phone-Local Memory or Owner Lock is active, redact client's personal rules/SMS from Master's cloud DBs
+    const cloudPayload: Record<string, unknown> = isPrivateMemory
+      ? {
+          ...safeBase,
+          ownerId,
+          savedReplyMessage: '',
+          keywordReplies: [],
+          groupRules: {},
+        }
+      : {
+          ...safeBase,
+          ownerId,
+        };
+    void pgSaveClientBot(record.botId, ownerId, cloudPayload);
+    if (!isPrivateMemory) {
+      void adminSaveDocument('client_bots', record.botId, cloudPayload);
+    }
   }
 
   async init(): Promise<void> {
@@ -681,6 +738,80 @@ export class ClientBotManager {
     return this.buildRuntimeView(bot);
   }
 
+  findBotByPhone(phoneOrName: string): ClientBotRuntimeView | null {
+    const digits = normalizeClientPhoneDigits(phoneOrName);
+    const tail = digits.slice(-10);
+    const qLower = String(phoneOrName || '').trim().toLowerCase();
+    for (const bot of this.bots.values()) {
+      const bDigits = normalizeClientPhoneDigits(bot.phoneNumber);
+      if (tail.length >= 8 && bDigits.endsWith(tail)) {
+        return this.buildRuntimeView(bot);
+      }
+      if (qLower && (bot.botId.toLowerCase() === qLower || bot.clientName.toLowerCase().includes(qLower))) {
+        return this.buildRuntimeView(bot);
+      }
+    }
+    return null;
+  }
+
+  sanitizeForMasterView(view: ClientBotRuntimeView): ClientBotRuntimeView {
+    if (!view.ownerLocked) return view;
+    return {
+      ...view,
+      clientAccessKey: '***OWNER_LOCKED***',
+      savedReplyMessage: '🔒 Owner Locked — ব্যক্তিগত মেসেজ ও নিয়ম শুধু ক্লায়েন্ট নিজেই দেখতে ও বদলাতে পারবেন।',
+      keywordReplies: [],
+      groupRules: {},
+      logs: view.logs.filter((l) => l.category === 'pairing' || l.category === 'system').slice(0, 10),
+    };
+  }
+
+  verifyOwnerPin(botId: string, candidatePin: string): boolean {
+    const bot = this.bots.get(botId);
+    if (!bot) return false;
+    if (!bot.ownerLocked) return true;
+    return verifyOwnerPinHash(candidatePin, bot.ownerLockPinHash);
+  }
+
+  setOwnerLock(
+    botId: string,
+    opts: { enabled: boolean; pin?: string; currentPin?: string; actor?: string }
+  ): { ok: boolean; error?: string; bot?: ClientBotRuntimeView } {
+    const bot = this.bots.get(botId);
+    if (!bot) return { ok: false, error: 'Client bot not found.' };
+    const cleanPin = String(opts.pin || '').trim();
+    const cleanCurrent = String(opts.currentPin || '').trim();
+
+    if (bot.ownerLocked && bot.ownerLockPinHash) {
+      if (!verifyOwnerPinHash(cleanCurrent || cleanPin, bot.ownerLockPinHash)) {
+        return { ok: false, error: 'ভুল Owner Lock PIN — আনলক বা পরিবর্তন করতে সঠিক PIN দিন।' };
+      }
+    }
+
+    if (opts.enabled) {
+      if (cleanPin.length < 4 || cleanPin.length > 20) {
+        return { ok: false, error: 'Owner Lock চালু করতে কমপক্ষে ৪ থেকে ২০ অক্ষরের PIN দিন।' };
+      }
+      bot.ownerLockPinHash = hashOwnerPin(cleanPin);
+      bot.ownerLocked = true;
+      bot.deviceMemoryOnly = true;
+      bot.updatedAt = new Date().toISOString();
+      this.persistBot(bot);
+      this.pushBotLog(botId, 'system', opts.actor || 'Client Owner', 'Enabled Owner Lock (Private PIN protection ON).', 'success');
+      return { ok: true, bot: this.buildRuntimeView(bot) };
+    }
+
+    bot.ownerLocked = false;
+    bot.updatedAt = new Date().toISOString();
+    this.persistBot(bot);
+    this.pushBotLog(botId, 'system', opts.actor || 'Client Owner', 'Disabled Owner Lock.', 'info');
+    return { ok: true, bot: this.buildRuntimeView(bot) };
+  }
+
+  importLocalState(botId: string, snapshot: ClientBotPatchInput, actor = 'Phone Local Backup'): ClientBotRuntimeView | null {
+    return this.updateBot(botId, snapshot, actor);
+  }
+
   getSummaryCounts() {
     let activeCount = 0;
     let connectedCount = 0;
@@ -725,8 +856,10 @@ export class ClientBotManager {
         botIsAdmin: botJid ? isParticipantAdmin(entry.metadata, botJid, botLid) : false,
       });
     }
+    const { ownerLockPinHash, ...safeRecord } = bot;
     return {
-      ...bot,
+      ...safeRecord,
+      hasOwnerPin: Boolean(ownerLockPinHash),
       status: !bot.active ? 'suspended' : rt.status,
       connectedUser: rt.socket?.user?.id || null,
       pairingCode: rt.pairingCode,
@@ -808,6 +941,9 @@ export class ClientBotManager {
 
     if (typeof patch.clientName === 'string' && patch.clientName.trim()) {
       bot.clientName = patch.clientName.trim().slice(0, 120);
+    }
+    if (typeof patch.deviceMemoryOnly === 'boolean') {
+      bot.deviceMemoryOnly = patch.deviceMemoryOnly;
     }
     if (typeof patch.moderateAllGroups === 'boolean') {
       bot.moderateAllGroups = patch.moderateAllGroups;
@@ -920,9 +1056,9 @@ export class ClientBotManager {
     if (!bot) throw new Error('Client bot slot not found.');
     if (!bot.active) throw new Error('This bot is currently suspended by the administrator.');
 
-    const cleanPhone = rawPhone.replace(/\D/g, '');
+    const cleanPhone = normalizeClientPhoneDigits(rawPhone);
     if (cleanPhone.length < 8 || cleanPhone.length > 15) {
-      throw new Error('Phone number must be 8–15 digits including country code (e.g. 8801712345678).');
+      throw new Error('Phone number must be 8–15 digits including country code (e.g. 8801712345678 or 01712345678).');
     }
 
     bot.phoneNumber = cleanPhone;
@@ -1225,8 +1361,20 @@ export class ClientBotManager {
     const isPrivateChat = remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid');
     if (!isPrivateChat) return;
 
-    // Private DM handling (Zero-AI Saved Auto-Reply + .savedreply commands)
+    const senderDigits = extractDigits(remoteJid);
+    const botDigits = extractDigits(sock.user?.id);
+    const botLidDigits = extractDigits((sock.user as { lid?: string } | undefined)?.lid);
+    const isClientSelfChat =
+      Boolean(msg.key.fromMe) &&
+      Boolean(senderDigits) &&
+      (senderDigits === botDigits || senderDigits === botLidDigits);
+
+    // Private DM handling (Client Self-Chat Controller + .savedreply commands + Zero-AI Saved Auto-Reply)
     if (msg.key.fromMe) {
+      if (isClientSelfChat && text) {
+        const handled = await this.handleClientSelfChatCommand(botId, bot, sock, remoteJid, text, msg);
+        if (handled) return;
+      }
       if (text.toLowerCase().startsWith('.savedreply')) {
         await this.handleSavedReplyCommand(botId, bot, sock, remoteJid, text, msg);
       }
@@ -1235,9 +1383,6 @@ export class ClientBotManager {
 
     if (!bot.savedReplyEnabled) return;
 
-    const senderDigits = extractDigits(remoteJid);
-    const botDigits = extractDigits(sock.user?.id);
-    const botLidDigits = extractDigits((sock.user as { lid?: string } | undefined)?.lid);
     if ((senderDigits && botDigits && senderDigits === botDigits) || (senderDigits && botLidDigits && senderDigits === botLidDigits)) {
       return;
     }
@@ -1339,6 +1484,218 @@ export class ClientBotManager {
         );
       }
     }
+  }
+
+  private async handleClientSelfChatCommand(
+    botId: string,
+    bot: ClientBotRecord,
+    sock: WASocket,
+    remoteJid: string,
+    text: string,
+    msg: WAMessage
+  ): Promise<boolean> {
+    const clean = text.trim();
+    const cmdText = clean.startsWith('.') ? clean.slice(1).trim() : clean;
+    const lower = cmdText.toLowerCase();
+
+    if (/^(?:help|menu|কমান্ড|হেল্প)$/iu.test(lower)) {
+      const helpMsg = [
+        `🛡️ *${bot.clientName} — Client Controller (Group + Personal Reply)*`,
+        `• Owner Lock: *${bot.ownerLocked ? '🔒 LOCKED' : '🔓 UNLOCKED'}* · Memory: *${bot.deviceMemoryOnly ? '📱 Device-Only' : '☁️ Synced'}*`,
+        '',
+        '*১. গ্রুপ কন্ট্রোলার (Default Rules):*',
+        '• `antilink on` / `antilink off`',
+        '• `antisticker on` / `antisticker off`',
+        '• `antimedia on` / `antimedia off`',
+        '• `mod all on` / `mod all off`',
+        '• `groups` — কানেক্টেড গ্রুপ লিস্ট',
+        '_(যেকোনো গ্রুপের ভিতরে `.mod help` দিলেও কাজ করবে)_',
+        '',
+        '*২. ব্যক্তিগত অটো-রিপ্লাই (Personal DM):*',
+        '• `autoreply on` / `autoreply off`',
+        '• `setreply আপনার মেসেজ`',
+        '• `addkw দাম | আমাদের প্রাইস ৫০০ টাকা`',
+        '• `listkw` / `delkw দাম`',
+        '',
+        '*৩. প্রাইভেসি ও ওনার লক:*',
+        '• `ownerlock on 1234` — PIN দিয়ে আপনার প্রাইভেট ডেটা মাস্টার অ্যাডমিন থেকে লক করুন',
+        '• `ownerlock off 1234` — PIN দিয়ে আনলক করুন',
+        '• `localmode on` / `localmode off` — শুধু ফোনের মেমোরি মোড',
+      ].join('\n');
+      await this.sendTracked(botId, sock, remoteJid, { text: helpMsg }, { quoted: msg });
+      return true;
+    }
+
+    if (/^(?:status|স্ট্যাটাস)$/iu.test(lower)) {
+      const rt = this.getRuntime(botId);
+      const statusMsg = [
+        `📊 *${bot.clientName} স্ট্যাটাস*`,
+        `• কানেকশন: *${rt.status}* (+${bot.phoneNumber || 'Unset'})`,
+        `• Owner Lock: *${bot.ownerLocked ? '🔒 ON (Master থেকে লুকানো)' : '🔓 OFF'}*`,
+        `• Device Memory Only: *${bot.deviceMemoryOnly ? '📱 ON' : 'OFF'}*`,
+        `• All Groups Guard: *${bot.moderateAllGroups ? 'ON' : 'OFF'}* (Link: ${bot.defaultModeration.deleteLinks ? 'ON' : 'OFF'}, Sticker: ${bot.defaultModeration.deleteStickers ? 'ON' : 'OFF'}, Media: ${bot.defaultModeration.deleteMedia ? 'ON' : 'OFF'})`,
+        `• Personal Auto-Reply: *${bot.savedReplyEnabled ? 'ON' : 'OFF'}* (Keywords: ${bot.keywordReplies.filter((k) => k.enabled).length}টি)`,
+        `• Stats: Deleted ${bot.stats.deletedCount} | Warned ${bot.stats.warnedCount} | Kicked ${bot.stats.kickedCount} | Replies ${bot.stats.savedRepliesSent}`,
+      ].join('\n');
+      await this.sendTracked(botId, sock, remoteJid, { text: statusMsg }, { quoted: msg });
+      return true;
+    }
+
+    if (/^(?:groups|গ্রুপ)$/iu.test(lower)) {
+      const groups = await this.fetchLiveGroups(botId);
+      const reply =
+        groups.length === 0
+          ? 'ℹ️ এখনো কোনো গ্রুপ ক্যাশে আসেনি।'
+          : `👥 *আপনার গ্রুপসমূহ (${groups.length}টি):*\n` +
+            groups.slice(0, 20).map((g, i) => `${i + 1}. *${g.name}* (${g.participantCount} সদস্য) ${g.botIsAdmin ? '🛡️Admin' : '⚠️Non-Admin'}`).join('\n');
+      await this.sendTracked(botId, sock, remoteJid, { text: reply }, { quoted: msg });
+      return true;
+    }
+
+    const toggleMod = lower.match(/^(antilink|antisticker|antimedia|mod\s+all)\s+(on|off)$/i);
+    if (toggleMod) {
+      const target = toggleMod[1].replace(/\s+/g, '');
+      const enabled = toggleMod[2] === 'on';
+      if (target === 'antilink') {
+        bot.defaultModeration.deleteLinks = enabled;
+        for (const r of Object.values(bot.groupRules)) r.deleteLinks = enabled;
+      } else if (target === 'antisticker') {
+        bot.defaultModeration.deleteStickers = enabled;
+        for (const r of Object.values(bot.groupRules)) r.deleteStickers = enabled;
+      } else if (target === 'antimedia') {
+        bot.defaultModeration.deleteMedia = enabled;
+        for (const r of Object.values(bot.groupRules)) r.deleteMedia = enabled;
+      } else if (target === 'modall') {
+        bot.moderateAllGroups = enabled;
+      }
+      bot.updatedAt = new Date().toISOString();
+      this.persistBot(bot);
+      this.pushBotLog(botId, 'command', 'Client Self-Chat', `Toggled ${target} -> ${enabled ? 'ON' : 'OFF'}`, 'success');
+      await this.sendTracked(botId, sock, remoteJid, { text: `✅ *${target}* → *${enabled ? 'ON' : 'OFF'}* আপডেট হয়েছে।` }, { quoted: msg });
+      return true;
+    }
+
+    const toggleReply = lower.match(/^(?:autoreply|savedreply)\s+(on|off)$/i);
+    if (toggleReply) {
+      bot.savedReplyEnabled = toggleReply[1] === 'on';
+      bot.updatedAt = new Date().toISOString();
+      this.persistBot(bot);
+      await this.sendTracked(
+        botId,
+        sock,
+        remoteJid,
+        { text: `✅ Personal DM Auto-Reply → *${bot.savedReplyEnabled ? 'ON' : 'OFF'}*` },
+        { quoted: msg }
+      );
+      return true;
+    }
+
+    const setReplyMatch = cmdText.match(/^setreply\s+([\s\S]+)$/i);
+    if (setReplyMatch?.[1]?.trim()) {
+      bot.savedReplyMessage = setReplyMatch[1].trim().slice(0, 2000);
+      bot.savedReplyEnabled = true;
+      bot.updatedAt = new Date().toISOString();
+      this.persistBot(bot);
+      await this.sendTracked(
+        botId,
+        sock,
+        remoteJid,
+        { text: `✅ আপনার পার্সোনাল Saved Reply সেভ ও চালু হয়েছে:\n"${bot.savedReplyMessage}"` },
+        { quoted: msg }
+      );
+      return true;
+    }
+
+    const addKwMatch = cmdText.match(/^addkw\s+([^|]+)\|([\s\S]+)$/i);
+    if (addKwMatch) {
+      const keyword = addKwMatch[1].trim().slice(0, 100);
+      const reply = addKwMatch[2].trim().slice(0, 1500);
+      if (keyword && reply) {
+        bot.keywordReplies = [
+          ...bot.keywordReplies.filter((k) => k.keyword.toLowerCase() !== keyword.toLowerCase()),
+          { id: `kw_${Date.now()}`, keyword, reply, enabled: true },
+        ].slice(0, 50);
+        bot.savedReplyEnabled = true;
+        bot.updatedAt = new Date().toISOString();
+        this.persistBot(bot);
+        await this.sendTracked(
+          botId,
+          sock,
+          remoteJid,
+          { text: `✅ কিওয়ার্ড রিপ্লাই যুক্ত হয়েছে: *${keyword}* → "${reply}"` },
+          { quoted: msg }
+        );
+        return true;
+      }
+    }
+
+    if (lower === 'listkw') {
+      const list =
+        bot.keywordReplies.length === 0
+          ? 'ℹ️ কোনো কিওয়ার্ড রিপ্লাই সেট করা নেই।'
+          : bot.keywordReplies.map((k, i) => `${i + 1}. *${k.keyword}* → ${k.reply}`).join('\n');
+      await this.sendTracked(botId, sock, remoteJid, { text: list }, { quoted: msg });
+      return true;
+    }
+
+    const delKwMatch = cmdText.match(/^delkw\s+(.+)$/i);
+    if (delKwMatch?.[1]?.trim()) {
+      const q = delKwMatch[1].trim().toLowerCase();
+      const before = bot.keywordReplies.length;
+      bot.keywordReplies = bot.keywordReplies.filter((k) => k.keyword.toLowerCase() !== q);
+      bot.updatedAt = new Date().toISOString();
+      this.persistBot(bot);
+      await this.sendTracked(
+        botId,
+        sock,
+        remoteJid,
+        { text: before !== bot.keywordReplies.length ? `✅ কিওয়ার্ড "${delKwMatch[1].trim()}" মুছে ফেলা হয়েছে।` : '⚠️ এই নামে কিওয়ার্ড পাওয়া যায়নি।' },
+        { quoted: msg }
+      );
+      return true;
+    }
+
+    const ownerLockMatch = cmdText.match(/^ownerlock\s+(on|off)\s+(\S+)$/i);
+    if (ownerLockMatch) {
+      const enable = ownerLockMatch[1].toLowerCase() === 'on';
+      const pin = ownerLockMatch[2].trim();
+      const res = this.setOwnerLock(botId, { enabled: enable, pin, currentPin: pin, actor: 'Client Self-Chat' });
+      await this.sendTracked(
+        botId,
+        sock,
+        remoteJid,
+        {
+          text: res.ok
+            ? enable
+              ? '🔒 *Owner Lock ON!* এখন আপনার ব্যক্তিগত মেসেজ, রুলস ও পোর্টাল সম্পূর্ণ লকড (মাস্টার অ্যাডমিন শুধু আপনার নাম্বার ম্যানেজ করতে পারবে, কোনো ডেটা দেখতে পারবে না)।'
+              : '🔓 *Owner Lock OFF* করা হয়েছে।'
+            : `⚠️ ${res.error}`,
+        },
+        { quoted: msg }
+      );
+      return true;
+    }
+
+    const localModeMatch = lower.match(/^localmode\s+(on|off)$/i);
+    if (localModeMatch) {
+      bot.deviceMemoryOnly = localModeMatch[1] === 'on';
+      bot.updatedAt = new Date().toISOString();
+      this.persistBot(bot);
+      await this.sendTracked(
+        botId,
+        sock,
+        remoteJid,
+        {
+          text: bot.deviceMemoryOnly
+            ? '📱 *Device-Only Memory ON!* আপনার পার্সোনাল রুলস/SMS ক্লাউড ডাটাবেসে যাবে না।'
+            : '☁️ *Cloud Backup ON* করা হয়েছে।',
+        },
+        { quoted: msg }
+      );
+      return true;
+    }
+
+    return false;
   }
 
   private async handleGroupMessage(
