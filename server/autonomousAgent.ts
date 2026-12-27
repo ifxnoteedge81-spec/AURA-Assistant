@@ -224,6 +224,29 @@ export interface AutonomousAgentAdapters {
     sendToSelfChat?: boolean;
   }) => Promise<{ ok: boolean; provider: string; sentToSelfChat: boolean; message: string }>;
   resetSafeDefaults?: () => Promise<{ changedLabels: string[]; snapshotId: string | null }>;
+  startConversationalMission?: (params: {
+    targetPhoneOrNameOrGroup: string;
+    goal: string;
+    scope?: 'auto' | 'dm' | 'group_funnel';
+    channelUrl?: string;
+    languageStyle?: 'english_banglish_mix' | 'banglish_bangla_mix' | 'adaptive_mirror';
+    microBurstEnabled?: boolean;
+    autoDmWarmResponders?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    missionId?: string;
+    summaryText: string;
+    scannedTurnsCount?: number;
+    bubblesSent?: number;
+  }>;
+  manageConversationalMissions?: (params: {
+    action: 'list' | 'pause' | 'resume' | 'complete' | 'delete';
+    missionIdOrTarget?: string;
+  }) => Promise<{
+    ok: boolean;
+    summaryText: string;
+    missionsCount?: number;
+  }>;
   onStepTrace?: (trace: {
     runId: string;
     stepNumber: number;
@@ -435,6 +458,7 @@ const AGENT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
         agentMaxSteps: { type: Type.NUMBER, description: 'Max bounded steps per mission (2 to 6)' },
         agentRequireApproval: { type: Type.BOOLEAN, description: 'Require owner approval queue before outbound/destructive tools' },
         dailyBriefingEnabled: { type: Type.BOOLEAN, description: 'Send zero-token morning/night briefing to Self-Chat at 09:00 and 22:00 Asia/Dhaka' },
+        microBurstReplyEnabled: { type: Type.BOOLEAN, description: 'Split replies into 2-4 ultra-short broken WhatsApp bubbles matching owner texting style' },
         ownerName: { type: Type.STRING },
         ownerProfession: { type: Type.STRING },
         ownerLocation: { type: Type.STRING },
@@ -607,6 +631,63 @@ const AGENT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {},
+    },
+  },
+  {
+    name: 'start_conversational_mission',
+    description:
+      'Pre-scan prior chat history with a specific contact number/name or WhatsApp group, then knock first in 1st-person ("আমি") using English+Banglish mix and short micro-burst split sentences, and continue chatting point-by-point toward the owner goal (business deal, client handling, girlfriend care, impress romance, or group funnel inviting positive responders to WhatsApp Channel).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        targetPhoneOrNameOrGroup: {
+          type: Type.STRING,
+          description: 'Target phone number (e.g. 017..., 88017...), contact name, or group name/JID.',
+        },
+        goal: {
+          type: Type.STRING,
+          description: 'Owner goal / mission instruction (e.g. business deal, girlfriend care, impress & romance, or group warm responders invite to channel).',
+        },
+        scope: {
+          type: Type.STRING,
+          description: 'auto (default) | dm | group_funnel',
+        },
+        channelUrl: {
+          type: Type.STRING,
+          description: 'Optional WhatsApp Channel or invite URL for channel_growth / group_funnel goals.',
+        },
+        languageStyle: {
+          type: Type.STRING,
+          description: 'english_banglish_mix (default opener) | banglish_bangla_mix | adaptive_mirror',
+        },
+        microBurstEnabled: {
+          type: Type.BOOLEAN,
+          description: 'Send as 2-4 rapid short broken bubbles like owner style (default true).',
+        },
+        autoDmWarmResponders: {
+          type: Type.BOOLEAN,
+          description: 'For group_funnel: automatically DM or queue approval for warm positive group responders (default true).',
+        },
+      },
+      required: ['targetPhoneOrNameOrGroup', 'goal'],
+    },
+  },
+  {
+    name: 'manage_conversational_missions',
+    description: 'List, pause, resume, complete, or delete active conversational knock/chat missions.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'list (default) | pause | resume | complete | delete',
+        },
+        missionIdOrTarget: {
+          type: Type.STRING,
+          description: 'Mission ID (msn_...), contact phone/name, or group name when pausing/resuming/completing/deleting.',
+        },
+      },
+      required: ['action'],
     },
   },
 ];
@@ -1617,6 +1698,54 @@ export class AutonomousAgentEngine {
           };
         }
 
+        case 'start_conversational_mission': {
+          if (!this.adapters.startConversationalMission) {
+            return { ok: false, summary: 'Conversational mission adapter not wired.', data: {} };
+          }
+          const mRes = await this.adapters.startConversationalMission({
+            targetPhoneOrNameOrGroup: String(args.targetPhoneOrNameOrGroup || '').trim(),
+            goal: String(args.goal || '').trim(),
+            scope:
+              args.scope === 'dm' || args.scope === 'group_funnel' || args.scope === 'auto'
+                ? args.scope
+                : 'auto',
+            channelUrl: typeof args.channelUrl === 'string' ? args.channelUrl.trim() : undefined,
+            languageStyle:
+              args.languageStyle === 'banglish_bangla_mix' || args.languageStyle === 'adaptive_mirror'
+                ? args.languageStyle
+                : 'english_banglish_mix',
+            microBurstEnabled: typeof args.microBurstEnabled === 'boolean' ? args.microBurstEnabled : true,
+            autoDmWarmResponders: typeof args.autoDmWarmResponders === 'boolean' ? args.autoDmWarmResponders : true,
+          });
+          return {
+            ok: mRes.ok,
+            summary: mRes.summaryText,
+            data: mRes as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'manage_conversational_missions': {
+          if (!this.adapters.manageConversationalMissions) {
+            return { ok: false, summary: 'Conversational mission manager not wired.', data: {} };
+          }
+          const act = String(args.action || 'list').trim().toLowerCase() as
+            | 'list'
+            | 'pause'
+            | 'resume'
+            | 'complete'
+            | 'delete';
+          const res = await this.adapters.manageConversationalMissions({
+            action: act,
+            missionIdOrTarget:
+              typeof args.missionIdOrTarget === 'string' ? args.missionIdOrTarget.trim() : undefined,
+          });
+          return {
+            ok: res.ok,
+            summary: res.summaryText,
+            data: res as unknown as Record<string, unknown>,
+          };
+        }
+
         default:
           return { ok: false, summary: `Unknown tool: ${toolName}`, data: {} };
       }
@@ -1754,9 +1883,15 @@ export class AutonomousAgentEngine {
         ? args.targetPhonesOrNames.map(String).join(', ')
         : Array.isArray(args.targetEmails) && args.targetEmails.length > 0
           ? args.targetEmails.map(String).join(', ')
-          : String(args.groupNameOrJid || args.targetPhoneOrName || 'Outbound Action');
+          : String(
+              args.targetPhoneOrNameOrGroup ||
+                args.groupNameOrJid ||
+                args.targetPhoneOrName ||
+                'Outbound Action'
+            );
       const draftText = String(
         args.messageText ||
+          args.goal ||
           (args.subject ? `${args.subject}\n${args.body || ''}` : '') ||
           `${toolName} ${compactJsonForContext(args || {}, 240)}`
       ).slice(0, 1000);

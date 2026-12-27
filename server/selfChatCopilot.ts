@@ -18,6 +18,11 @@ import {
 } from './whatsappRealtimeHub.ts';
 import type { AdaptiveAlgorithmEngine } from './adaptiveAlgorithmEngine.ts';
 import type { CognitiveMemoryEngine } from './cognitiveMemoryEngine.ts';
+import type {
+  ChatMissionArchetype,
+  ChatMissionScope,
+  ChatMissionStatus,
+} from './chatMissionEngine.ts';
 
 // ============================================================================
 // WaNexus AI-First WhatsApp-Only Self-Chat Copilot (Render / Node.js)
@@ -69,7 +74,14 @@ export interface SelfChatPendingDraft {
   draftSubject?: string;
   draftBody?: string;
   confirmAction?: {
-    actionType: 'send_dm' | 'send_group' | 'group_mod' | 'schedule_wa' | 'cancel_schedule' | 'client_bot';
+    actionType:
+      | 'send_dm'
+      | 'send_group'
+      | 'group_mod'
+      | 'schedule_wa'
+      | 'cancel_schedule'
+      | 'client_bot'
+      | 'start_chat_mission';
     payload: Record<string, unknown>;
     description: string;
   };
@@ -114,6 +126,7 @@ export interface ExtendedSelfChatConfig extends AssistantConfigFields {
   botStaticFallbackEnabled?: boolean;
   callAutoReplyEnabled?: boolean;
   dailyBriefingEnabled?: boolean;
+  microBurstReplyEnabled?: boolean;
 }
 
 export interface SelfChatCopilotContext {
@@ -248,6 +261,36 @@ export interface SelfChatCopilotContext {
     startedLongChat: boolean;
     message: string;
   }>;
+  chatMissionsSummary?: Array<{
+    id: string;
+    scope: ChatMissionScope;
+    archetype: ChatMissionArchetype;
+    targetName: string;
+    targetPhone: string;
+    status: ChatMissionStatus;
+    goal: string;
+    targetRepliesCount: number;
+    botTurnsCount: number;
+    warmLeadsCount: number;
+  }>;
+  startChatMission?: (params: {
+    targetPhoneOrNameOrGroup: string;
+    goal: string;
+    scope?: 'auto' | 'dm' | 'group_funnel';
+    channelUrl?: string;
+    archetype?: ChatMissionArchetype;
+    autoDmWarmResponders?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    missionId?: string;
+    message: string;
+    knockPreview?: string;
+    scannedTurns?: number;
+  }>;
+  manageChatMissions?: (params: {
+    action: 'list' | 'pause' | 'resume' | 'complete' | 'delete';
+    missionIdOrTarget?: string;
+  }) => Promise<{ ok: boolean; message: string }>;
   aiInvoke?: (params: {
     systemInstruction: string;
     promptContent: string;
@@ -514,7 +557,11 @@ function buildWhatsAppOnlyHelpReply(ctx: SelfChatCopilotContext): SelfChatCopilo
       `4️⃣ *স্ট্যাটাস ও ডায়াগনস্টিকস:*`,
       `• *"status"* · *"ব্রিফিং"* (আজকের রিপোর্ট ও পেন্ডিং) · *"harness"* (১০৪/১০৪ অডিট) · *"সেলফ হিল চালাও"*`,
       `• *"মেমোরি স্ট্যাটাস"* · *"মেমোরি দেখাও: [নাম]"* · *"হিসাব ক্লিয়ার: [নাম/আইডি]"* · *"রিফ্লেকশন চালাও"*`,
-      `• *"ভিশন অন/অফ"* · *"রিফ্লেকশন অন/অফ"* · *"অডিট লগ"*`,
+      `• *"ভিশন অন/অফ"* · *"রিফ্লেকশন অন/অফ"* · *"মাইক্রো বার্স্ট অন/অফ"* · *"অডিট লগ"*`,
+      '',
+      `5️⃣ *কনভার্সেশনাল নক ও গোল-পারসুইট মিশন:*`,
+      `• *"[নাম/নাম্বার/গ্রুপ] কে আগে নক দিয়ে [ডিল/গল্প/চ্যানেল ইনভাইট] মিশন শুরু করো"*`,
+      `• *"মিশন লিস্ট"* · *"মিশন পজ/রিজিউম/বন্ধ: [নাম বা ID]"*`,
     ].join('\n'),
     actionSummary: 'Displayed WhatsApp-Only Self-Chat Guide',
     tokensUsed: 0,
@@ -531,14 +578,15 @@ function buildCompactStatusReply(ctx: SelfChatCopilotContext): SelfChatCopilotRe
   const dmCoolLabel = cfg.dmCooldownAuto ? 'AUTO (1–120s)' : `${coolSec}s`;
   const grpCoolLabel = cfg.groupCooldownAuto ? 'AUTO (1–120s)' : `${grpCoolSec}s`;
   const safeMode = ctx.getHarnessSafeMode ? ctx.getHarnessSafeMode() : false;
+  const activeMissionsCount = (ctx.chatMissionsSummary || []).filter((m) => m.status === 'active').length;
 
   return {
     replyText: [
       `📊 *WaNexus WhatsApp লাইভ স্ট্যাটাস*`,
       `• WhatsApp: *${ctx.botStatus}* | RAM: *${ctx.memoryRssMb} MB*`,
       `• অটোরিপ্লাই (DM): *${cfg.autoreply ? 'ON' : 'OFF'}* | AI ব্রেইন: *${cfg.aiAssistantEnabled ? 'ON' : 'OFF'}* | Safe-Mode: *${safeMode ? 'ON' : 'OFF'}*`,
-      `• রিপ্লাই ডিলে টাইমার: *${delaySec}s* | অটো হিউম্যান স্পিড: *${cfg.humanAutoPacingEnabled !== false ? 'ON' : 'OFF'}* | বার্স্ট ব্যাচিং: *${cfg.burstDebounceEnabled !== false ? 'ON' : 'OFF'}*`,
-      `• স্টাইল লার্নিং: *${cfg.styleLearningEnabled !== false ? 'ON' : 'OFF'}* | স্মার্ট এসকেলেশন: *${cfg.smartEscalationEnabled !== false ? 'ON' : 'OFF'}*`,
+      `• রিপ্লাই ডিলে টাইমার: *${delaySec}s* | অটো হিউম্যান স্পিড: *${cfg.humanAutoPacingEnabled !== false ? 'ON' : 'OFF'}* | মাইক্রো বার্স্ট: *${cfg.microBurstReplyEnabled !== false ? 'ON' : 'OFF'}*`,
+      `• স্টাইল লার্নিং: *${cfg.styleLearningEnabled !== false ? 'ON' : 'OFF'}* | স্মার্ট এসকেলেশন: *${cfg.smartEscalationEnabled !== false ? 'ON' : 'OFF'}* | অ্যাক্টিভ মিশন: *${activeMissionsCount}টি*`,
       `• কগনিটিভ রিফ্লেকশন: *${cfg.cognitiveReflectionEnabled !== false ? 'ON' : 'OFF'}* | কন্ডিশনাল ভিশন: *${cfg.conditionalVisionEnabled !== false ? 'ON' : 'OFF'}*`,
       `• কুলডাউন: DM *${dmCoolLabel}* · গ্রুপ *${grpCoolLabel}*`,
       `• ডিরেক্টরি: কন্টাক্ট *${ctx.directoryContacts.length}টি* · গ্রুপ *${ctx.knownGroups.length}টি*`,
@@ -627,6 +675,10 @@ async function applySettingsPatchFromAiOrShortcut(
   if (typeof patch.cognitiveReflectionEnabled === 'boolean') {
     cfgPatch.cognitiveReflectionEnabled = patch.cognitiveReflectionEnabled;
     changed.push(`কগনিটিভ রিফ্লেকশন → *${patch.cognitiveReflectionEnabled ? 'ON' : 'OFF'}*`);
+  }
+  if (typeof patch.microBurstReplyEnabled === 'boolean') {
+    cfgPatch.microBurstReplyEnabled = patch.microBurstReplyEnabled;
+    changed.push(`মাইক্রো-বার্স্ট ভাঙা বাবল → *${patch.microBurstReplyEnabled ? 'ON' : 'OFF'}*`);
   }
   if (typeof patch.replyDelayMs === 'number' && Number.isFinite(patch.replyDelayMs)) {
     const clamped = Math.max(0, Math.min(120_000, Math.round(patch.replyDelayMs)));
@@ -843,6 +895,20 @@ async function executeConfirmedOrPlannedAction(
     return { ok: res.ok, message: res.message };
   }
 
+  if (actionType === 'start_chat_mission' && ctx.startChatMission) {
+    const res = await ctx.startChatMission({
+      targetPhoneOrNameOrGroup: String(payload.targetPhoneOrNameOrGroup || ''),
+      goal: String(payload.goal || rawInstruction || ''),
+      scope:
+        payload.scope === 'dm' || payload.scope === 'group_funnel'
+          ? payload.scope
+          : 'auto',
+      channelUrl: payload.channelUrl ? String(payload.channelUrl) : undefined,
+      autoDmWarmResponders: payload.autoDmWarmResponders !== false,
+    });
+    return { ok: res.ok, message: res.message };
+  }
+
   return { ok: false, message: '⚠️ এই অ্যাকশনটি সাপোর্ট করা যায়নি।' };
 }
 
@@ -864,8 +930,15 @@ interface AiPlannedResponse {
     | 'client_bot'
     | 'clear_takeovers'
     | 'run_self_heal'
-    | 'delegate_liquid_engine';
+    | 'delegate_liquid_engine'
+    | 'start_chat_mission'
+    | 'manage_chat_missions';
   missionGoal?: string;
+  missionTarget?: string;
+  missionScope?: 'auto' | 'dm' | 'group_funnel';
+  missionChannelUrl?: string;
+  missionAction?: 'list' | 'pause' | 'resume' | 'complete' | 'delete';
+  missionIdOrTarget?: string;
   needsConfirmation?: boolean;
   confirmQuestion?: string;
   settingsPatch?: Record<string, unknown>;
@@ -1218,6 +1291,8 @@ export async function runZeroTokenSelfChatCopilot(
     [/^(?:গ্রুপ\s*কুলডাউন|group\s*cooldown)\s*(?:অটো|auto)(?:\s*(?:অন|চালু|on|enable|করো))?$/iu, { groupCooldownAuto: true }, '🧠 *Group Cooldown → AUTO (Smart 1s–120s)!* এখন গ্রুপের আড্ডা ও যুক্তির গতি বুঝে ১ সেকেন্ড থেকে ২ মিনিটের মধ্যে টাইমিং ঠিক করবে।'],
     [/^(?:গ্রুপ\s*কুলডাউন|group\s*cooldown)\s*(?:ম্যানুয়াল|manual|অফ|off)$/iu, { groupCooldownAuto: false }, '⏱️ *Group Cooldown → Manual Numeric Mode* সেট করা হয়েছে।'],
     [/^(?:কুলডাউন\s*অটো|অটো\s*কুলডাউন|auto\s*cooldown|cooldown\s*auto)(?:\s*(?:অন|চালু|on|enable|করো))?$/iu, { dmCooldownAuto: true, groupCooldownAuto: true }, '🧠 *DM + Group Cooldown → AUTO (Smart 1s–120s)!* এখন অ্যালগরিদম কথার ধরন বুঝে ১s–১২০s অটো কুলডাউন ও গতি নিয়ন্ত্রণ করবে।'],
+    [/^(?:মাইক্রো\s*বার্স্ট|ভাঙা\s*মেসেজ|ছোট\s*বাবল|micro[\s\-]*burst|broken\s*bubbles?)\s*(?:অন|চালু|on|enable)$/iu, { microBurstReplyEnabled: true }, '💬 *Human Micro-Burst Split Bubbles ON!* এখন বট আপনার মতো ২–৪টি ছোট ছোট ভাঙা বাবলে (English+Banglish/Bangla) ন্যাচারালি রিপ্লাই দেবে।'],
+    [/^(?:মাইক্রো\s*বার্স্ট|ভাঙা\s*মেসেজ|ছোট\s*বাবল|micro[\s\-]*burst|broken\s*bubbles?)\s*(?:অফ|বন্ধ|off|disable)$/iu, { microBurstReplyEnabled: false }, '📦 *Human Micro-Burst Split Bubbles OFF!* এখন আগের মতো এক মেসেজেই সম্পূর্ণ উত্তর পাঠানো হবে।'],
   ];
   for (const [pat, patch, msg] of quickToggleRules) {
     if (pat.test(rawText)) {
@@ -1698,6 +1773,41 @@ export async function runZeroTokenSelfChatCopilot(
     }
   }
 
+  // 6D. Conversational Knock & Goal-Pursuit Missions Quick Management (0 Tokens!)
+  if (ctx.manageChatMissions) {
+    if (/^(?:মিশন\s*(?:লিস্ট|দেখাও|স্ট্যাটাস|সব)|missions?|active\s*missions?|list\s*missions?)$/iu.test(lower)) {
+      const mRes = await ctx.manageChatMissions({ action: 'list' });
+      return {
+        replyText: mRes.message,
+        actionSummary: 'Listed Conversational Missions',
+        tokensUsed: 0,
+        nextPendingDraft: null,
+      };
+    }
+    const pauseMissionMatch = rawText.match(/^(?:মিশন\s*পজ|মিশন\s*থামাও|pause\s*mission)\s*[:\-–]?\s*(.+)$/iu);
+    if (pauseMissionMatch?.[1]?.trim()) {
+      const mRes = await ctx.manageChatMissions({ action: 'pause', missionIdOrTarget: pauseMissionMatch[1].trim() });
+      return { replyText: mRes.message, actionSummary: 'Paused Conversational Mission', tokensUsed: 0, nextPendingDraft: null };
+    }
+    const resumeMissionMatch = rawText.match(/^(?:মিশন\s*রিজিউম|মিশন\s*চালু|resume\s*mission)\s*[:\-–]?\s*(.+)$/iu);
+    if (resumeMissionMatch?.[1]?.trim()) {
+      const mRes = await ctx.manageChatMissions({ action: 'resume', missionIdOrTarget: resumeMissionMatch[1].trim() });
+      return { replyText: mRes.message, actionSummary: 'Resumed Conversational Mission', tokensUsed: 0, nextPendingDraft: null };
+    }
+    const completeMissionMatch = rawText.match(
+      /^(?:মিশন\s*(?:বন্ধ|শেষ|কমপ্লিট|সম্পন্ন)|(?:complete|stop|end)\s*mission)\s*[:\-–]?\s*(.+)$/iu
+    );
+    if (completeMissionMatch?.[1]?.trim()) {
+      const mRes = await ctx.manageChatMissions({ action: 'complete', missionIdOrTarget: completeMissionMatch[1].trim() });
+      return { replyText: mRes.message, actionSummary: 'Completed Conversational Mission', tokensUsed: 0, nextPendingDraft: null };
+    }
+    const delMissionMatch = rawText.match(/^(?:মিশন\s*(?:ডিলিট|মুছে\s*ফেলো)|delete\s*mission)\s*[:\-–]?\s*(.+)$/iu);
+    if (delMissionMatch?.[1]?.trim()) {
+      const mRes = await ctx.manageChatMissions({ action: 'delete', missionIdOrTarget: delMissionMatch[1].trim() });
+      return { replyText: mRes.message, actionSummary: 'Deleted Conversational Mission', tokensUsed: 0, nextPendingDraft: null };
+    }
+  }
+
   // 7. AI-First Natural Conversation & Action Planning Brain (NO static help-menu trap!)
   if (ctx.aiInvoke) {
     const cfg = ctx.botConfig;
@@ -1760,32 +1870,46 @@ export async function runZeroTokenSelfChatCopilot(
     const realtimeAntiBadAll = ctx.realtimeHub?.getStatusSnapshot().antiBadWordAllGroups === true;
     const antiLinkAll = cfgExt.antilinkGroups?.['__all__'] === true;
 
+    const activeMissionsLine =
+      ctx.chatMissionsSummary && ctx.chatMissionsSummary.length > 0
+        ? ctx.chatMissionsSummary
+            .slice(0, 8)
+            .map(
+              (m) =>
+                `${m.id} [${m.status}/${m.scope}/${m.archetype}] -> ${m.targetName}${m.targetPhone ? ` (+${m.targetPhone})` : ''}: "${m.goal.slice(0, 70)}" (replies:${m.targetRepliesCount}, bot:${m.botTurnsCount}, warmLeads:${m.warmLeadsCount})`
+            )
+            .join(' | ')
+        : 'none';
+
     const systemInstruction = [
       `You are WaNexus — ${cfg.ownerName || 'Sir'}'s personal Executive AI Control & Physical Action Copilot running 24/7 inside WhatsApp Self-Chat ("Message yourself").`,
       `Answer warmly, smartly, naturally, and concisely in Bengali (or Banglish/English matching the owner's style).`,
-      `WHY THIS SYSTEM EXISTS (DYNAMIC LIQUID ENGINE): Inside this owner Self-Chat, you give ${cfg.ownerName || 'Sir'} 100% live control over WhatsApp (DMs, Group plain messages, Group Moderation, Mentions, Stories, Channels, Contacts/LID, Schedules, Multi-Number Client Pairing/Removal, Real-Time Phone SMS/Contact Search) + Dynamic Liquid Engine tools (Chrome browser tasks, web search, URL lead extraction, email outreach, AI image generation, API checks, rollback) via actionType="delegate_liquid_engine". Meanwhile, live replies to OTHER contacts remain strictly WhatsApp-only.`,
+      `WHY THIS SYSTEM EXISTS (DYNAMIC LIQUID ENGINE): Inside this owner Self-Chat, you give ${cfg.ownerName || 'Sir'} 100% live control over WhatsApp (DMs, Group plain messages, Group Moderation, Mentions, Stories, Channels, Contacts/LID, Schedules, Multi-Number Client Pairing/Removal, Real-Time Phone SMS/Contact Search, plus Conversational Pre-Scan Knock & Multi-Turn Goal-Pursuit Missions) + Dynamic Liquid Engine tools (Chrome browser tasks, web search, URL lead extraction, email outreach, AI image generation, API checks, rollback) via actionType="delegate_liquid_engine". Meanwhile, live replies to OTHER contacts remain strictly WhatsApp-only.`,
       `SELF-CHAT MEMORY & CONTINUITY RULE (CRITICAL): Read ALL turns in "SELF-CHAT HISTORY" carefully, BUT NEVER falsely re-execute an old failed message when the owner is asking a conversational question now (e.g. "তুমি কি বুঝতে পারতেছ?" -> actionType="chat")!`,
       `APPROVAL CARD & APPROVAL GATE RULE (CRITICAL): This app has a real "WhatsApp Approval Card + 1-Tap Poll" system controlled by agentRequireApproval (${Boolean(cfg.agentRequireApproval)}). When agentRequireApproval is ON, risky/outbound actions pause and send an interactive Approval Card + Poll (ID: apr_...) to Self-Chat; the owner can tap Approve/Reject, react 👍/👎, swipe-reply "হ্যাঁ"/"না", or type "pending" / "approve <id>" / "এজেন্ট অ্যাপ্রুভাল অন/অফ". If the owner asks about "সরাসরি মেসেজ / অ্যাপ্রুভাল / Approval", ALWAYS explain this exact Approval Card & Approval Gate status—NEVER confuse it with Auto-reply or Group AI!`,
-      `CRITICAL CONFIRMATION RULE: NEVER ask a fake question like "আমি কি এখন পাঠিয়ে দেব?" inside actionType="chat"! If you want owner confirmation before acting, you MUST set the real actionType ("send_group"|"send_dm"|"group_mod"|"client_bot"|"schedule_wa"), fill ALL payload fields (dmTarget/groupName/dmMessage/groupAction), AND set needsConfirmation=true with confirmQuestion! Otherwise, for clear explicit requests, set needsConfirmation=false and execute immediately!`,
+      `CRITICAL CONFIRMATION RULE: NEVER ask a fake question like "আমি কি এখন পাঠিয়ে দেব?" inside actionType="chat"! If you want owner confirmation before acting, you MUST set the real actionType ("send_group"|"send_dm"|"group_mod"|"client_bot"|"schedule_wa"|"start_chat_mission"), fill ALL payload fields (dmTarget/groupName/dmMessage/groupAction/missionTarget/missionGoal), AND set needsConfirmation=true with confirmQuestion! Otherwise, for clear explicit requests, set needsConfirmation=false and execute immediately!`,
       `RULES:`,
       `1. Casual Q&A, explaining features, status, or conversational questions -> actionType="chat".`,
-      `2. Changing ANY setting/timer/delay/cooldown/toggle/tone/approvalGate -> actionType="update_settings" with exact settingsPatch keys: autoreply, aiAssistantEnabled, groupAiEnabled, groupAiMode ("smart_blend"|"mention_only"|"active_chat"), dmReactionEnabled, groupReactionEnabled, storyAutoReactEnabled, storyAutoReplyEnabled, storyAutoReadEnabled, humanTypingEnabled, humanAutoPacingEnabled, dmCooldownAuto, groupCooldownAuto, burstDebounceEnabled, styleLearningEnabled, smartEscalationEnabled, conditionalVisionEnabled, cognitiveReflectionEnabled, botGuardEnabled, botModerationReplyEnabled, botStaticFallbackEnabled, callAutoReplyEnabled, agentModeEnabled, agentRequireApproval, replyDelayMs (0..120000), cooldownMs (0..3600000), groupCooldownMs (0..3600000), dailyReplyLimit (1..5000), assistantTone ("witty_flirty"|"warm_polite"|"executive_formal"|"sharp_shut_down"), ownerName (string), safeMode (bool), quietHours (bool).`,
+      `2. Changing ANY setting/timer/delay/cooldown/toggle/tone/approvalGate -> actionType="update_settings" with exact settingsPatch keys: autoreply, aiAssistantEnabled, groupAiEnabled, groupAiMode ("smart_blend"|"mention_only"|"active_chat"), dmReactionEnabled, groupReactionEnabled, storyAutoReactEnabled, storyAutoReplyEnabled, storyAutoReadEnabled, humanTypingEnabled, humanAutoPacingEnabled, microBurstReplyEnabled, dmCooldownAuto, groupCooldownAuto, burstDebounceEnabled, styleLearningEnabled, smartEscalationEnabled, conditionalVisionEnabled, cognitiveReflectionEnabled, botGuardEnabled, botModerationReplyEnabled, botStaticFallbackEnabled, callAutoReplyEnabled, agentModeEnabled, agentRequireApproval, replyDelayMs (0..120000), cooldownMs (0..3600000), groupCooldownMs (0..3600000), dailyReplyLimit (1..5000), assistantTone ("witty_flirty"|"warm_polite"|"executive_formal"|"sharp_shut_down"), ownerName (string), safeMode (bool), quietHours (bool).`,
       `3. Save an unsaved contact number to phone/directory (NOT connecting a secondary bot) -> actionType="save_contact" with savePhone, saveName, startLongChat, initialMessage.`,
       `4. Add/Pair a new WhatsApp number (especially 8801.../01... to run an isolated Group Controller + Saved Auto-Reply client bot, with client Owner Lock & device-local memory), OR list/remove/suspend/resume client numbers -> actionType="client_bot" with clientAction ("add_pair"|"list"|"remove"|"suspend"|"resume"), clientPhone, clientName.`,
       `5. Live real-time search on phone WhatsApp contacts, groups & archived/synced phone messages (e.g. "017... এর সাথে কী কথা হয়েছে?", "মেসেজে 'টাকা' খুঁজো", "ফোনের রিয়েল-টাইম ডেটা সার্চ করো") -> actionType="realtime_search" with searchQuery and optional searchPhoneOrName.`,
       `6. Refresh contacts & groups live from phone -> actionType="scan_directory".`,
-      `7. Send a plain text message to a PRIVATE contact -> actionType="send_dm" with dmTarget + dmMessage. Send a plain text message to a WHATSAPP GROUP -> actionType="send_group" with groupName (from KNOWN GROUPS) + dmMessage! (Be careful to match Banglish/Bengali spelling like "ক্যাপশন জগত" -> "✨ ক্যাপশন জগৎ ✨🫴 Group 🥰"!)`,
-      `8. Group moderation/settings -> actionType="group_mod" with groupName (use "all" if owner says "সব গ্রুপ" / "অল গ্রুপ" / "all groups"!), groupAction ("kick"|"add"|"promote"|"demote"|"warn"|"resetwarn"|"mute_lock"|"unmute_unlock"|"antilink_on"|"antilink_off"|"antisticker_on"|"antisticker_off"|"antibad_on"|"antibad_off"|"groupai_on"|"groupai_off"|"tagall"|"hidetag"|"group_rule"|"group_summary"), targetMember, extraText.`,
-      `9. Schedule/cancel WhatsApp message -> actionType="schedule_wa" / "list_schedules" / "cancel_schedule".`,
-      `10. Chrome browser tasks, AI image generation, web search, URL lead extraction, email outreach, API check, undo/rollback, multi-step missions -> actionType="delegate_liquid_engine" with missionGoal.`,
-      `11. Output ONLY valid JSON with these fields:`,
-      `{"replyText":"...","actionType":"chat|update_settings|save_contact|scan_directory|realtime_search|client_bot|send_dm|send_group|group_mod|schedule_wa|list_schedules|cancel_schedule|contact_policy|clear_takeovers|run_self_heal|delegate_liquid_engine","missionGoal":"","needsConfirmation":false,"confirmQuestion":"","settingsPatch":{},"savePhone":"","saveName":"","startLongChat":false,"initialMessage":"","searchQuery":"","searchPhoneOrName":"","clientAction":"list","clientPhone":"","clientName":"","dmTarget":"","dmMessage":"","groupName":"","groupAction":"","targetMember":"","extraText":"","scheduleTarget":"","scheduleTimeText":"","scheduleMessage":"","cancelScheduleQuery":"","contactPolicyTarget":"","contactPolicyMode":"","contactPolicyNote":""}`,
+      `7. Send a ONE-OFF plain text message to a PRIVATE contact -> actionType="send_dm" with dmTarget + dmMessage. Send a ONE-OFF plain text message to a WHATSAPP GROUP -> actionType="send_group" with groupName (from KNOWN GROUPS) + dmMessage!`,
+      `8. START A CONVERSATIONAL KNOCK + GOAL-PURSUIT MISSION ("নিজে থেকে নক দিয়ে আগের কথা স্ক্যান করে কথা শুরু করো / প্রতিটা কথার ধরে ধরে উত্তর দাও / ডিল ক্লোজ করো / গার্লফ্রেন্ডের মন ভালো করো / কাউকে ইমপ্রেস করো / গ্রুপ থেকে পজিটিভ মেম্বারদের আমার চ্যানেলে জয়েন করাও"): -> actionType="start_chat_mission" with missionTarget (phone/contact name/group name), missionGoal (exact goal), missionScope ("auto"|"dm"|"group_funnel"), and optional missionChannelUrl!`,
+      `9. LIST / PAUSE / RESUME / COMPLETE / DELETE active conversational missions -> actionType="manage_chat_missions" with missionAction ("list"|"pause"|"resume"|"complete"|"delete") and missionIdOrTarget.`,
+      `10. Group moderation/settings -> actionType="group_mod" with groupName (use "all" if owner says "সব গ্রুপ" / "অল গ্রুপ" / "all groups"!), groupAction ("kick"|"add"|"promote"|"demote"|"warn"|"resetwarn"|"mute_lock"|"unmute_unlock"|"antilink_on"|"antilink_off"|"antisticker_on"|"antisticker_off"|"antibad_on"|"antibad_off"|"groupai_on"|"groupai_off"|"tagall"|"hidetag"|"group_rule"|"group_summary"), targetMember, extraText.`,
+      `11. Schedule/cancel WhatsApp message -> actionType="schedule_wa" / "list_schedules" / "cancel_schedule".`,
+      `12. Chrome browser tasks, AI image generation, web search, URL lead extraction, email outreach, API check, undo/rollback, multi-step missions -> actionType="delegate_liquid_engine" with missionGoal.`,
+      `13. Output ONLY valid JSON with these fields:`,
+      `{"replyText":"...","actionType":"chat|update_settings|save_contact|scan_directory|realtime_search|client_bot|send_dm|send_group|start_chat_mission|manage_chat_missions|group_mod|schedule_wa|list_schedules|cancel_schedule|contact_policy|clear_takeovers|run_self_heal|delegate_liquid_engine","missionGoal":"","missionTarget":"","missionScope":"auto","missionChannelUrl":"","missionAction":"list","missionIdOrTarget":"","needsConfirmation":false,"confirmQuestion":"","settingsPatch":{},"savePhone":"","saveName":"","startLongChat":false,"initialMessage":"","searchQuery":"","searchPhoneOrName":"","clientAction":"list","clientPhone":"","clientName":"","dmTarget":"","dmMessage":"","groupName":"","groupAction":"","targetMember":"","extraText":"","scheduleTarget":"","scheduleTimeText":"","scheduleMessage":"","cancelScheduleQuery":"","contactPolicyTarget":"","contactPolicyMode":"","contactPolicyNote":""}`,
     ].join('\n');
 
     const promptContent = [
       `CURRENT SETTINGS:`,
-      `botStatus=${ctx.botStatus}, autoreply=${cfg.autoreply}, aiBrain=${cfg.aiAssistantEnabled}, agentMode=${Boolean(cfg.agentModeEnabled)}, agentRequireApproval=${Boolean(cfg.agentRequireApproval)}, pendingApprovalsCount=${pendingApprovalsList.length}, replyDelayMs=${cfg.replyDelayMs || 0}, dmCooldownAuto=${Boolean(cfg.dmCooldownAuto)}, cooldownMs=${cfg.cooldownMs || 0}, groupCooldownAuto=${Boolean(cfg.groupCooldownAuto)}, groupCooldownMs=${cfg.groupCooldownMs || 6000}, dmReact=${cfg.dmReactionEnabled !== false}, groupReact=${cfg.groupReactionEnabled !== false}, storyReact=${cfg.storyAutoReactEnabled !== false}, storyReply=${cfg.storyAutoReplyEnabled !== false}, groupAi=${cfg.groupAiEnabled} (${cfg.groupAiMode || 'smart_blend'}), tone=${cfg.assistantTone}, dailyLimit=${ctx.dailyStats.limit}, todayCount=${ctx.dailyStats.count}, humanTyping=${cfg.humanTypingEnabled}, botGuard=${cfg.botGuardEnabled !== false}, antiLinkAllGroups=${antiLinkAll}, antiStickerAllGroups=${realtimeAntiStickerAll}, antiBadWordAllGroups=${realtimeAntiBadAll}, botStaticFallback=${cfg.botStaticFallbackEnabled !== false}, callAutoReply=${cfg.callAutoReplyEnabled !== false}, safeMode=${ctx.getHarnessSafeMode ? ctx.getHarnessSafeMode() : false}`,
+      `botStatus=${ctx.botStatus}, autoreply=${cfg.autoreply}, aiBrain=${cfg.aiAssistantEnabled}, agentMode=${Boolean(cfg.agentModeEnabled)}, agentRequireApproval=${Boolean(cfg.agentRequireApproval)}, pendingApprovalsCount=${pendingApprovalsList.length}, replyDelayMs=${cfg.replyDelayMs || 0}, microBurst=${cfg.microBurstReplyEnabled !== false}, dmCooldownAuto=${Boolean(cfg.dmCooldownAuto)}, cooldownMs=${cfg.cooldownMs || 0}, groupCooldownAuto=${Boolean(cfg.groupCooldownAuto)}, groupCooldownMs=${cfg.groupCooldownMs || 6000}, dmReact=${cfg.dmReactionEnabled !== false}, groupReact=${cfg.groupReactionEnabled !== false}, storyReact=${cfg.storyAutoReactEnabled !== false}, storyReply=${cfg.storyAutoReplyEnabled !== false}, groupAi=${cfg.groupAiEnabled} (${cfg.groupAiMode || 'smart_blend'}), tone=${cfg.assistantTone}, dailyLimit=${ctx.dailyStats.limit}, todayCount=${ctx.dailyStats.count}, humanTyping=${cfg.humanTypingEnabled}, botGuard=${cfg.botGuardEnabled !== false}, antiLinkAllGroups=${antiLinkAll}, antiStickerAllGroups=${realtimeAntiStickerAll}, antiBadWordAllGroups=${realtimeAntiBadAll}, botStaticFallback=${cfg.botStaticFallbackEnabled !== false}, callAutoReply=${cfg.callAutoReplyEnabled !== false}, safeMode=${ctx.getHarnessSafeMode ? ctx.getHarnessSafeMode() : false}`,
       `PENDING APPROVAL CARDS: ${pendingApprovalsLine}`,
+      `ACTIVE CHAT MISSIONS: ${activeMissionsLine}`,
       `CONNECTED CLIENT BOT NUMBERS: ${clientBotsLine}`,
       `KNOWN GROUPS: ${knownGroupsList}`,
       `KNOWN CONTACTS (Name + Phone + LID): ${knownContactsList}`,
@@ -1977,6 +2101,88 @@ export async function runZeroTokenSelfChatCopilot(
         return {
           replyText: `✅ *${targets.map((t) => t.name).join(', ')}*-এর জন্য পলিসি সেট করা হয়েছে: *${plan.contactPolicyMode}*।`,
           actionSummary: `AI Contact Policy (${plan.contactPolicyMode})`,
+          tokensUsed: aiRes.tokensUsed,
+          nextPendingDraft: null,
+        };
+      }
+
+      if (actionType === 'manage_chat_missions' && ctx.manageChatMissions) {
+        const mRes = await ctx.manageChatMissions({
+          action: plan.missionAction || 'list',
+          missionIdOrTarget: plan.missionIdOrTarget || plan.missionTarget || undefined,
+        });
+        return {
+          replyText: mRes.message,
+          actionSummary: `AI Managed Chat Missions (${plan.missionAction || 'list'})`,
+          tokensUsed: aiRes.tokensUsed,
+          nextPendingDraft: null,
+        };
+      }
+
+      if (actionType === 'start_chat_mission' && ctx.startChatMission) {
+        const targetRef = (plan.missionTarget || plan.dmTarget || plan.groupName || '').trim();
+        const goalText = (plan.missionGoal || rawText).trim();
+        const missionPayload = {
+          targetPhoneOrNameOrGroup: targetRef,
+          goal: goalText,
+          scope: plan.missionScope || 'auto',
+          channelUrl: plan.missionChannelUrl?.trim() || undefined,
+          autoDmWarmResponders: true,
+        };
+        const approvalGateHold = Boolean((cfg as { agentRequireApproval?: boolean }).agentRequireApproval);
+        if (plan.needsConfirmation || approvalGateHold) {
+          if (approvalGateHold && ctx.sendApprovalCard) {
+            const cardRes = await ctx.sendApprovalCard({
+              targetLabel: targetRef || 'Target Chat',
+              draftText: `Mission Goal: ${goalText.slice(0, 180)}`,
+              reason: 'Approval Gate ON: Conversational Knock & Goal-Pursuit Mission requires owner approval',
+              actionPayload: {
+                toolName: 'start_conversational_mission',
+                args: missionPayload,
+              },
+            });
+            if (cardRes.ok) {
+              return {
+                replyText: `🛡️ *মিশন শুরু করার আগে অ্যাপ্রুভাল কার্ড পাঠানো হয়েছে (${cardRes.approvalId || 'pending'})!*\n• টার্গেট: *${targetRef || 'অনির্দিষ্ট'}*\n• লক্ষ্য: _${goalText.slice(0, 140)}_\nঅনুমোদন করতে উপরের কার্ডে *✅ Approve* ট্যাপ করুন অথবা লিখুন *"হ্যাঁ দাও"*।`,
+                actionSummary: `Sent Approval Card for Mission (${cardRes.approvalId})`,
+                tokensUsed: aiRes.tokensUsed,
+                nextPendingDraft: {
+                  kind: 'confirm_action',
+                  targets: [],
+                  confirmAction: {
+                    actionType: 'start_chat_mission',
+                    payload: missionPayload,
+                    description: `Mission: ${targetRef}`,
+                  },
+                  expiresAt: Date.now() + 5 * 60_000,
+                },
+              };
+            }
+          }
+          const q =
+            plan.confirmQuestion ||
+            `⚠️ আপনি কি নিশ্চিতভাবে *${targetRef || 'এই চ্যাটে'}*-এ প্রি-স্ক্যান করে নক ও কনভার্সেশনাল মিশন শুরু করতে চান?\n• লক্ষ্য: _${goalText.slice(0, 140)}_\n• কনফার্ম করতে লিখুন *"হ্যাঁ দাও"*, বাতিল করতে *"বাতিল"*।`;
+          return {
+            replyText: q,
+            actionSummary: 'AI Requested Confirmation (start_chat_mission)',
+            tokensUsed: aiRes.tokensUsed,
+            nextPendingDraft: {
+              kind: 'confirm_action',
+              targets: [],
+              confirmAction: {
+                actionType: 'start_chat_mission',
+                payload: missionPayload,
+                description: `Mission: ${targetRef}`,
+              },
+              expiresAt: Date.now() + 5 * 60_000,
+            },
+          };
+        }
+
+        const startRes = await ctx.startChatMission(missionPayload);
+        return {
+          replyText: startRes.message,
+          actionSummary: `AI Started Chat Mission (${targetRef})`,
           tokensUsed: aiRes.tokensUsed,
           nextPendingDraft: null,
         };

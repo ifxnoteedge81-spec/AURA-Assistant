@@ -331,6 +331,33 @@ export const AGENT_TOOL_REGISTRY: Readonly<Record<string, AgentToolSpec>> = Obje
     description: 'Inspect Dynamic Liquid policies, router ranking, snapshots & audits',
     validateArgs: () => okValidation,
   },
+  start_conversational_mission: {
+    name: 'start_conversational_mission',
+    riskLevel: 'approval',
+    description:
+      'Scan prior chat history for a contact or group, send a contextual first-person English+Banglish opener knock, and run an ongoing goal-pursuit mission in short broken micro-burst sentences',
+    validateArgs: (args) =>
+      isNonEmptyStr(args.targetPhoneOrNameOrGroup) && isNonEmptyStr(args.goal)
+        ? okValidation
+        : { ok: false, error: 'targetPhoneOrNameOrGroup and goal strings are required' },
+  },
+  manage_conversational_missions: {
+    name: 'manage_conversational_missions',
+    riskLevel: 'write',
+    description: 'List, pause, resume, complete, or delete active conversational chat missions',
+    validateArgs: (args) => {
+      const act = String(args.action || 'list').trim().toLowerCase();
+      if (!new Set(['list', 'pause', 'resume', 'complete', 'delete']).has(act)) {
+        return { ok: false, error: `invalid mission action "${act}"` };
+      }
+      if (act !== 'list' && !isNonEmptyStr(args.missionIdOrTarget)) {
+        return { ok: false, error: 'missionIdOrTarget is required for pause/resume/complete/delete' };
+      }
+      return okValidation;
+    },
+    resolveRiskLevel: (args) =>
+      String(args.action || 'list').trim().toLowerCase() === 'list' ? 'read' : 'write',
+  },
 });
 
 export function getRegisteredTool(toolName: string): AgentToolSpec | null {

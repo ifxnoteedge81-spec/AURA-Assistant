@@ -202,6 +202,12 @@ async function ensureSchema(): Promise<boolean> {
           state_json JSONB NOT NULL,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+
+        CREATE TABLE IF NOT EXISTS aura_chat_missions (
+          owner_id TEXT PRIMARY KEY,
+          state_json JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
       `);
       hasConnectedOnce = true;
       lastPgError = null;
@@ -1140,6 +1146,41 @@ export async function pgLoadCognitiveState(
   try {
     const res = await pool.query<{ state_json: Record<string, unknown> }>(
       `SELECT state_json FROM aura_cognitive_memory WHERE owner_id = $1 LIMIT 1`,
+      [ownerId]
+    );
+    return res.rows[0]?.state_json || null;
+  } catch (err) {
+    lastPgError = (err as Error).message.slice(0, 160);
+    return null;
+  }
+}
+
+export async function pgSaveChatMissionsState(
+  ownerId: string,
+  stateJson: Record<string, unknown>
+): Promise<void> {
+  if (!(await ensureSchema()) || !pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO aura_chat_missions (owner_id, state_json, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (owner_id) DO UPDATE
+       SET state_json = EXCLUDED.state_json,
+           updated_at = NOW()`,
+      [ownerId, JSON.stringify(stateJson)]
+    );
+  } catch (err) {
+    lastPgError = (err as Error).message.slice(0, 160);
+  }
+}
+
+export async function pgLoadChatMissionsState(
+  ownerId: string
+): Promise<Record<string, unknown> | null> {
+  if (!(await ensureSchema()) || !pool) return null;
+  try {
+    const res = await pool.query<{ state_json: Record<string, unknown> }>(
+      `SELECT state_json FROM aura_chat_missions WHERE owner_id = $1 LIMIT 1`,
       [ownerId]
     );
     return res.rows[0]?.state_json || null;

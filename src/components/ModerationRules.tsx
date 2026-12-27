@@ -12,7 +12,9 @@ import {
   Image,
   MessageCircle,
   MessageSquareText,
+  Pause,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -35,6 +37,9 @@ import {
   BENGALI_AUTOREPLY_EXACT,
   type BotConfig,
   type BotStatusResponse,
+  type ChatMissionArchetype,
+  type ChatMissionRecord,
+  type ChatMissionStatus,
   type ContactPolicyEntry,
   type ContactPolicyMode,
   type DirectCommandLogItem,
@@ -145,6 +150,24 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
   const [newContactStartLongChat, setNewContactStartLongChat] = useState(true);
   const [isSavingContact, setIsSavingContact] = useState(false);
   const [contactActionNote, setContactActionNote] = useState<string | null>(null);
+
+  // Conversational AI Knock & Goal-Pursuit Missions State
+  const [chatMissions, setChatMissions] = useState<ChatMissionRecord[]>([]);
+  const [isLoadingMissions, setIsLoadingMissions] = useState(false);
+  const [missionPicker, setMissionPicker] = useState<string>('manual');
+  const [missionTargetInput, setMissionTargetInput] = useState('');
+  const [missionScope, setMissionScope] = useState<'auto' | 'dm' | 'group_funnel'>('auto');
+  const [missionArchetype, setMissionArchetype] = useState<ChatMissionArchetype>('custom_goal');
+  const [missionGoalInput, setMissionGoalInput] = useState('');
+  const [missionChannelUrl, setMissionChannelUrl] = useState('');
+  const [isLaunchingMission, setIsLaunchingMission] = useState(false);
+  const [missionLaunchBanner, setMissionLaunchBanner] = useState<{
+    ok: boolean;
+    message: string;
+    scannedTurns?: number;
+    knockBubbles?: string[];
+  } | null>(null);
+  const [expandedMissionWarmId, setExpandedMissionWarmId] = useState<string | null>(null);
 
   // Keep fresh refs so rapid clicks merge cleanly without stale closure rollbacks
   const groupAiMapRef = useRef<Record<string, boolean>>(config.groupAiGroups || {});
@@ -398,12 +421,142 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
     }
   }
 
+  async function loadChatMissions() {
+    setIsLoadingMissions(true);
+    try {
+      const res = await authFetch('/api/chat-missions');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.missions)) {
+          setChatMissions(data.missions);
+        }
+      }
+    } catch {
+      // ignore transient mission fetch errors
+    } finally {
+      setIsLoadingMissions(false);
+    }
+  }
+
+  async function handleStartChatMission(e: React.FormEvent) {
+    e.preventDefault();
+    const chosenTarget =
+      missionPicker !== 'manual' ? missionPicker : missionTargetInput.trim();
+    if (!chosenTarget) {
+      setRuleError('মিশন শুরু করার জন্য কন্টাক্ট/গ্রুপ সিলেক্ট করুন অথবা নাম/নাম্বার লিখুন।');
+      return;
+    }
+    if (!missionGoalInput.trim()) {
+      setRuleError('টার্গেটের সাথে কী উদ্দেশ্যে বা কোন টপিকে কথা চালাবে তা লিখুন।');
+      return;
+    }
+
+    setIsLaunchingMission(true);
+    setRuleError(null);
+    setMissionLaunchBanner(null);
+    try {
+      const res = await authFetch('/api/chat-missions/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetPhoneOrNameOrGroup: chosenTarget,
+          goal: missionGoalInput.trim(),
+          scope: missionScope,
+          archetype: missionArchetype,
+          channelUrl: missionChannelUrl.trim() || undefined,
+          microBurstEnabled: config.microBurstReplyEnabled !== false,
+          autoDmWarmResponders: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (Array.isArray(data.missions)) {
+        setChatMissions(data.missions);
+      }
+      if (!res.ok || !data.ok) {
+        const errMsg = data.message || data.error || 'মিশন চালু করা যায়নি।';
+        setRuleError(errMsg);
+        setMissionLaunchBanner({ ok: false, message: errMsg });
+        return;
+      }
+
+      const scannedTurns = data.mission?.historyScan?.scannedTurnsCount ?? 0;
+      const knockBubbles = Array.isArray(data.knockBubbles) ? data.knockBubbles : [];
+      const bannerMsg = data.message || `মিশন চালু হয়েছে (${data.mission?.targetName || chosenTarget})।`;
+      setMissionLaunchBanner({
+        ok: true,
+        message: bannerMsg,
+        scannedTurns,
+        knockBubbles,
+      });
+      flashSaved(`মিশন চালু: ${data.mission?.targetName || chosenTarget}`);
+      setMissionGoalInput('');
+      if (missionPicker === 'manual') {
+        setMissionTargetInput('');
+      }
+    } catch (err) {
+      const errMsg = (err as Error).message || 'মিশন চালু করতে সমস্যা হয়েছে।';
+      setRuleError(errMsg);
+      setMissionLaunchBanner({ ok: false, message: errMsg });
+    } finally {
+      setIsLaunchingMission(false);
+    }
+  }
+
+  async function handleUpdateMissionStatus(missionId: string, status: ChatMissionStatus) {
+    setBusyKey(`mission_status_${missionId}`);
+    setRuleError(null);
+    try {
+      const res = await authFetch(`/api/chat-missions/${encodeURIComponent(missionId)}/status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setRuleError(data.error || 'মিশন স্ট্যাটাস আপডেট করা যায়নি।');
+        return;
+      }
+      if (Array.isArray(data.missions)) {
+        setChatMissions(data.missions);
+      }
+      flashSaved(`মিশন স্ট্যাটাস আপডেট হয়েছে: ${status}`);
+    } catch (err) {
+      setRuleError((err as Error).message || 'Network error updating mission.');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleDeleteMission(missionId: string) {
+    setBusyKey(`mission_del_${missionId}`);
+    setRuleError(null);
+    try {
+      const res = await authFetch(`/api/chat-missions/${encodeURIComponent(missionId)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        setRuleError(data.error || 'মিশন ডিলিট করা যায়নি।');
+        return;
+      }
+      if (Array.isArray(data.missions)) {
+        setChatMissions(data.missions);
+      }
+      flashSaved('মিশন তালিকা থেকে মুছে ফেলা হয়েছে।');
+    } catch (err) {
+      setRuleError((err as Error).message || 'Network error deleting mission.');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
   useEffect(() => {
     void loadGroups();
     void loadMediaStories();
     void loadContacts();
     void loadDirectCommands();
     void loadSelfChatState();
+    void loadChatMissions();
   }, [botStatus]);
 
   useEffect(() => {
@@ -1876,6 +2029,424 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
                 });
               })()}
             </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Conversational AI Knock & Goal-Pursuit Missions */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="p-6 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
+              <Target className="w-4 h-4 text-emerald-600" />
+              Conversational AI Knock &amp; Goal-Pursuit Missions (পূর্বের কথা স্ক্যান + ১ম পারসন নক + ধারাবাহিক মিশন)
+            </h2>
+            <p className="mt-1 text-sm text-slate-600">
+              টার্গেট কন্টাক্ট বা গ্রুপের আগের কথাবার্তা অটো-স্ক্যান করে প্রথম নক পাঠাবে (আমি হিসেবে, English+Banglish ও ছোট ভাঙা বাবলে), রেসপন্স আসলে প্রতিটা কথা ধরে ধরে মিশন শেষ হওয়া পর্যন্ত চ্যাট চালাবে।
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={busyKey === 'micro_burst_toggle'}
+              onClick={() =>
+                void safeUpdate(
+                  { microBurstReplyEnabled: !(config.microBurstReplyEnabled !== false) },
+                  'micro_burst_toggle',
+                  config.microBurstReplyEnabled !== false
+                    ? 'Micro-Burst Split Bubbles বন্ধ হয়েছে।'
+                    : 'Micro-Burst Split Bubbles চালু হয়েছে!'
+                )
+              }
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer disabled:opacity-60 ${
+                config.microBurstReplyEnabled !== false
+                  ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              Micro-Burst Bubbles: {config.microBurstReplyEnabled !== false ? 'ON' : 'OFF'}
+            </button>
+            <button
+              type="button"
+              disabled={isLoadingMissions}
+              onClick={() => void loadChatMissions()}
+              className="p-2 border border-slate-200 rounded-lg text-slate-600 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+              title="Refresh Missions"
+            >
+              <RefreshCw className={`w-4 h-4 ${isLoadingMissions ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+
+        <div className="p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 bg-slate-50/40">
+          {/* Left: Launch Mission Form */}
+          <form
+            onSubmit={(e) => void handleStartChatMission(e)}
+            className="lg:col-span-5 space-y-3.5 bg-white border border-slate-200 rounded-xl p-4"
+          >
+            <div className="text-xs font-semibold text-slate-800 uppercase tracking-wide flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
+              Start New Pre-Scan Knock &amp; Mission
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                কন্টাক্ট বা গ্রুপ সিলেক্ট করুন
+              </label>
+              <select
+                value={missionPicker}
+                onChange={(e) => setMissionPicker(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
+              >
+                <option value="manual">+ কাস্টম নাম্বার, নাম বা গ্রুপের নাম লিখুন</option>
+                {knownContacts.length > 0 && (
+                  <optgroup label="WhatsApp Contacts">
+                    {knownContacts.map((c) => (
+                      <option key={`mc_${c.jid}`} value={c.phone || c.jid}>
+                        {c.name} {c.phone ? `(+${c.phone})` : ''}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {knownGroups.length > 0 && (
+                  <optgroup label="WhatsApp Groups">
+                    {knownGroups.map((g) => (
+                      <option key={`mg_${g.jid}`} value={g.jid}>
+                        [Group] {g.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </div>
+
+            {missionPicker === 'manual' && (
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                  টার্গেট নাম্বার, নাম বা গ্রুপ নাম *
+                </label>
+                <input
+                  type="text"
+                  value={missionTargetInput}
+                  onChange={(e) => setMissionTargetInput(e.target.value)}
+                  placeholder="যেমন: 01712345678, Mim, বা Marketing Group"
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700 mb-1">Scope</label>
+                <select
+                  value={missionScope}
+                  onChange={(e) => setMissionScope(e.target.value as 'auto' | 'dm' | 'group_funnel')}
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
+                >
+                  <option value="auto">Auto Detect (DM / Group)</option>
+                  <option value="dm">Private DM Knock</option>
+                  <option value="group_funnel">Group Warm-Lead Funnel</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700 mb-1">Mission Style Preset</label>
+                <select
+                  value={missionArchetype}
+                  onChange={(e) => setMissionArchetype(e.target.value as ChatMissionArchetype)}
+                  className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
+                >
+                  <option value="custom_goal">Custom Goal</option>
+                  <option value="business_deal">Business Deal Close</option>
+                  <option value="client_handling">Client Handling</option>
+                  <option value="girlfriend_care">Girlfriend Care / Rag Vangano</option>
+                  <option value="impress_romance">Impress &amp; Win Heart</option>
+                  <option value="channel_growth">Group Funnel → Channel Invite</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  {
+                    archetype: 'business_deal' as const,
+                    scope: 'dm' as const,
+                    label: 'Business Deal',
+                    goal: 'আগের কথা অনুযায়ী বিজনেস প্রজেক্ট ও প্রাইস নিয়ে কনভিন্স করে ডিল ফাইনাল করো',
+                  },
+                  {
+                    archetype: 'client_handling' as const,
+                    scope: 'dm' as const,
+                    label: 'Client Handling',
+                    goal: 'ক্লায়েন্টের সব প্রশ্ন ধৈর্য ধরে পরিষ্কারভাবে সমাধান করে অর্ডার কনফার্ম করো',
+                  },
+                  {
+                    archetype: 'girlfriend_care' as const,
+                    scope: 'dm' as const,
+                    label: 'Girlfriend Care',
+                    goal: 'মন খারাপ বা রাগ ভাঙিয়ে মিষ্টি কথায় আগের মতো স্বাভাবিক ও খুশি করে দাও',
+                  },
+                  {
+                    archetype: 'impress_romance' as const,
+                    scope: 'dm' as const,
+                    label: 'Impress & Win Heart',
+                    goal: 'নরম ও আকর্ষণীয়ভাবে কথা বলে মন জয় করো এবং ইমপ্রেস করো',
+                  },
+                  {
+                    archetype: 'channel_growth' as const,
+                    scope: 'group_funnel' as const,
+                    label: 'Group → Channel Funnel',
+                    goal: 'গ্রুপে নক করে যাদের পজিটিভ ও আগ্রহী মনে হবে তাদের ইনবক্সে আমার হোয়াটসঅ্যাপ চ্যানেলে জয়েন করার জন্য ইনভাইট দাও',
+                  },
+                ]
+              ).map((preset) => (
+                <button
+                  key={preset.archetype}
+                  type="button"
+                  onClick={() => {
+                    setMissionArchetype(preset.archetype);
+                    setMissionScope(preset.scope);
+                    setMissionGoalInput(preset.goal);
+                  }}
+                  className={`px-2 py-1 text-[11px] font-medium rounded-md border cursor-pointer transition-colors ${
+                    missionArchetype === preset.archetype
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                মিশন গোল / কী বিষয়ে নক করে কথা চালাবে *
+              </label>
+              <textarea
+                rows={3}
+                value={missionGoalInput}
+                onChange={(e) => setMissionGoalInput(e.target.value)}
+                placeholder="যেমন: ওর সাথে আগের কথার সূত্র ধরে নক দাও, আর রিপ্লাই দিলে আমার মতো ছোট ছোট বাক্যে কথা বলে প্রজেক্টের ব্যাপারে রাজি করাও।"
+                className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                Optional WhatsApp Channel Link (চ্যানেল ফানেলের জন্য)
+              </label>
+              <input
+                type="url"
+                value={missionChannelUrl}
+                onChange={(e) => setMissionChannelUrl(e.target.value)}
+                placeholder="https://whatsapp.com/channel/..."
+                className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={isLaunchingMission}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {isLaunchingMission ? 'হিস্টোরি স্ক্যান ও নক পাঠানো হচ্ছে...' : 'Scan History & Launch Mission'}
+            </button>
+
+            {missionLaunchBanner && (
+              <div
+                className={`p-3 rounded-lg border text-xs space-y-1.5 ${
+                  missionLaunchBanner.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                <div className="font-medium">{missionLaunchBanner.message}</div>
+                {typeof missionLaunchBanner.scannedTurns === 'number' && (
+                  <div className="text-[11px] opacity-85">
+                    Pre-scanned {missionLaunchBanner.scannedTurns} prior turn(s)
+                  </div>
+                )}
+                {missionLaunchBanner.knockBubbles && missionLaunchBanner.knockBubbles.length > 0 && (
+                  <div className="space-y-1 pt-1">
+                    {missionLaunchBanner.knockBubbles.map((b, i) => (
+                      <div key={i} className="px-2.5 py-1 bg-white/80 rounded border border-emerald-200/80 text-[11px]">
+                        Bubble {i + 1}: {b}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </form>
+
+          {/* Right: Active & Recent Missions Live Monitor */}
+          <div className="lg:col-span-7 space-y-3 bg-white border border-slate-200 rounded-xl p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-slate-800 uppercase tracking-wide">
+                Live Missions Monitor ({chatMissions.length})
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Active: {chatMissions.filter((m) => m.status === 'active').length}
+              </span>
+            </div>
+
+            {chatMissions.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-lg">
+                এখনো কোনো Conversational Mission চালু নেই। বাম পাশ থেকে টার্গেট ও গোল দিয়ে চালু করুন, অথবা WhatsApp Self-Chat-এ বলুন।
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-0.5">
+                {chatMissions.map((m) => {
+                  const warmList = Object.values(m.warmResponders || {});
+                  const isWarmExpanded = expandedMissionWarmId === m.id;
+                  const statusColor =
+                    m.status === 'active'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : m.status === 'paused'
+                        ? 'bg-amber-50 text-amber-700 border-amber-200'
+                        : m.status === 'completed'
+                          ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200';
+                  return (
+                    <div key={m.id} className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-1.5">
+                            <span>{m.targetName || m.targetJid}</span>
+                            <span className={`px-1.5 py-0.5 text-[10px] font-mono rounded border ${statusColor}`}>
+                              {m.status}
+                            </span>
+                            <span className="px-1.5 py-0.5 text-[10px] rounded bg-white border border-slate-200 text-slate-600">
+                              {m.scope === 'group_funnel' ? 'GROUP FUNNEL' : 'DM'} · {m.archetype}
+                            </span>
+                          </div>
+                          {m.targetPhone && (
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">+{m.targetPhone}</div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {m.status === 'active' ? (
+                            <button
+                              type="button"
+                              disabled={busyKey === `mission_status_${m.id}`}
+                              onClick={() => void handleUpdateMissionStatus(m.id, 'paused')}
+                              className="px-2 py-1 text-[11px] font-medium rounded border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Pause className="w-3 h-3" /> Pause
+                            </button>
+                          ) : m.status === 'paused' ? (
+                            <button
+                              type="button"
+                              disabled={busyKey === `mission_status_${m.id}`}
+                              onClick={() => void handleUpdateMissionStatus(m.id, 'active')}
+                              className="px-2 py-1 text-[11px] font-medium rounded border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Play className="w-3 h-3" /> Resume
+                            </button>
+                          ) : null}
+
+                          {(m.status === 'active' || m.status === 'paused') && (
+                            <button
+                              type="button"
+                              disabled={busyKey === `mission_status_${m.id}`}
+                              onClick={() => void handleUpdateMissionStatus(m.id, 'completed')}
+                              className="px-2 py-1 text-[11px] font-medium rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1 cursor-pointer"
+                              title="Mark Completed / Stop"
+                            >
+                              <Check className="w-3 h-3" /> Stop
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={busyKey === `mission_del_${m.id}`}
+                            onClick={() => void handleDeleteMission(m.id)}
+                            className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                            title="Delete Mission"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="text-slate-700 leading-relaxed">{m.goal}</div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                        <span className="px-2 py-0.5 rounded bg-white border border-slate-200 font-mono">
+                          Pre-scan: {m.historyScan?.scannedTurnsCount ?? 0} turns · Pronoun:{' '}
+                          {m.historyScan?.detectedPronoun || 'unknown'}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-white border border-slate-200 font-mono">
+                          Target replies: {m.targetRepliesCount} · Bot turns: {m.botTurnsCount}
+                        </span>
+                        {m.scope === 'group_funnel' && (
+                          <button
+                            type="button"
+                            onClick={() => setExpandedMissionWarmId(isWarmExpanded ? null : m.id)}
+                            className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 font-medium hover:bg-indigo-100 cursor-pointer"
+                          >
+                            Warm Responders: {warmList.length} {isWarmExpanded ? '▲' : '▼'}
+                          </button>
+                        )}
+                      </div>
+
+                      {m.historyScan?.lastTopicSummary && (
+                        <div className="text-[11px] text-slate-500 bg-white px-2.5 py-1.5 rounded border border-slate-200/80">
+                          <span className="font-semibold text-slate-700">Pre-Scan Topic:</span> {m.historyScan.lastTopicSummary}
+                        </div>
+                      )}
+
+                      {m.lastKnockText && (
+                        <div className="text-[11px] text-slate-600 bg-white px-2.5 py-1.5 rounded border border-slate-200/80 whitespace-pre-wrap">
+                          <span className="font-semibold text-slate-800">Initial Knock:</span> {m.lastKnockText}
+                        </div>
+                      )}
+
+                      {m.outcomeNote && (
+                        <div className="text-[11px] text-emerald-700 font-medium">{m.outcomeNote}</div>
+                      )}
+
+                      {isWarmExpanded && (
+                        <div className="mt-2 pt-2 border-t border-slate-200 space-y-1.5">
+                          {warmList.length === 0 ? (
+                            <div className="text-[11px] text-slate-400">এখনো কোনো গ্রুপ রেসপন্ডার রেকর্ড হয়নি।</div>
+                          ) : (
+                            warmList.map((wr) => (
+                              <div
+                                key={wr.senderJid}
+                                className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-white rounded border border-slate-200 text-[11px]"
+                              >
+                                <div className="min-w-0">
+                                  <span className="font-semibold text-slate-800">{wr.senderName}</span>{' '}
+                                  <span className="text-slate-500">
+                                    (Warmth {wr.warmthScore}/100 · {wr.replyCount} replies)
+                                  </span>
+                                  <div className="text-slate-500 truncate">{wr.lastMessage}</div>
+                                </div>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded font-mono text-[10px] shrink-0 ${
+                                    wr.dmFollowupStatus === 'sent'
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : wr.dmFollowupStatus === 'pending_approval'
+                                        ? 'bg-amber-50 text-amber-700'
+                                        : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  DM: {wr.dmFollowupStatus}
+                                </span>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       </section>

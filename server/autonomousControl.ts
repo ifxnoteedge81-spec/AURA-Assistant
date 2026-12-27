@@ -83,6 +83,7 @@ export interface ControlPatchInput {
   agentMaxSteps?: number;
   agentRequireApproval?: boolean;
   dailyBriefingEnabled?: boolean;
+  microBurstReplyEnabled?: boolean;
   preset?: 'max_speed' | 'balanced' | 'ultra_safe';
   confirmedOverride?: boolean;
 }
@@ -418,6 +419,17 @@ export function getFullControlSnapshot(
       recommendedState: 'on',
       recommendationNoteBn: 'Render সার্ভার ঘুম থেকে জাগিয়ে রাখতে ON রাখুন।',
     },
+    {
+      key: 'microBurstReplyEnabled',
+      labelBn: 'মাইক্রো-বার্স্ট ছোট ভাঙা বাবল রিপ্লাই',
+      labelEn: 'Micro-Burst Split Bubbles',
+      category: 'core',
+      enabled: cfg.microBurstReplyEnabled !== false,
+      valueDisplay: cfg.microBurstReplyEnabled !== false ? 'ON (2–4 short bubbles)' : 'OFF (Single block)',
+      latencyImpactSec: 0,
+      recommendedState: 'on',
+      recommendationNoteBn: 'ওনারের স্টাইলে ছোট ছোট বাক্যে পরপর ২–৪ বাবলে কথা বলার জন্য ON রাখুন।',
+    },
   ];
 
   const onList = items.filter((i) => i.enabled).map((i) => `${i.labelBn} (${i.valueDisplay})`);
@@ -736,6 +748,10 @@ export function buildPatchFromInput(
   if (typeof input.dailyBriefingEnabled === 'boolean') {
     patch.dailyBriefingEnabled = input.dailyBriefingEnabled;
     changedLabels.push(`Daily Briefing -> ${input.dailyBriefingEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.microBurstReplyEnabled === 'boolean') {
+    patch.microBurstReplyEnabled = input.microBurstReplyEnabled;
+    changedLabels.push(`Micro-Burst Split Bubbles -> ${input.microBurstReplyEnabled ? 'ON' : 'OFF'}`);
   }
 
   for (const textKey of [

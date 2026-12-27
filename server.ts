@@ -160,6 +160,8 @@ import {
   pgLoadRecentDecisionAudits,
   pgSaveCognitiveState,
   pgLoadCognitiveState,
+  pgSaveChatMissionsState,
+  pgLoadChatMissionsState,
 } from './server/postgresStore.ts';
 import {
   OWNER_EMAIL,
@@ -222,12 +224,25 @@ import {
   formatZeroTokenDailyBriefing,
   getDhakaBriefingSlot,
 } from './server/liquidControlEngine.ts';
+import {
+  ChatMissionEngine,
+  computeMicroBubblePauseMs,
+  splitIntoHumanMicroBubbles,
+  summarizeScannedHistory,
+  type ChatMissionArchetype,
+  type ChatMissionRecord,
+  type ChatMissionScope,
+  type ChatMissionStatus,
+  type MissionHistoryScanSummary,
+  type MissionLanguageStyle,
+} from './server/chatMissionEngine.ts';
 
 const harnessSuite = new HarnessSuite104();
 const realtimeHub = new WhatsappRealtimeHub();
 const adaptiveEngine = new AdaptiveAlgorithmEngine('./bot-learning-brain.json');
 const cognitiveEngine = new CognitiveMemoryEngine('./bot-cognitive-memory.json');
 const chatScannerAnchors = new ChatScannerAnchorStore();
+const chatMissionEngine = new ChatMissionEngine({ persistPath: './bot-chat-missions.json' });
 
 const PORT = Number(process.env.PORT || (process.env.SPACE_ID || process.env.SPACE_HOST ? 7860 : 3000));
 const PREFIX = '.';
@@ -328,6 +343,7 @@ interface BotConfig {
   agentMaxSteps?: number;
   agentRequireApproval?: boolean;
   dailyBriefingEnabled?: boolean;
+  microBurstReplyEnabled?: boolean;
   configUpdatedAt: string;
 }
 
@@ -582,6 +598,7 @@ function defaultConfig(): BotConfig {
     agentMaxSteps: 5,
     agentRequireApproval: false,
     dailyBriefingEnabled: true,
+    microBurstReplyEnabled: true,
     configUpdatedAt: '',
   };
 }
@@ -902,6 +919,10 @@ function normalizeConfig(raw: Partial<BotConfig>): BotConfig {
       typeof raw.dailyBriefingEnabled === 'boolean'
         ? raw.dailyBriefingEnabled
         : base.dailyBriefingEnabled !== false,
+    microBurstReplyEnabled:
+      typeof raw.microBurstReplyEnabled === 'boolean'
+        ? raw.microBurstReplyEnabled
+        : base.microBurstReplyEnabled !== false,
     fastReplyMode: typeof raw.fastReplyMode === 'boolean' ? raw.fastReplyMode : base.fastReplyMode,
     telegramInlineInstantMode:
       typeof raw.telegramInlineInstantMode === 'boolean'
@@ -3451,6 +3472,20 @@ async function executeZeroTokenSelfChatTurn(params: {
     },
     scanDirectoryNow: async () => runRealtimeDirectoryScan(currentSocket, 'self_chat'),
     saveAndStartContact: async (saveParams) => saveUnsavedContactAndStartChat(saveParams),
+    chatMissionsSummary: chatMissionEngine.listMissions().slice(0, 20).map((m) => ({
+      id: m.id,
+      scope: m.scope,
+      archetype: m.archetype,
+      targetName: m.targetName,
+      targetPhone: m.targetPhone,
+      status: m.status,
+      goal: m.goal,
+      targetRepliesCount: m.targetRepliesCount,
+      botTurnsCount: m.botTurnsCount,
+      warmLeadsCount: Object.values(m.warmResponders || {}).filter((w) => w.isWarmLead).length,
+    })),
+    startChatMission: async (mParams) => launchConversationalChatMission(mParams),
+    manageChatMissions: async (mParams) => manageConversationalMissionsAction(mParams),
     getPendingApprovals: () => harnessSuite.getApprovals(),
     resolveApproval: async (id: string, approve: boolean) => {
       const outcome = await resolveApprovalDecision(id, approve, 'self_chat');
@@ -4230,6 +4265,538 @@ async function executeAndReportWhatsAppApprovalCardDecision(
   );
 }
 
+async function sendMicroBurstMessage(
+  sock: WASocket,
+  jid: string,
+  fullText: string,
+  options?: {
+    quoted?: WAMessage;
+    mentions?: string[];
+    bypassHarnessApproval?: boolean;
+    microBurst?: boolean;
+    maxBubbles?: number;
+  }
+): Promise<{
+  sentCount: number;
+  sentMessages: Array<WAMessage | undefined>;
+  bubblesUsed: string[];
+}> {
+  const bubbles = splitIntoHumanMicroBubbles(fullText, {
+    enabled: options?.microBurst ?? botConfig.microBurstReplyEnabled !== false,
+    maxBubbles: options?.maxBubbles ?? 4,
+  });
+  if (bubbles.length === 0) {
+    return { sentCount: 0, sentMessages: [], bubblesUsed: [] };
+  }
+
+  const sentMessages: Array<WAMessage | undefined> = [];
+  for (let i = 0; i < bubbles.length; i++) {
+    const bubble = bubbles[i];
+    if (!bubble) continue;
+    if (isShuttingDown || currentSocket !== sock) break;
+    if (Date.now() < (ownerTakeoverUntil.get(jid) || 0)) break;
+
+    if (i > 0) {
+      if (botConfig.humanTypingEnabled) {
+        void sock.sendPresenceUpdate('composing', jid).catch(() => {});
+      }
+      await sleep(computeMicroBubblePauseMs(bubble));
+      if (isShuttingDown || currentSocket !== sock) break;
+      if (Date.now() < (ownerTakeoverUntil.get(jid) || 0)) break;
+    }
+
+    const sent = await sendTrackedMessage(
+      sock,
+      jid,
+      {
+        text: bubble,
+        ...(i === 0 && options?.mentions && options.mentions.length > 0 ? { mentions: options.mentions } : {}),
+      },
+      {
+        ...(i === 0 && options?.quoted ? { quoted: options.quoted } : {}),
+        ...(options?.bypassHarnessApproval ? { bypassHarnessApproval: true } : {}),
+      }
+    );
+    if (!sent) {
+      break;
+    }
+    sentMessages.push(sent);
+  }
+  return {
+    sentCount: sentMessages.length,
+    sentMessages,
+    bubblesUsed: bubbles,
+  };
+}
+
+function normalizeFuzzyNameForMission(input: string): string {
+  return String(input || '')
+    .toLowerCase()
+    .replace(/[\uFE00-\uFE0F\u200D]/g, '')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
+    .replace(/ৎ/g, 'ত')
+    .replace(/ড়/g, 'র')
+    .replace(/ঢ়/g, 'র')
+    .replace(/য়/g, 'য')
+    .replace(/ঁ/g, '')
+    .replace(/ং/g, 'ঙ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function findGroupByFuzzyQueryForMission(query: string): { jid: string; name: string } | null {
+  const qLower = (query || '').trim().toLowerCase();
+  const qFuzzy = normalizeFuzzyNameForMission(query);
+  const groups = collectAllKnownGroupSummaries();
+  if (!qLower || groups.length === 0) return null;
+
+  const byJid = groups.find((g) => g.jid.toLowerCase() === qLower || qLower.includes(g.jid.toLowerCase()));
+  if (byJid) return byJid;
+
+  const sorted = [...groups].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
+  const exact =
+    sorted.find((g) => g.name && g.name.toLowerCase() === qLower) ||
+    sorted.find((g) => g.name && g.name.length >= 2 && (qLower.includes(g.name.toLowerCase()) || g.name.toLowerCase().includes(qLower)));
+  if (exact) return exact;
+
+  for (const g of sorted) {
+    const gf = normalizeFuzzyNameForMission(g.name);
+    if (gf.length >= 2 && (qFuzzy.includes(gf) || gf.includes(qFuzzy))) return g;
+  }
+
+  const qTokens = qFuzzy.split(/\s+/).filter((w) => w.length >= 2);
+  let best: { jid: string; name: string } | null = null;
+  let bestScore = 0;
+  for (const g of sorted) {
+    const gTokens = normalizeFuzzyNameForMission(g.name).split(/\s+/).filter((w) => w.length >= 2);
+    if (gTokens.length === 0 || qTokens.length === 0) continue;
+    let hits = 0;
+    for (const gt of gTokens) {
+      if (qTokens.some((qt) => qt === gt || (qt.length >= 3 && gt.includes(qt)) || (gt.length >= 3 && qt.includes(gt)))) {
+        hits += 1;
+      }
+    }
+    const score = hits / Math.max(1, gTokens.length);
+    if (hits >= 1 && score >= 0.5 && score > bestScore) {
+      bestScore = score;
+      best = g;
+    }
+  }
+  return best;
+}
+
+async function deepScanChatHistoryForMission(
+  targetJid: string,
+  displayName: string
+): Promise<{
+  summary: MissionHistoryScanSummary;
+  memory: ChatMemoryRecord | null;
+  mergedTurns: ChatTurn[];
+}> {
+  const chatId = sanitizeId(targetJid);
+  let memory = await ensureChatMemoryHydrated(chatId, targetJid, displayName);
+  const sources = new Set<string>();
+
+  if (currentSocket && botStatus === 'connected') {
+    const anchor = chatScannerAnchors.getAnchor(targetJid);
+    const beforeCount = getArchiveCount(targetJid);
+    if (anchor && beforeCount < 8) {
+      const cd = chatScannerAnchors.checkAndMarkPullCooldown(targetJid, 12_000);
+      if (cd.allowed) {
+        try {
+          const sockAny = currentSocket as unknown as {
+            fetchMessageHistory?: (
+              count: number,
+              oldestMsgKey: { remoteJid: string; fromMe: boolean; id: string; participant?: string },
+              oldestMsgTimestamp: number
+            ) => Promise<unknown>;
+          };
+          if (typeof sockAny.fetchMessageHistory === 'function') {
+            await sockAny.fetchMessageHistory(
+              35,
+              {
+                remoteJid: anchor.remoteJid,
+                fromMe: anchor.fromMe,
+                id: anchor.id,
+                ...(anchor.participant ? { participant: anchor.participant } : {}),
+              },
+              anchor.timestampMs
+            );
+            await sleep(1400);
+            if (getArchiveCount(targetJid) > beforeCount) {
+              sources.add('WhatsAppLivePull');
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+  }
+
+  const collected: ChatTurn[] = [];
+  if (memory?.turns?.length) {
+    sources.add('RAM');
+    collected.push(...memory.turns);
+  }
+  const arch = getArchiveTurns(targetJid);
+  if (arch.length > 0) {
+    sources.add('LocalArchive');
+    collected.push(...arch);
+  }
+  if (isPostgresConfigured()) {
+    const pgRec = await withTimeout(pgLoadSingleContact(chatId), 650, 'Mission PG Pre-Scan').catch(() => null);
+    if (pgRec && Array.isArray((pgRec as { turns?: ChatTurn[] }).turns) && (pgRec as { turns: ChatTurn[] }).turns.length > 0) {
+      sources.add('Postgres');
+      collected.push(...(pgRec as { turns: ChatTurn[] }).turns);
+    }
+  }
+  const fsTurns = await adminLoadSubCollection<ChatTurn>('chat_memories', chatId, 'turns', 30).catch(() => []);
+  if (fsTurns.length > 0) {
+    sources.add('Firebase');
+    collected.push(...fsTurns);
+  }
+
+  const seen = new Set<string>();
+  const mergedTurns: ChatTurn[] = [];
+  for (const t of collected) {
+    if (!t?.text) continue;
+    const key = `${t.role}|${t.text.trim().slice(0, 80)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    mergedTurns.push(t);
+  }
+  mergedTurns.sort((a, b) => Date.parse(a.timestamp || '') - Date.parse(b.timestamp || ''));
+
+  const card = adaptiveEngine.getContactCard(targetJid);
+  const mappedPronoun: 'tui' | 'tumi' | 'apni' | 'unknown' =
+    card?.preferredPronoun === 'tui' || card?.preferredPronoun === 'tumi' || card?.preferredPronoun === 'apni'
+      ? card.preferredPronoun
+      : 'unknown';
+  const summary = summarizeScannedHistory({
+    turns: mergedTurns,
+    sources: Array.from(sources),
+    contactName: displayName,
+    detectedPronoun: mappedPronoun,
+  });
+
+  if (mergedTurns.length > 0 && (!memory || mergedTurns.length > (memory.turns?.length || 0))) {
+    memory = {
+      chatId,
+      contactJid: targetJid,
+      contactName: displayName,
+      detectedDistrict: memory?.detectedDistrict || 'Standard',
+      lastSummary: memory?.lastSummary || summary.lastTopicSummary,
+      turns: mergedTurns.slice(-20),
+      updatedAt: mergedTurns[mergedTurns.length - 1]?.timestamp || new Date().toISOString(),
+    };
+    chatMemories[chatId] = memory;
+  }
+
+  return { summary, memory, mergedTurns };
+}
+
+async function launchConversationalChatMission(params: {
+  targetPhoneOrNameOrGroup: string;
+  goal: string;
+  scope?: 'auto' | 'dm' | 'group_funnel';
+  channelUrl?: string;
+  archetype?: ChatMissionArchetype;
+  languageStyle?: MissionLanguageStyle;
+  microBurstEnabled?: boolean;
+  autoDmWarmResponders?: boolean;
+}): Promise<{
+  ok: boolean;
+  missionId?: string;
+  mission?: ChatMissionRecord;
+  knockBubbles?: string[];
+  message: string;
+  knockPreview?: string;
+  scannedTurns?: number;
+}> {
+  const targetQuery = String(params.targetPhoneOrNameOrGroup || '').trim();
+  const goal = String(params.goal || '').trim();
+  if (!targetQuery || !goal) {
+    return { ok: false, message: '⚠️ মিশন শুরু করতে প্রাপকের নাম/নাম্বার/গ্রুপ এবং স্পষ্ট উদ্দেশ্য (goal) দিন।' };
+  }
+
+  const directoryContacts = collectDirectoryContacts();
+  let resolvedScope: ChatMissionScope = params.scope === 'group_funnel' ? 'group_funnel' : 'dm';
+  let resolvedJid = '';
+  let resolvedPhone = '';
+  let resolvedName = '';
+
+  const matchedGroup = params.scope !== 'dm' ? findGroupByFuzzyQueryForMission(targetQuery) : null;
+  if (params.scope === 'group_funnel' || (params.scope !== 'dm' && matchedGroup)) {
+    if (!matchedGroup) {
+      return { ok: false, message: `⚠️ "${targetQuery}" নামে কোনো পরিচিত WhatsApp গ্রুপ পাওয়া যায়নি। আগে *স্ক্যান করো* দিয়ে গ্রুপ সিঙ্ক করুন।` };
+    }
+    resolvedScope = 'group_funnel';
+    resolvedJid = matchedGroup.jid;
+    resolvedName = matchedGroup.name;
+  } else {
+    resolvedScope = 'dm';
+    const cleanDigits = normalizePhoneForWa(targetQuery);
+    if (targetQuery.includes('@') && !targetQuery.endsWith('@g.us')) {
+      resolvedJid = targetQuery.split(':')[0];
+      resolvedPhone = extractPhoneDigitsOnly(resolvedJid);
+    } else if (cleanDigits.length >= 8) {
+      resolvedPhone = cleanDigits;
+      resolvedJid = `${cleanDigits}@s.whatsapp.net`;
+      const existingDir = directoryContacts.find(
+        (c) => normalizePhoneForWa(c.phone || c.jid).slice(-10) === cleanDigits.slice(-10)
+      );
+      if (existingDir) {
+        resolvedJid = existingDir.jid || resolvedJid;
+        resolvedName = existingDir.name;
+      } else {
+        const saved = await saveUnsavedContactAndStartChat({
+          phoneOrQuery: cleanDigits,
+          startLongChat: true,
+          note: `Mission: ${goal.slice(0, 120)}`,
+        });
+        if (saved.ok && saved.jid) {
+          resolvedJid = saved.jid;
+          resolvedPhone = saved.phone || cleanDigits;
+          resolvedName = saved.name;
+        }
+      }
+    } else {
+      const qLower = targetQuery.toLowerCase();
+      const hit =
+        directoryContacts.find((c) => c.name.toLowerCase() === qLower) ||
+        directoryContacts.find(
+          (c) => c.name.length >= 2 && (c.name.toLowerCase().includes(qLower) || qLower.includes(c.name.toLowerCase()))
+        );
+      if (hit) {
+        resolvedJid = hit.jid || (hit.phone ? `${normalizePhoneForWa(hit.phone)}@s.whatsapp.net` : '');
+        resolvedPhone = normalizePhoneForWa(hit.phone || hit.jid);
+        resolvedName = hit.name;
+      }
+    }
+    if (!resolvedName) {
+      resolvedName = resolvedPhone ? `+${resolvedPhone}` : targetQuery;
+    }
+  }
+
+  if (!resolvedJid) {
+    return {
+      ok: false,
+      message: `⚠️ "${targetQuery}" নামে কোনো কন্টাক্ট বা গ্রুপ পাওয়া যায়নি। পুরো ফোন নাম্বার বা সঠিক গ্রুপের নাম দিন।`,
+    };
+  }
+
+  // 1. Pre-Knock Deep History Scan across RAM, Disk Archive, Postgres, Firebase & WhatsApp Phone
+  const preScan = await deepScanChatHistoryForMission(resolvedJid, resolvedName);
+
+  // 2. Resolve Channel URL if explicitly provided, embedded in goal, or stored in Realtime Hub
+  const urlInGoal = goal.match(/https?:\/\/(?:www\.)?(?:whatsapp\.com\/channel\/|chat\.whatsapp\.com\/)[^\s]+/i)?.[0] || '';
+  const channelFallback = realtimeHub.getChannels(5)[0]?.name || '';
+  const resolvedChannelUrl = (params.channelUrl || urlInGoal || '').trim();
+
+  // 3. Create Active Mission Record
+  const mission = chatMissionEngine.createOrReplaceMission({
+    scope: resolvedScope,
+    targetJid: resolvedJid,
+    targetPhone: resolvedPhone,
+    targetName: resolvedName,
+    goal,
+    channelUrl: resolvedChannelUrl,
+    languageStyle: params.languageStyle || 'english_banglish_mix',
+    microBurstEnabled: params.microBurstEnabled ?? botConfig.microBurstReplyEnabled !== false,
+    autoDmWarmResponders: params.autoDmWarmResponders !== false,
+    historyScan: preScan.summary,
+  });
+
+  // Sync long_engage for DM missions so cooldowns/context stay lively
+  if (resolvedScope === 'dm') {
+    const nextPolicies = normalizeContactPolicies([
+      ...(botConfig.contactPolicies || []).filter(
+        (p) =>
+          p.jid !== resolvedJid &&
+          (!resolvedPhone || normalizePhoneForWa(p.phone || p.jid).slice(-10) !== resolvedPhone.slice(-10))
+      ),
+      {
+        id: sanitizeId(`cpol_msn_${mission.id}`),
+        name: resolvedName,
+        phone: resolvedPhone,
+        jid: resolvedJid,
+        mode: 'long_engage' as ContactPolicyMode,
+        note: `Mission (${mission.archetype}): ${goal.slice(0, 140)}`,
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    botConfig = normalizeConfig({ ...botConfig, contactPolicies: nextPolicies, configUpdatedAt: new Date().toISOString() });
+    persistConfig(true);
+  }
+
+  // 4. Craft Context-Aware 1st-Person Opening Knock in English + Banglish Mix
+  const knockDirective = chatMissionEngine.buildMissionSystemDirective(mission, {
+    isOpeningKnock: true,
+    channelSummaryHint: channelFallback,
+  });
+  const craftedKnock = await generateDirectCommandText({
+    keyPool: botConfig.aiAssistantEnabled ? geminiPool : null,
+    groqReader: botConfig.aiAssistantEnabled ? groqReader : null,
+    openRouterReader: botConfig.aiAssistantEnabled ? openRouterReader : null,
+    huggingFaceReader: botConfig.aiAssistantEnabled ? huggingFaceReader : null,
+    onKeyRotate: (rot) => tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason),
+    settings: botConfig,
+    actionType: resolvedScope === 'group_funnel' ? 'group_mention' : 'dm_knock',
+    targetName: resolvedName,
+    groupName: resolvedScope === 'group_funnel' ? resolvedName : undefined,
+    instruction: goal,
+    memory: preScan.memory,
+    useAiCraft: true,
+    missionDirective: knockDirective,
+    isFirstKnockEnglishBanglish: true,
+  });
+
+  if (
+    craftedKnock.tokenUsage &&
+    (craftedKnock.providerUsed === 'gemini' ||
+      craftedKnock.providerUsed === 'groq' ||
+      craftedKnock.providerUsed === 'openrouter' ||
+      craftedKnock.providerUsed === 'huggingface')
+  ) {
+    tokenTelemetry.recordUsage({
+      provider: craftedKnock.providerUsed,
+      model: craftedKnock.tokenUsage.model,
+      keySlot: craftedKnock.keySlotUsed,
+      category: resolvedScope === 'group_funnel' ? 'group' : 'dm',
+      promptTokens: craftedKnock.tokenUsage.promptTokens,
+      completionTokens: craftedKnock.tokenUsage.completionTokens,
+      totalTokens: craftedKnock.tokenUsage.totalTokens,
+    });
+  }
+
+  // 5. Deliver Opening Knock via Micro-Burst Short Broken Bubbles
+  let deliveredCount = 0;
+  let bubblesSent: string[] = [];
+  if (currentSocket && botStatus === 'connected') {
+    if (botConfig.humanTypingEnabled) {
+      void currentSocket.sendPresenceUpdate('composing', resolvedJid).catch(() => {});
+      await sleep(550);
+    }
+    try {
+      const burst = await sendMicroBurstMessage(currentSocket, resolvedJid, craftedKnock.messageText, {
+        bypassHarnessApproval: true,
+        microBurst: mission.microBurstEnabled,
+        maxBubbles: 4,
+      });
+      deliveredCount = burst.sentCount;
+      bubblesSent = burst.bubblesUsed;
+      if (deliveredCount > 0) {
+        dailyReplyCount += deliveredCount;
+      }
+    } finally {
+      if (botConfig.humanTypingEnabled) {
+        void currentSocket.sendPresenceUpdate('paused', resolvedJid).catch(() => {});
+      }
+    }
+  } else {
+    bubblesSent = splitIntoHumanMicroBubbles(craftedKnock.messageText, {
+      enabled: mission.microBurstEnabled,
+      maxBubbles: 4,
+    });
+  }
+
+  chatMissionEngine.recordKnockSent(mission.id, craftedKnock.messageText);
+  await recordZeroTokenMediaExchange({
+    chatJid: resolvedJid,
+    displayName: resolvedName,
+    isGroup: resolvedScope === 'group_funnel',
+    senderNameInGroup: resolvedScope === 'group_funnel' ? botConfig.ownerName || 'Owner' : undefined,
+    incomingSummary: `[Mission Knock · ${mission.archetype}]: ${goal.slice(0, 120)}`,
+    replyText: craftedKnock.messageText,
+  });
+
+  pushLog(
+    'autoreply',
+    `Mission · ${resolvedName}`,
+    `Started ${mission.archetype} (${mission.id}) · Scanned ${preScan.summary.scannedTurnsCount} turns · Knocked in ${bubblesSent.length} bubble(s) (${deliveredCount > 0 ? 'Live' : 'Queued'})`,
+    deliveredCount > 0 ? 'success' : 'info'
+  );
+
+  const previewLines = bubblesSent.map((b, i) => `   ${i + 1}. "${b}"`).join('\n');
+  return {
+    ok: true,
+    missionId: mission.id,
+    mission,
+    knockBubbles: bubblesSent,
+    knockPreview: craftedKnock.messageText,
+    scannedTurns: preScan.summary.scannedTurnsCount,
+    message: [
+      `🎯 *কনভার্সেশনাল মিশন চালু হয়েছে! (${mission.id})*`,
+      `• টার্গেট: *${resolvedName}* (${resolvedScope === 'group_funnel' ? 'Group Funnel' : 'Private DM'} · \`${mission.archetype}\`)`,
+      `• প্রি-নক ইতিহাস স্ক্যান: *${preScan.summary.scannedTurnsCount}টি মেসেজ* (সম্বোধন: *${preScan.summary.detectedPronoun}*${preScan.summary.scannedSources.length ? ` · ${preScan.summary.scannedSources.join('+')}` : ''})`,
+      `• পাঠানো নক (${deliveredCount > 0 ? `${deliveredCount}টি লাইভ বাবল` : 'ড্রাফট — WhatsApp অফলাইন'}):\n${previewLines}`,
+      `• চলমান মোড: ওপাশ থেকে রিপ্লাই আসা মাত্রই আমি হুবহু আপনার মতো (English+Banglish/Bangla মিক্সে) *প্রতিটা কথা ধরে ধরে* মিশনটি এগিয়ে নেব। থামাতে লিখুন: *"মিশন পজ: ${resolvedName}"*`,
+    ].join('\n'),
+  };
+}
+
+async function manageConversationalMissionsAction(params: {
+  action: 'list' | 'pause' | 'resume' | 'complete' | 'delete';
+  missionIdOrTarget?: string;
+}): Promise<{ ok: boolean; message: string }> {
+  const all = chatMissionEngine.listMissions();
+  if (params.action === 'list') {
+    if (all.length === 0) {
+      return {
+        ok: true,
+        message: 'ℹ️ এখনো কোনো কনভার্সেশনাল নক মিশন চালু করা হয়নি। শুরু করতে বলুন: *"017... কে নক দিয়ে ডিল/গল্প মিশন শুরু করো"*।',
+      };
+    }
+    return {
+      ok: true,
+      message:
+        `🎯 *কনভার্সেশনাল মিশনসমূহ (${all.length}টি):*\n` +
+        all
+          .slice(0, 12)
+          .map((m, i) => {
+            const warmCount = Object.values(m.warmResponders || {}).filter((w) => w.isWarmLead).length;
+            return `${i + 1}. *${m.targetName}* (\`${m.id}\`) — *${m.status.toUpperCase()}*\n   ◦ ধরন: ${m.archetype} | স্ক্যান: ${m.historyScan?.scannedTurnsCount || 0} msg | উত্তর: ${m.targetRepliesCount}/${m.botTurnsCount}${warmCount ? ` | ওয়ার্ম লিড: ${warmCount}` : ''}\n   ◦ লক্ষ্য: _${m.goal.slice(0, 80)}_`;
+          })
+          .join('\n'),
+    };
+  }
+
+  const needle = (params.missionIdOrTarget || '').trim();
+  if (!needle) {
+    return { ok: false, message: '⚠️ কোন মিশনটি আপডেট করবেন তার নাম, নাম্বার বা ID লিখুন।' };
+  }
+
+  if (params.action === 'delete') {
+    const match =
+      chatMissionEngine.getMission(needle) ||
+      all.find(
+        (m) =>
+          m.targetName.toLowerCase().includes(needle.toLowerCase()) ||
+          (needle.replace(/\D/g, '').length >= 7 && m.targetPhone.endsWith(needle.replace(/\D/g, '').slice(-10)))
+      );
+    if (!match || !chatMissionEngine.deleteMission(match.id)) {
+      return { ok: false, message: `⚠️ "${needle}" নামে কোনো মিশন পাওয়া যায়নি।` };
+    }
+    return { ok: true, message: `🗑️ মিশন *${match.targetName}* (\`${match.id}\`) ডিলিট করা হয়েছে।` };
+  }
+
+  const nextStatus: ChatMissionStatus =
+    params.action === 'pause' ? 'paused' : params.action === 'resume' ? 'active' : 'completed';
+  const updated = chatMissionEngine.updateMissionStatus(
+    needle,
+    nextStatus,
+    `Updated by owner (${params.action})`
+  );
+  if (!updated) {
+    return { ok: false, message: `⚠️ "${needle}" নামে কোনো মিশন পাওয়া যায়নি।` };
+  }
+  return {
+    ok: true,
+    message: `✅ মিশন *${updated.targetName}* (\`${updated.id}\`) → *${updated.status.toUpperCase()}* করা হয়েছে।`,
+  };
+}
+
 async function ensureChatMemoryHydrated(
   chatId: string,
   contactJid: string,
@@ -4593,6 +5160,8 @@ async function runExecutiveAssistantTurn(params: {
   incomingText: string;
   contactPolicy?: { mode: ContactPolicyMode; note?: string };
   conversationDepthGuidance?: string;
+  missionDirective?: string;
+  isMissionFirstPerson?: boolean;
 }): Promise<{
   replyText: string;
   detectedDistrict: string;
@@ -4668,6 +5237,8 @@ async function runExecutiveAssistantTurn(params: {
       learnedStyleBlock: styleCtx.promptBlock,
       cognitiveRecallBlock,
       conversationDepthGuidance: params.conversationDepthGuidance,
+      missionDirective: params.missionDirective,
+      isMissionFirstPerson: params.isMissionFirstPerson,
     });
     replyText = result.replyText;
     detectedDistrict = result.detectedDistrict;
@@ -4713,6 +5284,8 @@ async function runExecutiveAssistantTurn(params: {
       contactPolicy: params.contactPolicy,
       learnedStyleBlock: styleCtx.promptBlock,
       cognitiveRecallBlock,
+      missionDirective: params.missionDirective,
+      isMissionFirstPerson: params.isMissionFirstPerson,
     });
     replyText = fallbackResult.replyText;
     providerUsed = fallbackResult.providerUsed || 'offline_emotion';
@@ -4863,6 +5436,7 @@ async function runGroupCloneTurn(params: {
   canTextReply: boolean;
   observeOnly?: boolean;
   conversationDepthGuidance?: string;
+  missionDirective?: string;
 }): Promise<GroupCloneResult> {
   const chatId = sanitizeId(params.groupJid);
   const memory = await ensureChatMemoryHydrated(chatId, params.groupJid, params.groupName);
@@ -4967,6 +5541,7 @@ async function runGroupCloneTurn(params: {
       learnedStyleBlock: groupStyleCtx.promptBlock,
       conversationDepthGuidance: params.conversationDepthGuidance,
       participantRosterHint,
+      missionDirective: params.missionDirective,
     });
   } catch (err) {
     pushLog('autoreply', params.groupName, `Group clone fallback: ${(err as Error).message}`, 'error');
@@ -4987,6 +5562,7 @@ async function runGroupCloneTurn(params: {
       isDirectlyAddressed: params.isDirectlyAddressed,
       canTextReply: params.canTextReply,
       dictionaryEntries: relevantDictionary,
+      missionDirective: params.missionDirective,
     });
   }
 
@@ -6371,7 +6947,18 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       unwrappedMsg?.reactionMessage
   );
 
-  if (isGroup && !msg.key.fromMe && botConfig.groupAiEnabled && !isGroupAiEnabledForGroup(remoteJid)) {
+  const activeGroupMission =
+    isGroup && !msg.key.fromMe
+      ? chatMissionEngine.findActiveMissionForChat({ jids: [remoteJid], scope: 'group_funnel' })
+      : null;
+
+  if (
+    isGroup &&
+    !msg.key.fromMe &&
+    botConfig.groupAiEnabled &&
+    !isGroupAiEnabledForGroup(remoteJid) &&
+    !activeGroupMission
+  ) {
     if (text || (hasNonTextMedia && botConfig.mediaIntelligenceEnabled)) {
       pushThrottledGroupDiag(
         `grp_not_enabled:${remoteJid}`,
@@ -6383,7 +6970,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
     }
   }
 
-  if (isGroup && isGroupAiEnabledForGroup(remoteJid)) {
+  if (isGroup && (isGroupAiEnabledForGroup(remoteJid) || Boolean(activeGroupMission))) {
     if (msg.key.fromMe) return;
     if (!text && (!hasNonTextMedia || !botConfig.mediaIntelligenceEnabled)) return;
 
@@ -6428,7 +7015,11 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
     const isDirectlyAddressed = isDirectlyAddressedInGroup(msg, sock, text, botConfig.ownerName);
 
     enqueuePrivateReply(remoteJid, async () => {
-      if (!isGroupAiEnabledForGroup(remoteJid) || currentSocket !== sock) {
+      const liveGroupMission = chatMissionEngine.findActiveMissionForChat({
+        jids: [remoteJid],
+        scope: 'group_funnel',
+      });
+      if ((!isGroupAiEnabledForGroup(remoteJid) && !liveGroupMission) || currentSocket !== sock) {
         return;
       }
 
@@ -6530,30 +7121,50 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         return;
       }
 
-      // Separate cooldown buckets so targeted member missions NEVER starve or block normal members
+      // Separate cooldown buckets so targeted member missions & active group missions NEVER starve
       const { matchedTarget } = findMatchingGroupTarget(
         botConfig.groupDirectives?.[remoteJid],
         resolvedSenderPnJid || senderJid,
         resolvedSenderPnJid || senderAlt,
         senderName
       );
-      const cooldownBucketKey = matchedTarget ? `grp_tgt:${remoteJid}:${matchedTarget.id}` : remoteJid;
+      const grpMissionEval = liveGroupMission
+        ? chatMissionEngine.recordTargetTurnAndEvaluate(liveGroupMission.id, {
+            senderJid: resolvedSenderPnJid || senderJid,
+            senderPhone: resolvedSenderPhone,
+            senderName,
+            messageText: effectiveIncomingText,
+          })
+        : null;
+      const groupMissionDirective = liveGroupMission
+        ? chatMissionEngine.buildMissionSystemDirective(liveGroupMission, {
+            isOpeningKnock: false,
+            isWarmGroupMember: grpMissionEval?.responderState,
+            channelSummaryHint: realtimeHub.getChannels(5)[0]?.name || '',
+          })
+        : undefined;
+      const cooldownBucketKey = matchedTarget
+        ? `grp_tgt:${remoteJid}:${matchedTarget.id}`
+        : liveGroupMission
+          ? `grp_msn:${remoteJid}:${extractDigits(resolvedSenderPhone || senderJid) || 'any'}`
+          : remoteJid;
       const grpPacing = computeSmartConversationPacing({
         isGroup: true,
         incomingText: effectiveIncomingText,
-        isDirectlyAddressed,
-        isLongEngage: Boolean(matchedTarget),
+        isDirectlyAddressed: isDirectlyAddressed || Boolean(liveGroupMission),
+        isLongEngage: Boolean(matchedTarget || liveGroupMission),
         recentBotRepliesInWindow: adaptiveEngine.getRecentRepliesInWindowCount(remoteJid),
       });
       const storedDynamicGrpCooldown = autoChatDynamicCooldownMs.get(cooldownBucketKey)?.ms;
       const baseAutoGrpCooldown = storedDynamicGrpCooldown ?? grpPacing.recommendedCooldownMs;
-      const cooldownWindowMs = matchedTarget
-        ? Math.min(botConfig.groupCooldownMs ?? 6000, 3000)
-        : botConfig.groupCooldownAuto
-          ? isDirectlyAddressed
-            ? Math.min(baseAutoGrpCooldown, 3500)
-            : baseAutoGrpCooldown
-          : (botConfig.groupCooldownMs ?? 6000);
+      const cooldownWindowMs =
+        matchedTarget || liveGroupMission
+          ? Math.min(botConfig.groupCooldownMs ?? 6000, 2200)
+          : botConfig.groupCooldownAuto
+            ? isDirectlyAddressed
+              ? Math.min(baseAutoGrpCooldown, 3500)
+              : baseAutoGrpCooldown
+            : (botConfig.groupCooldownMs ?? 6000);
       const lastGroupSent = autoReplyCooldowns.get(cooldownBucketKey) || 0;
       const canTextReply = Date.now() - lastGroupSent >= cooldownWindowMs;
 
@@ -6707,9 +7318,10 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         senderJid: resolvedSenderPnJid || senderJid,
         senderAlt: resolvedSenderPnJid || senderAlt,
         incomingText: effectiveIncomingText,
-        isDirectlyAddressed,
+        isDirectlyAddressed: isDirectlyAddressed || Boolean(liveGroupMission),
         canTextReply,
         conversationDepthGuidance: grpPacing.promptGuidance,
+        missionDirective: groupMissionDirective,
       });
 
       if (Date.now() < (ownerTakeoverUntil.get(remoteJid) || 0)) {
@@ -6801,22 +7413,85 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
             });
           }
           adaptiveEngine.recordReplyPaceTimestamp(remoteJid);
-          const quoteOrMention = decision.shouldQuote && mediaInsight?.kind !== 'reaction' ? { quoted: msg } : undefined;
-          await sendTrackedMessage(
-            sock,
-            remoteJid,
-            {
-              text: decision.replyText,
-              ...(decision.mentionTarget && senderJid ? { mentions: [senderJid] } : {}),
-            },
-            quoteOrMention
-          );
-          dailyReplyCount += 1;
+          const quoteOrMention = decision.shouldQuote && mediaInsight?.kind !== 'reaction' ? msg : undefined;
+          const burstRes = await sendMicroBurstMessage(sock, remoteJid, decision.replyText, {
+            quoted: quoteOrMention,
+            mentions: decision.mentionTarget && senderJid ? [senderJid] : undefined,
+            bypassHarnessApproval: Boolean(liveGroupMission),
+            microBurst: liveGroupMission?.microBurstEnabled ?? botConfig.microBurstReplyEnabled !== false,
+            maxBubbles: 3,
+          });
+          dailyReplyCount += Math.max(1, burstRes.sentCount);
+          if (liveGroupMission) {
+            chatMissionEngine.recordBotMissionReply(liveGroupMission.id, decision.replyText);
+          }
+
+          // Group Warm-Lead Funnel -> DM Invite to Owner's Channel / Goal
+          if (
+            liveGroupMission &&
+            grpMissionEval?.newlyWarmLead &&
+            liveGroupMission.autoDmWarmResponders &&
+            resolvedSenderPhone
+          ) {
+            const leadDmJid = `${resolvedSenderPhone}@s.whatsapp.net`;
+            const channelHint =
+              liveGroupMission.channelUrl || realtimeHub.getChannels(5)[0]?.name || 'আমাদের চ্যানেল';
+            const dmInviteGoal = `In "${groupName}", ${senderName} reacted very warmly ("${effectiveIncomingText.slice(0, 80)}"). Send a 1st-person friendly English+Banglish DM greeting referencing the group chat and inviting them casually to check out ${channelHint}. Goal: ${liveGroupMission.goal}`;
+            const leadOpener = await generateDirectCommandText({
+              keyPool: botConfig.aiAssistantEnabled ? geminiPool : null,
+              groqReader: botConfig.aiAssistantEnabled ? groqReader : null,
+              openRouterReader: botConfig.aiAssistantEnabled ? openRouterReader : null,
+              huggingFaceReader: botConfig.aiAssistantEnabled ? huggingFaceReader : null,
+              settings: botConfig,
+              actionType: 'dm_knock',
+              targetName: senderName,
+              instruction: dmInviteGoal,
+              useAiCraft: true,
+              missionDirective: groupMissionDirective,
+              isFirstKnockEnglishBanglish: true,
+            });
+            if (botConfig.agentRequireApproval) {
+              chatMissionEngine.markGroupResponderDmStatus(liveGroupMission.id, resolvedSenderPhone, 'pending_approval');
+              const apr = harnessSuite.enqueueApproval(
+                leadDmJid,
+                `${senderName} (Warm Lead · ${groupName})`,
+                leadOpener.messageText,
+                `Group Funnel (${liveGroupMission.id}): Warm responder (${grpMissionEval.responderState?.warmthScore}/100) ready for channel invite DM`,
+                {
+                  toolName: 'send_whatsapp_message',
+                  args: { targetPhonesOrNames: [leadDmJid], messageText: leadOpener.messageText },
+                }
+              );
+              void dispatchWhatsAppApprovalCard(apr);
+            } else {
+              const dmRes = await sendMicroBurstMessage(sock, leadDmJid, leadOpener.messageText, {
+                bypassHarnessApproval: true,
+                microBurst: liveGroupMission.microBurstEnabled,
+                maxBubbles: 3,
+              });
+              chatMissionEngine.markGroupResponderDmStatus(
+                liveGroupMission.id,
+                resolvedSenderPhone,
+                dmRes.sentCount > 0 ? 'sent' : 'none'
+              );
+              if (dmRes.sentCount > 0) {
+                dailyReplyCount += dmRes.sentCount;
+                await recordZeroTokenMediaExchange({
+                  chatJid: leadDmJid,
+                  displayName: senderName,
+                  isGroup: false,
+                  incomingSummary: `[Group Funnel Warm Lead from ${groupName}]: ${effectiveIncomingText.slice(0, 80)}`,
+                  replyText: leadOpener.messageText,
+                });
+              }
+            }
+          }
+
           const elapsedMs = Date.now() - startedAt;
           pushLog(
             'autoreply',
             `${groupName} · ${senderName}${decision.matchedTargetName ? ` [Target: ${decision.matchedTargetName}]` : ''}`,
-            `Group Clone (${decision.action}${decision.reactionEmoji ? ` ${decision.reactionEmoji}` : ''} · ${decision.providerUsed || 'gemini'} · ${elapsedMs}ms)`,
+            `Group Clone (${decision.action}${decision.reactionEmoji ? ` ${decision.reactionEmoji}` : ''} · ${decision.providerUsed || 'gemini'} · ${elapsedMs}ms${burstRes.sentCount > 1 ? ` · ${burstRes.sentCount} bubbles` : ''})`,
             'success'
           );
         } finally {
@@ -6850,13 +7525,12 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
     return;
   }
 
-  // 3B. Automated Private Inbox Assistant (Private DMs Only)
-  if (botConfig.autoreply) {
-    const isPrivateChat =
-      !isGroup &&
-      !remoteJid.endsWith('@g.us') &&
-      (remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid'));
-    if (!isPrivateChat || msg.key.fromMe) return;
+  // 3B. Automated Private Inbox Assistant & Active Conversational Knock Missions (Private DMs Only)
+  const isPrivateChat =
+    !isGroup &&
+    !remoteJid.endsWith('@g.us') &&
+    (remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid'));
+  if (isPrivateChat && !msg.key.fromMe) {
     if (!text && (!hasNonTextMedia || !botConfig.mediaIntelligenceEnabled)) return;
 
     const dmAlt = ((msg.key as { remoteJidAlt?: string }).remoteJidAlt || '').split(':')[0];
@@ -6865,6 +7539,13 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       extractPhoneDigitsOnly(isPhoneJid(remoteJid) ? remoteJid : isPhoneJid(dmAlt) ? dmAlt : '') ||
       (dmLid ? await resolveLidToPnDigits(sock, dmLid) : '');
     const canonicalDmJid = dmPhoneDigits ? `${dmPhoneDigits}@s.whatsapp.net` : remoteJid.split(':')[0];
+
+    const activeDmMission = chatMissionEngine.findActiveMissionForChat({
+      jids: [canonicalDmJid, remoteJid, dmAlt, dmLid],
+      phone: dmPhoneDigits || extractPhoneDigitsOnly(remoteJid),
+      scope: 'dm',
+    });
+    if (!botConfig.autoreply && !activeDmMission) return;
 
     const botDigits = extractDigits(sock.user?.id);
     const botLidDigits = extractDigits((sock.user as { lid?: string } | undefined)?.lid);
@@ -6948,8 +7629,9 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
     });
     const storedDynamicDmCooldown = autoChatDynamicCooldownMs.get(canonicalDmJid)?.ms;
     const baseAutoDmCooldown = storedDynamicDmCooldown ?? preDmPacing.recommendedCooldownMs;
-    const effectiveCooldown =
-      dmContactPolicy?.mode === 'long_engage'
+    const effectiveCooldown = activeDmMission
+      ? Math.min(botConfig.dmCooldownAuto ? baseAutoDmCooldown : botConfig.cooldownMs, 1500)
+      : dmContactPolicy?.mode === 'long_engage'
         ? Math.min(botConfig.dmCooldownAuto ? baseAutoDmCooldown : botConfig.cooldownMs, 2000)
         : botConfig.dmCooldownAuto
           ? preDmPacing.mode === 'short_snappy'
@@ -6968,7 +7650,12 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       activeContactName: string,
       burstCount = 1
     ) => {
-      if (!botConfig.autoreply || currentSocket !== sock) return;
+      const currentMission = chatMissionEngine.findActiveMissionForChat({
+        jids: [canonicalDmJid, remoteJid, dmAlt, dmLid],
+        phone: dmPhoneDigits || extractPhoneDigitsOnly(remoteJid),
+        scope: 'dm',
+      });
+      if ((!botConfig.autoreply && !currentMission) || currentSocket !== sock) return;
       const inFlightKey = `dm:${canonicalDmJid}`;
       if (!adaptiveEngine.acquireInFlightLock(inFlightKey, 30_000)) return;
       try {
@@ -7212,6 +7899,40 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           return;
         }
 
+        let dmMissionDirective: string | undefined;
+        let isMissionFirstPerson = false;
+        if (currentMission) {
+          const evalRes = chatMissionEngine.recordTargetTurnAndEvaluate(currentMission.id, {
+            senderJid: canonicalDmJid,
+            senderPhone: dmPhoneDigits,
+            senderName: activeContactName,
+            messageText: effectiveIncomingText,
+          });
+          if (evalRes.shouldStop) {
+            const selfJid = getOwnerSelfChatJid(sock);
+            if (selfJid) {
+              const noteTxt = `🛑 *মিশন স্বয়ংক্রিয়ভাবে থামানো হয়েছে (${currentMission.id})*\n• প্রাপক: *${activeContactName}*\n• কারণ: প্রাপক কথা বন্ধ করতে বলেছেন ("${effectiveIncomingText.slice(0, 80)}")।`;
+              recentSelfBotTextCache.set(`${selfJid}|${noteTxt.slice(0, 80)}`, Date.now() + 20_000);
+              void sendTrackedMessage(sock, selfJid, { text: noteTxt }, { bypassHarnessApproval: true }).catch(() => {});
+            }
+            recordPassiveIncomingTurn(canonicalDmJid, activeContactName, effectiveIncomingText, false);
+            return;
+          }
+          if (evalRes.goalCompleted) {
+            const selfJid = getOwnerSelfChatJid(sock);
+            if (selfJid) {
+              const noteTxt = `🎉 *মিশনের লক্ষ্য অর্জিত হয়েছে! (${currentMission.id})*\n• প্রাপক: *${activeContactName}*\n• ধরন: ${currentMission.archetype}\n• সর্বশেষ উত্তর: "${effectiveIncomingText.slice(0, 100)}"`;
+              recentSelfBotTextCache.set(`${selfJid}|${noteTxt.slice(0, 80)}`, Date.now() + 20_000);
+              void sendTrackedMessage(sock, selfJid, { text: noteTxt }, { bypassHarnessApproval: true }).catch(() => {});
+            }
+          }
+          isMissionFirstPerson = true;
+          dmMissionDirective = chatMissionEngine.buildMissionSystemDirective(currentMission, {
+            isOpeningKnock: false,
+            channelSummaryHint: realtimeHub.getChannels(5)[0]?.name || '',
+          });
+        }
+
         const startedAt = Date.now();
         const {
           replyText,
@@ -7226,6 +7947,8 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           incomingText: effectiveIncomingText,
           contactPolicy: dmContactPolicy ? { mode: dmContactPolicy.mode, note: dmContactPolicy.note } : undefined,
           conversationDepthGuidance: dmPacing.promptGuidance,
+          missionDirective: dmMissionDirective,
+          isMissionFirstPerson,
         });
 
         if (Date.now() < Math.max(ownerTakeoverUntil.get(canonicalDmJid) || 0, ownerTakeoverUntil.get(remoteJid) || 0)) {
@@ -7354,13 +8077,13 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         const stillOk = await waitReplyDelayIfConfigured(sock, remoteJid, adaptiveDmDelay);
         if (!stillOk) return;
 
-        const shouldQuote = (burstCount > 1 || Math.random() < 0.45) && mediaInsight?.kind !== 'reaction';
-        await sendTrackedMessage(
-          sock,
-          remoteJid,
-          { text: finalReplyText },
-          shouldQuote ? { quoted: activeMsg } : undefined
-        );
+        const shouldQuote = (burstCount > 1 || Math.random() < 0.35) && mediaInsight?.kind !== 'reaction';
+        const burstRes = await sendMicroBurstMessage(sock, remoteJid, finalReplyText, {
+          quoted: shouldQuote ? activeMsg : undefined,
+          bypassHarnessApproval: Boolean(currentMission),
+          microBurst: currentMission?.microBurstEnabled ?? botConfig.microBurstReplyEnabled !== false,
+          maxBubbles: 4,
+        });
 
         if (botConfig.dmCooldownAuto) {
           autoChatDynamicCooldownMs.set(canonicalDmJid, {
@@ -7370,9 +8093,12 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
         }
         adaptiveEngine.recordReplyPaceTimestamp(canonicalDmJid);
         adaptiveEngine.recordBotReplyForDiffWatch(canonicalDmJid, activeContactName, finalReplyText);
+        if (currentMission) {
+          chatMissionEngine.recordBotMissionReply(currentMission.id, finalReplyText);
+        }
 
         const elapsedMs = Date.now() - startedAt;
-        dailyReplyCount += 1;
+        dailyReplyCount += Math.max(1, burstRes.sentCount);
         adaptiveEngine.recordDecisionAudit({
           channel: 'dm',
           chatJid: canonicalDmJid,
@@ -9129,6 +9855,24 @@ async function bootstrap() {
       adaptiveEngine.tryAcquireIdempotencyKey(scope, key, ttlMs),
     releaseActionLock: (scope, key) => adaptiveEngine.releaseIdempotencyKey(scope, key),
     getAlgoStatus: () => adaptiveEngine.getStatusSnapshot() as unknown as Record<string, unknown>,
+    startConversationalMission: async (mParams) => {
+      const res = await launchConversationalChatMission(mParams);
+      return {
+        ok: res.ok,
+        missionId: res.missionId,
+        summaryText: res.message,
+        scannedTurnsCount: res.scannedTurns,
+        bubblesSent: res.knockBubbles?.length ?? 0,
+      };
+    },
+    manageConversationalMissions: async (mParams) => {
+      const res = await manageConversationalMissionsAction(mParams);
+      return {
+        ok: res.ok,
+        summaryText: res.message,
+        missionsCount: chatMissionEngine.listMissions().length,
+      };
+    },
     resetSafeDefaults: async () => {
       const defaults = defaultConfig();
       const snapshotId = liquidControlEngine.captureSnapshot(
@@ -9694,6 +10438,76 @@ async function bootstrap() {
     }
     const resolved = cognitiveEngine.resolveEpisode(episodeId);
     res.json({ ok: true, resolved });
+  });
+
+  // Conversational Knock & Goal-Pursuit Missions API (Owner Only)
+  app.get('/api/chat-missions', requireOwnerAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      microBurstReplyEnabled: botConfig.microBurstReplyEnabled !== false,
+      missions: chatMissionEngine.listMissions(),
+    });
+  });
+
+  app.post('/api/chat-missions/start', requireOwnerAuth, async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        targetPhoneOrNameOrGroup?: string;
+        goal?: string;
+        scope?: 'auto' | 'dm' | 'group_funnel';
+        channelUrl?: string;
+        archetype?: ChatMissionArchetype;
+        languageStyle?: MissionLanguageStyle;
+        microBurstEnabled?: boolean;
+        autoDmWarmResponders?: boolean;
+      };
+      const result = await launchConversationalChatMission({
+        targetPhoneOrNameOrGroup: String(body.targetPhoneOrNameOrGroup || ''),
+        goal: String(body.goal || ''),
+        scope: body.scope || 'auto',
+        channelUrl: body.channelUrl ? String(body.channelUrl) : undefined,
+        archetype: body.archetype,
+        languageStyle: body.languageStyle,
+        microBurstEnabled: body.microBurstEnabled,
+        autoDmWarmResponders: body.autoDmWarmResponders,
+      });
+      res.status(result.ok ? 200 : 400).json({
+        ...result,
+        missions: chatMissionEngine.listMissions(),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message || 'Could not start mission.' });
+    }
+  });
+
+  app.post('/api/chat-missions/:id/status', requireOwnerAuth, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const rawStatus = String(req.body?.status || '').trim();
+    if (!['active', 'paused', 'completed', 'stopped_by_target'].includes(rawStatus)) {
+      res.status(400).json({ ok: false, error: 'Invalid mission status.' });
+      return;
+    }
+    const updated = chatMissionEngine.updateMissionStatus(
+      id,
+      rawStatus as ChatMissionStatus,
+      req.body?.note ? String(req.body.note).slice(0, 200) : 'Updated from Dashboard'
+    );
+    if (!updated) {
+      res.status(404).json({ ok: false, error: 'Mission not found.' });
+      return;
+    }
+    res.json({ ok: true, mission: updated, missions: chatMissionEngine.listMissions() });
+  });
+
+  app.delete('/api/chat-missions/:id', requireOwnerAuth, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const deleted = chatMissionEngine.deleteMission(id);
+    if (!deleted) {
+      res.status(404).json({ ok: false, error: 'Mission not found.' });
+      return;
+    }
+    res.json({ ok: true, missions: chatMissionEngine.listMissions() });
   });
 
   const telegramBotController = new TelegramBotController({
@@ -12002,16 +12816,15 @@ async function bootstrap() {
           await new Promise((r) => setTimeout(r, 700));
         }
         try {
-          const sent = await sendTrackedMessage(
-            currentSocket,
-            resolvedJid,
-            { text: crafted.messageText },
-            { bypassHarnessApproval: true }
-          );
-          if (sent) {
+          const burst = await sendMicroBurstMessage(currentSocket, resolvedJid, crafted.messageText, {
+            bypassHarnessApproval: true,
+            microBurst: botConfig.microBurstReplyEnabled !== false,
+            maxBubbles: 4,
+          });
+          if (burst.sentCount > 0) {
             deliveredLive = true;
-            dailyReplyCount += 1;
-            deliveryNote = `${resolvedName}-এর ইনবক্সে সফলভাবে নক করা হয়েছে!`;
+            dailyReplyCount += burst.sentCount;
+            deliveryNote = `${resolvedName}-এর ইনবক্সে সফলভাবে নক করা হয়েছে${burst.sentCount > 1 ? ` (${burst.sentCount}টি ছোট বাবল)` : ''}!`;
           } else {
             deliveryNote = `${resolvedName}-এর ইনবক্সে মেসেজ পাঠানো যায়নি।`;
           }
@@ -13165,6 +13978,18 @@ async function bootstrap() {
         .catch(() => {});
     }
 
+    // Connect Conversational Missions Engine to PostgreSQL (optional) & hydrate saved missions
+    chatMissionEngine.setExternalPersistHook((snap) => {
+      void pgSaveChatMissionsState(activeCloudOwnerId, snap as unknown as Record<string, unknown>);
+    });
+    if (isPostgresConfigured()) {
+      void pgLoadChatMissionsState(activeCloudOwnerId)
+        .then((ext) => {
+          if (ext) chatMissionEngine.hydrateFromExternalState(ext);
+        })
+        .catch(() => {});
+    }
+
     // Hydrate Liquid Control Undo snapshots & audit history from Firestore (non-blocking)
     void liquidControlEngine.hydrateFromCloud(true).catch(() => {});
 
@@ -13257,6 +14082,7 @@ async function bootstrap() {
     harnessSuite.persistNow();
     realtimeHub.persistNow();
     chatScannerAnchors.persistNow();
+    chatMissionEngine.persistNow();
     liquidControlEngine.persistNow();
     adaptiveEngine.stop();
     cognitiveEngine.stop();

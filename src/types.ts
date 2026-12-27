@@ -163,6 +163,7 @@ export interface BotConfig {
   botModerationReplyEnabled?: boolean;
   botStaticFallbackEnabled?: boolean;
   callAutoReplyEnabled?: boolean;
+  microBurstReplyEnabled?: boolean;
   configUpdatedAt?: string;
 }
 
@@ -1204,4 +1205,73 @@ export interface GlobalScanSearchHit {
   dhakaTime: string;
   mediaKind: ScannedMediaKind;
 }
+
+export type ChatMissionArchetype =
+  | 'business_deal'
+  | 'client_handling'
+  | 'channel_growth'
+  | 'girlfriend_care'
+  | 'impress_romance'
+  | 'custom_goal';
+
+export type ChatMissionScope = 'dm' | 'group_funnel';
+
+export type ChatMissionStatus =
+  | 'active'
+  | 'paused'
+  | 'completed'
+  | 'stopped_by_target';
+
+export type MissionLanguageStyle =
+  | 'english_banglish_mix'
+  | 'banglish_bangla_mix'
+  | 'adaptive_mirror';
+
+export interface GroupResponderState {
+  senderJid: string;
+  senderPhone: string;
+  senderName: string;
+  replyCount: number;
+  warmthScore: number;
+  isWarmLead: boolean;
+  lastMessage: string;
+  lastRepliedAt: string;
+  dmFollowupStatus: 'none' | 'pending_approval' | 'sent' | 'converted' | 'declined';
+}
+
+export interface MissionHistoryScanSummary {
+  scannedTurnsCount: number;
+  scannedSources: string[];
+  lastTopicSummary: string;
+  detectedPronoun: 'tui' | 'tumi' | 'apni' | 'unknown';
+  ownerSampleLines: string[];
+  scannedAt: string;
+}
+
+export interface ChatMissionRecord {
+  id: string;
+  scope: ChatMissionScope;
+  archetype: ChatMissionArchetype;
+  targetJid: string;
+  targetPhone: string;
+  targetName: string;
+  goal: string;
+  channelUrl: string;
+  languageStyle: MissionLanguageStyle;
+  microBurstEnabled: boolean;
+  autoDmWarmResponders: boolean;
+  status: ChatMissionStatus;
+  knockSentCount: number;
+  targetRepliesCount: number;
+  botTurnsCount: number;
+  lastKnockText: string;
+  lastTargetMessage: string;
+  lastBotReplyText: string;
+  outcomeNote: string;
+  historyScan: MissionHistoryScanSummary | null;
+  warmResponders: Record<string, GroupResponderState>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 

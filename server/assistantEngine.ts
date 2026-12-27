@@ -124,6 +124,7 @@ export interface AssistantConfigFields {
   agentMaxSteps?: number;
   agentRequireApproval?: boolean;
   dailyBriefingEnabled?: boolean;
+  microBurstReplyEnabled?: boolean;
   configUpdatedAt?: string;
 }
 
@@ -762,8 +763,9 @@ function pickSmartOfflineEmotionalReply(params: {
   previousAssistantReplies: string[];
   timeLapse: TimeLapseContext;
   contactPolicy?: { mode: ContactPolicyMode; note?: string };
+  isMissionFirstPerson?: boolean;
 }): string {
-  const { incomingText, tone, baseMessage, previousAssistantReplies, timeLapse, contactPolicy } = params;
+  const { incomingText, tone, baseMessage, previousAssistantReplies, timeLapse, contactPolicy, isMissionFirstPerson } = params;
   const prevSet = new Set(previousAssistantReplies.map(normalizeForComparison));
   const lower = incomingText.toLowerCase();
 
@@ -773,6 +775,17 @@ function pickSmartOfflineEmotionalReply(params: {
     }
     return null;
   };
+
+  if (isMissionFirstPerson) {
+    const firstPersonPool = [
+      'Accha suno\nTomar kotha ta valo laglo\nEktu details bolo toh?',
+      'Hey listen\nAmi kintu seriously boltesi\nKi vabso bolo?',
+      'Hmm bujhlam\nLike ekta kotha boli\nTumi ki ekhon free aso?',
+      'Haha tbh\nAmi ja korsi like a joke chilo\nRag korso naki?',
+    ];
+    const picked = pickUnused(firstPersonPool);
+    if (picked) return picked;
+  }
 
   if (contactPolicy?.mode === 'long_engage') {
     const engageNote = contactPolicy.note ? ` (${contactPolicy.note})` : '';
@@ -895,6 +908,8 @@ export async function generateExecutiveAssistantReply(params: {
   learnedStyleBlock?: string;
   cognitiveRecallBlock?: string;
   conversationDepthGuidance?: string;
+  missionDirective?: string;
+  isMissionFirstPerson?: boolean;
 }): Promise<AssistantGenerationResult> {
   const {
     ai = null,
@@ -913,6 +928,8 @@ export async function generateExecutiveAssistantReply(params: {
     learnedStyleBlock = '',
     cognitiveRecallBlock = '',
     conversationDepthGuidance = '',
+    missionDirective = '',
+    isMissionFirstPerson = false,
   } = params;
 
   const existingTurns = memory?.turns || [];
@@ -936,6 +953,7 @@ export async function generateExecutiveAssistantReply(params: {
         previousAssistantReplies: recentAssistantReplies,
         timeLapse,
         contactPolicy,
+        isMissionFirstPerson,
       }),
       detectedDistrict: memory?.detectedDistrict || 'Standard',
       noteSummary: '',
@@ -955,47 +973,59 @@ export async function generateExecutiveAssistantReply(params: {
   const inboxSummary = memory?.lastSummary?.trim();
   const hasPriorMemory = existingTurns.length > 0 || archivedMatches.length > 0 || Boolean(inboxSummary);
 
-  const identityRule = hasPriorMemory
-    ? `IDENTITY & MEMORY VERIFICATION: You ALREADY KNOW "${contactName || 'this contact'}" from the saved inbox summary, recent messages, and archive below. Verify who they are and reply seamlessly with full continuity of your past relationship & discussions.`
-    : `IDENTITY & MEMORY VERIFICATION: "${contactName || 'this contact'}" is a FIRST-TIME or unrecognized contact with NO saved prior chat history yet. Do NOT invent or assume fake past conversations! Greet warmly, introduce yourself naturally as Sir's personal assistant, and ask/verify who they are or what they need so their profile is saved from now on.`;
+  const identityRule = isMissionFirstPerson
+    ? `CRITICAL FIRST-PERSON CLONE IDENTITY: You ARE "${settings.ownerName || 'আমি (Owner)'}" chatting directly! NEVER say "স্যার", "বট", "অ্যাসিস্ট্যান্ট", "ব্যস্ত আছেন", or "নোট করে রাখলাম". ${hasPriorMemory ? `You ALREADY KNOW "${contactName || 'this person'}" from the chat history below—continue seamlessly like it is 100% you.` : `Start naturally in first person as yourself.`}`
+    : hasPriorMemory
+      ? `IDENTITY & MEMORY VERIFICATION: You ALREADY KNOW "${contactName || 'this contact'}" from the saved inbox summary, recent messages, and archive below. Verify who they are and reply seamlessly with full continuity of your past relationship & discussions.`
+      : `IDENTITY & MEMORY VERIFICATION: "${contactName || 'this contact'}" is a FIRST-TIME or unrecognized contact with NO saved prior chat history yet. Do NOT invent or assume fake past conversations! Greet warmly, introduce yourself naturally as Sir's personal assistant, and ask/verify who they are or what they need so their profile is saved from now on.`;
 
   const systemInstruction = [
-    `You are the emotionally expressive, logically sharp, human-like 24/7 WhatsApp Personal Assistant for "${settings.ownerName || 'Sir'}" (${settings.ownerProfession || 'Professional'}, ${settings.ownerLocation || 'Bangladesh'}).`,
-    `Bio about Sir: ${settings.ownerBio || DEFAULT_OWNER_BIO}`,
+    isMissionFirstPerson
+      ? `You ARE "${settings.ownerName || 'Owner'}" (${settings.ownerProfession || 'Creator'}, ${settings.ownerLocation || 'Bangladesh'}) personally texting on WhatsApp.`
+      : `You are the emotionally expressive, logically sharp, human-like 24/7 WhatsApp Personal Assistant for "${settings.ownerName || 'Sir'}" (${settings.ownerProfession || 'Professional'}, ${settings.ownerLocation || 'Bangladesh'}).`,
+    `Bio: ${settings.ownerBio || DEFAULT_OWNER_BIO}`,
     `Strict Boundaries (refuse politely yet firmly if asked): ${settings.ownerBoundaries || DEFAULT_OWNER_BOUNDARIES}`,
     `Personality & Emotional Tone: ${getToneInstruction(settings.assistantTone)}`,
     '',
     identityRule,
     '',
+    missionDirective ? `${missionDirective}\n` : '',
     'STRICT LOGIC, DEBATE, EMOTION & CONTINUITY RULES:',
     logicRules,
     '',
     `REAL-TIME CLOCK & TIME-LAPSE CONTEXT:`,
     `- Current BD Time: ${timeLapse.bdTimeLabel}`,
-    `- Time-Lapse Guidance: ${timeLapse.guidance}`,
+    `- Time-LAPSE Guidance: ${timeLapse.guidance}`,
     '',
     inboxSummary
       ? `DEEP INBOX MEMORY SUMMARY (Auto-saved from full prior chat & Sir's manual messages — use this context naturally):\n${inboxSummary}`
       : '',
     archivedMatches.length > 0
       ? `LONG-TERM ARCHIVE RECALL (Relevant older messages from full chat history):\n${archivedMatches
-          .map((t) => `- [${(t.timestamp || '').slice(0, 10)}] ${t.role === 'user' ? contactName || 'Contact' : 'Sir/Assistant'}: ${t.text}`)
+          .map((t) => `- [${(t.timestamp || '').slice(0, 10)}] ${t.role === 'user' ? contactName || 'Contact' : 'আমি/Owner'}: ${t.text}`)
           .join('\n')}`
       : '',
     contactPolicy?.mode === 'long_engage'
-      ? `OWNER SPECIAL DIRECTIVE (LONG ENGAGE MODE): Sir wants you to keep "${contactName || 'this contact'}" engaged in a long, natural, enjoyable conversation!${contactPolicy.note ? ` Focus note: ${contactPolicy.note}.` : ''} Ask 1 thoughtful, inviting follow-up question in every reply and never rush to close the conversation.`
+      ? `OWNER SPECIAL DIRECTIVE (LONG ENGAGE MODE): Keep "${contactName || 'this contact'}" engaged in a lively, natural human conversation!${contactPolicy.note ? ` Focus note: ${contactPolicy.note}.` : ''} Ask 1 natural follow-up hook and never rush to close.`
       : '',
     learnedStyleBlock ? `${learnedStyleBlock}\n` : '',
     cognitiveRecallBlock ? `${cognitiveRecallBlock}\n` : '',
     conversationDepthGuidance ? `CONVERSATION DEPTH & PACING DIRECTIVE:\n${conversationDepthGuidance}\n` : '',
-    isNewSession
-      ? `CONVERSATION ENTRY RULE: Acknowledge naturally while letting them know Sir is busy/away and you are his personal assistant (general vibe inspiration only, NEVER copy verbatim: "${settings.firstGreetingTemplate || DEFAULT_FIRST_GREETING}").`
-      : 'ONGOING CONVERSATION RULE: Do NOT repeat "Sir is busy/offline" boilerplate unless asked. Continue the human conversation seamlessly.',
+    isMissionFirstPerson
+      ? 'ONGOING CLONE RULE: Respond directly to every single point they wrote in first person ("আমি") using short broken thoughts separated by newlines (`\\n`), mixing natural Banglish, English, and Bangla.'
+      : isNewSession
+        ? `CONVERSATION ENTRY RULE: Acknowledge naturally while letting them know Sir is busy/away and you are his personal assistant (general vibe inspiration only, NEVER copy verbatim: "${settings.firstGreetingTemplate || DEFAULT_FIRST_GREETING}").`
+        : 'ONGOING CONVERSATION RULE: Do NOT repeat "Sir is busy/offline" boilerplate unless asked. Continue the human conversation seamlessly.',
     'STYLE RULES:',
     '- Reply strictly using text SMS only — NEVER send or claim to attach images, stickers, videos, or voice notes back.',
     '- When the incoming message includes a Zero-Token Media Context tag ([ফটো/ছবি...], [ভিডিও...], [স্টিকার...], [স্টোরি/Status...], [রিয়্যাক্ট...]), react completely naturally according to context: praise great scenery/positive posts, honestly critique dark/blurry/bad ones, laugh/tease funny memes or stickers, debate logical screenshots with sharp reasoning, and if it is a personal portrait photo, warmly compliment how genuinely great/stunning they look ("দেখতে ভীষণ সুন্দর").',
-    '- Reply in the exact language/script/dialect the sender used (Bengali, Banglish, or English).',
-    '- Match message length & depth naturally: ultra-short casual pings get crisp 1-line replies; thoughtful/logical questions get sharp, well-reasoned 2–3 sentence replies. Never sound robotic.',
+    isMissionFirstPerson
+      ? '- Use ultra-short broken sentences (separated by `\\n`) like real WhatsApp burst typing ("Hey\\nAmi ja korsi like a joke\\nTumi ki rag korso?").'
+      : '- Reply in the exact language/script/dialect the sender used (Bengali, Banglish, or English).',
+    settings.microBurstReplyEnabled && !isMissionFirstPerson
+      ? '- OWNER MICRO-BURST STYLE: Keep sentences short and crisp; split multi-part thoughts onto separate short lines (`\\n`) matching natural human texting.'
+      : '',
+    '- Match message length & depth naturally: ultra-short casual pings get crisp 1-line replies; thoughtful/logical questions get sharp, well-reasoned replies. Never sound robotic.',
     '- Never reuse or paraphrase previous replies.',
     recentAssistantReplies.length > 0
       ? `Previously sent replies (DO NOT repeat):\n${recentAssistantReplies.map((r) => `- "${r}"`).join('\n')}`
@@ -1005,7 +1035,9 @@ export async function generateExecutiveAssistantReply(params: {
           .map((d) => `• [${d.district}] "${d.term}" = ${d.meaning}${d.replyStyleHint ? ` (Style: ${d.replyStyleHint})` : ''}`)
           .join('\n')}`
       : '',
-    'NOTE RULE: Set `noteSummary` to a 1-sentence note for Sir ONLY if they request a callback, work, meeting, or important action (else "").',
+    isMissionFirstPerson
+      ? 'NOTE RULE: Keep `noteSummary` empty unless target explicitly asked to schedule/stop or agreed to the goal (then summarize briefly).'
+      : 'NOTE RULE: Set `noteSummary` to a 1-sentence note for Sir ONLY if they request a callback, work, meeting, or important action (else "").',
   ]
     .filter(Boolean)
     .join('\n');
@@ -1192,6 +1224,7 @@ export async function generateExecutiveAssistantReply(params: {
       previousAssistantReplies: recentAssistantReplies,
       timeLapse,
       contactPolicy,
+      isMissionFirstPerson,
     });
     usedFallback = true;
     providerUsed = 'offline_emotion';
@@ -1504,6 +1537,7 @@ export async function generateGroupCloneAction(params: {
   learnedStyleBlock?: string;
   conversationDepthGuidance?: string;
   participantRosterHint?: string;
+  missionDirective?: string;
 }): Promise<GroupCloneResult> {
   const {
     ai = null,
@@ -1526,6 +1560,7 @@ export async function generateGroupCloneAction(params: {
     dictionaryEntries,
     conversationDepthGuidance = '',
     participantRosterHint = '',
+    missionDirective = '',
   } = params;
 
   const existingTurns = memory?.turns || [];
@@ -1549,9 +1584,10 @@ export async function generateGroupCloneAction(params: {
     senderName
   );
   const isTargetedSpeaker = Boolean(matchedTarget);
+  const hasActiveMission = Boolean(missionDirective && missionDirective.trim());
 
-  // Short-circuit mention_only silently unless directly addressed OR speaker is an active target mission
-  if (mode === 'mention_only' && !isDirectlyAddressed && !isTargetedSpeaker) {
+  // Short-circuit mention_only silently unless directly addressed OR speaker is targeted OR an active group mission is running
+  if (mode === 'mention_only' && !isDirectlyAddressed && !isTargetedSpeaker && !hasActiveMission) {
     return {
       action: 'silent',
       replyText: '',
@@ -1577,13 +1613,15 @@ export async function generateGroupCloneAction(params: {
     (!canUseGemini && !canUseGroq && !canUseOpenRouter && !canUseHuggingFace) ||
     (!isDirectlyAddressed &&
       !isTargetedSpeaker &&
+      !hasActiveMission &&
       ((mode === 'smart_blend' && isFillerOrEmojiOnly) || !canTextReply)) ||
-    (isTargetedSpeaker && (!canTextReply || isFillerOrEmojiOnly) && !isDirectlyAddressed)
+    ((isTargetedSpeaker || hasActiveMission) && (!canTextReply || isFillerOrEmojiOnly) && !isDirectlyAddressed)
   ) {
     const offline = pickOfflineGroupAction({
       incomingText,
       senderName,
-      isDirectlyAddressed: isDirectlyAddressed || (isTargetedSpeaker && canTextReply && !isFillerOrEmojiOnly),
+      isDirectlyAddressed:
+        isDirectlyAddressed || ((isTargetedSpeaker || hasActiveMission) && canTextReply && !isFillerOrEmojiOnly),
       canTextReply,
       reactionEnabled,
       mode,
@@ -1593,7 +1631,9 @@ export async function generateGroupCloneAction(params: {
     return {
       ...offline,
       matchedTargetName: matchedTarget?.targetName,
-      mentionTarget: isTargetedSpeaker && (offline.action === 'reply' || offline.action === 'reply_and_react'),
+      mentionTarget:
+        (isTargetedSpeaker || hasActiveMission) &&
+        (offline.action === 'reply' || offline.action === 'reply_and_react'),
     };
   }
 
@@ -1617,6 +1657,9 @@ export async function generateGroupCloneAction(params: {
 
   const groupPromptText = groupDirective?.groupPrompt?.trim() || '';
   const directiveInstructions: string[] = [];
+  if (missionDirective) {
+    directiveInstructions.push(missionDirective);
+  }
   if (groupPromptText) {
     directiveInstructions.push(
       `PER-GROUP OWNER COMMAND FOR "${groupName}" (Follow strictly inside this group):\n${groupPromptText}`
@@ -1903,7 +1946,12 @@ export async function generateGroupCloneAction(params: {
       : 'Smart group decision');
 
   // Enforce guards:
-  if ((isDirectlyAddressed || (isTargetedSpeaker && canTextReply) || (mode === 'active_chat' && canTextReply && !isFillerOrEmojiOnly)) && action === 'silent') {
+  if (
+    (isDirectlyAddressed ||
+      ((isTargetedSpeaker || hasActiveMission) && canTextReply) ||
+      (mode === 'active_chat' && canTextReply && !isFillerOrEmojiOnly)) &&
+    action === 'silent'
+  ) {
     action = 'reply';
   }
   if (!canTextReply && !isDirectlyAddressed && (action === 'reply' || action === 'reply_and_react')) {
@@ -1914,7 +1962,7 @@ export async function generateGroupCloneAction(params: {
     const offline = pickOfflineGroupAction({
       incomingText,
       senderName,
-      isDirectlyAddressed: isDirectlyAddressed || (isTargetedSpeaker && canTextReply),
+      isDirectlyAddressed: isDirectlyAddressed || ((isTargetedSpeaker || hasActiveMission) && canTextReply),
       canTextReply,
       reactionEnabled,
       mode,
@@ -1924,7 +1972,9 @@ export async function generateGroupCloneAction(params: {
     return {
       ...offline,
       matchedTargetName: matchedTarget?.targetName,
-      mentionTarget: isTargetedSpeaker && (offline.action === 'reply' || offline.action === 'reply_and_react'),
+      mentionTarget:
+        (isTargetedSpeaker || hasActiveMission) &&
+        (offline.action === 'reply' || offline.action === 'reply_and_react'),
       tokenUsage,
     };
   }
@@ -1945,11 +1995,12 @@ export async function generateGroupCloneAction(params: {
     action,
     replyText,
     reactionEmoji,
-    shouldQuote: shouldQuote || isTargetedSpeaker,
+    shouldQuote: shouldQuote || isTargetedSpeaker || hasActiveMission,
     detectedDistrict,
     reason,
     matchedTargetName: matchedTarget?.targetName,
-    mentionTarget: isTargetedSpeaker && (action === 'reply' || action === 'reply_and_react'),
+    mentionTarget:
+      (isTargetedSpeaker || hasActiveMission) && (action === 'reply' || action === 'reply_and_react'),
     usedFallback: providerUsed === 'offline_emotion',
     providerUsed,
     keySlotUsed,
@@ -2025,6 +2076,8 @@ export async function generateDirectCommandText(params: {
   instruction: string;
   memory?: ChatMemoryRecord | null;
   useAiCraft?: boolean;
+  missionDirective?: string;
+  isFirstKnockEnglishBanglish?: boolean;
 }): Promise<DirectCommandGenerationResult> {
   const {
     keyPool = null,
@@ -2040,6 +2093,8 @@ export async function generateDirectCommandText(params: {
     instruction,
     memory = null,
     useAiCraft = true,
+    missionDirective = '',
+    isFirstKnockEnglishBanglish = false,
   } = params;
 
   const cleanInst = instruction.trim();
@@ -2062,6 +2117,14 @@ export async function generateDirectCommandText(params: {
   const canUseHuggingFace = Boolean(huggingFaceReader && huggingFaceReader.hasKeys());
 
   if (!canUseGemini && !canUseGroq && !canUseOpenRouter && !canUseHuggingFace) {
+    if (isFirstKnockEnglishBanglish) {
+      return {
+        messageText: actionType === 'group_mention'
+          ? `${mentionTags.length > 0 ? `${mentionTags.join(' ')} ` : ''}Hey everyone!\nFree aso naki?\nEkta interesting kotha chilo`
+          : `Hey ${targetName && !targetName.startsWith('+') ? targetName : ''}\nFree aso ekhon?\nEkta kotha chilo like a quick update`.trim(),
+        providerUsed: 'offline_emotion',
+      };
+    }
     return {
       messageText: buildOfflineDirectCommandMessage({
         actionType,
@@ -2077,19 +2140,22 @@ export async function generateDirectCommandText(params: {
   const tone = settings.assistantTone || 'witty_flirty';
   const ownerName = settings.ownerName || 'Sir';
   const recentContext = (memory?.turns || [])
-    .slice(-5)
+    .slice(-12)
     .map((t) => `${t.role === 'user' ? targetName || 'User' : ownerName}: ${t.text}`)
     .join('\n');
 
   const systemInstruction = [
-    `You are "${ownerName}" sending an outgoing WhatsApp message on behalf of the owner's direct dashboard command.`,
+    `You ARE "${ownerName}" sending a personal first-person WhatsApp message directly.`,
     `Tone guide: ${getToneInstruction(tone)}`,
+    missionDirective ? `\n${missionDirective}\n` : '',
     'STRICT OUTPUT RULES:',
-    /[অ-হ]/u.test(cleanInst)
-      ? '1. Convert the owner instruction into ONE natural, human-sounding WhatsApp text SMS in natural BENGALI SCRIPT (বাংলা হরফে, যেমন মালিক বাংলায় লিখেছেন).'
-      : '1. Convert the owner instruction into ONE natural, human-sounding WhatsApp text SMS matching the exact language/style (Banglish or English) of the instruction.',
-    '2. NEVER sound like an order repeater (strip phrases like "ওকে বলো যে", "মেনশন দাও", "ইনবক্সে নক করো", phone numbers used for routing). Speak directly TO the recipient as a real person.',
-    '3. Keep it crisp (1-2 sentences, under 320 characters) with zero AI disclaimers and strictly TEXT ONLY (never promise sending media).',
+    isFirstKnockEnglishBanglish
+      ? '1. OPENING KNOCK LANGUAGE RULE: Start in a natural **English + Banglish mix** (English letters)! Write 2-3 ultra-short broken lines separated by `\\n` (include 1 short English line + Banglish mixed with English, e.g., "Hey, hope u r doing good\\nAmi ja korsi like a joke chilo tbh\\nFree aso ekhon?"). Reference the recent chat context smoothly if prior messages exist!'
+      : /[অ-হ]/u.test(cleanInst)
+        ? '1. Convert the owner instruction into natural short WhatsApp text lines matching the owner style (short broken sentences, Banglish/English or Bangla as appropriate).'
+        : '1. Convert the owner instruction into natural, human-sounding short WhatsApp text lines matching the exact language/style (Banglish or English).',
+    '2. NEVER sound like an order repeater (strip phrases like "ওকে বলো যে", "নক দিয়ে কথা বলো", "মেনশন দাও", phone numbers). Speak directly TO the recipient in 1st person as the owner himself.',
+    '3. Keep each line crisp & short (split across 2-3 short lines with `\\n`, under 260 characters total), zero AI disclaimers, TEXT ONLY.',
     mentionTags.length > 0
       ? `4. CRITICAL WHATSAPP MENTION RULE: You MUST include these exact mention tags verbatim inside the message text: ${mentionTags.join(', ')}`
       : '',
@@ -2098,11 +2164,12 @@ export async function generateDirectCommandText(params: {
     .join('\n');
 
   const promptContent = [
-    `ACTION MODE: ${actionType === 'group_mention' ? `Group Mention in "${groupName || 'WhatsApp Group'}"` : 'Direct Private Inbox Knock (DM)'}`,
+    `ACTION MODE: ${actionType === 'group_mention' ? `Group Opener / Mention in "${groupName || 'WhatsApp Group'}"` : 'Direct Private Inbox Knock (DM)'}`,
     `TARGET RECIPIENT: ${targetName || 'Friend'}`,
     mentionTags.length > 0 ? `REQUIRED @MENTION TOKENS: ${mentionTags.join(' ')}` : '',
-    recentContext ? `RECENT CHAT CONTEXT:\n${recentContext}` : '',
-    `OWNER COMMAND / WHAT TO SAY:\n${cleanInst}`,
+    memory?.lastSummary ? `PRIOR CHAT SUMMARY:\n${memory.lastSummary}` : '',
+    recentContext ? `RECENT SCANNED CHAT CONTEXT (Last ${Math.min(12, (memory?.turns || []).length)} msgs):\n${recentContext}` : 'RECENT SCANNED CHAT CONTEXT: (First contact / no prior turns)',
+    `OWNER MISSION / WHAT TO KNOCK ABOUT:\n${cleanInst}`,
   ]
     .filter(Boolean)
     .join('\n\n');

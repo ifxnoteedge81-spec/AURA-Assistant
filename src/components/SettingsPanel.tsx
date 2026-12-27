@@ -546,6 +546,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 value: config.humanTypingEnabled,
               },
               {
+                key: 'microBurstReplyEnabled' as const,
+                label: 'Human Micro-Burst Split Bubbles (ছোট ভাঙা বাক্যে চ্যাট)',
+                value: config.microBurstReplyEnabled !== false,
+              },
+              {
                 key: 'storyAutoReadEnabled' as const,
                 label: 'Status / Story Auto-Read',
                 value: config.storyAutoReadEnabled,
