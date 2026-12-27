@@ -2064,7 +2064,7 @@ export function ModerationRules({ config, botStatus, tokenTelemetry, onUpdateCon
                   : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
               }`}
             >
-              Micro-Burst Bubbles: {config.microBurstReplyEnabled !== false ? 'ON' : 'OFF'}
+              Micro-Burst Bubbles: {config.microBurstReplyEnabled !== false ? `ON · ${config.microBurstSpreadSec ?? 55}s (${config.microBurstRandomizeDelays !== false ? 'Random' : 'Even'})` : 'OFF'}
             </button>
             <button
               type="button"

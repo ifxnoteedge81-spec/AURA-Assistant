@@ -344,6 +344,90 @@ export function computeMicroBubblePauseMs(bubbleText: string): number {
   return Math.round(550 + len * 16 + jitter * 520);
 }
 
+export function computeStaggeredMicroBurstPlan(
+  bubbles: string[],
+  options?: {
+    spreadSec?: number;
+    randomizeDelays?: boolean;
+  }
+): number[] {
+  if (!Array.isArray(bubbles) || bubbles.length === 0) return [];
+  if (bubbles.length === 1) return [0];
+
+  const spreadSecRaw = typeof options?.spreadSec === 'number' && Number.isFinite(options.spreadSec)
+    ? options.spreadSec
+    : 55;
+  const spreadSec = Math.max(0, Math.min(120, spreadSecRaw));
+  const randomize = options?.randomizeDelays !== false;
+  const gaps = bubbles.length - 1;
+
+  if (spreadSec <= 0) {
+    return bubbles.map((b, idx) => (idx === 0 ? 0 : computeMicroBubblePauseMs(b)));
+  }
+
+  const maxSpreadMs = spreadSec * 1000;
+  // Total pause budget stays comfortably inside the configured spread window (e.g. 42s-58s when spreadSec=55)
+  const targetRatio = randomize ? 0.72 + Math.random() * 0.26 : 0.9;
+  const minFloorPerGap = Math.min(1800, Math.max(700, Math.floor(maxSpreadMs / (gaps * 2))));
+  const totalBudgetMs = Math.max(
+    gaps * minFloorPerGap,
+    Math.min(maxSpreadMs, Math.round(maxSpreadMs * targetRatio))
+  );
+
+  if (!randomize) {
+    const evenBase = Math.round(totalBudgetMs / gaps);
+    return bubbles.map((_, idx) => (idx === 0 ? 0 : evenBase));
+  }
+
+  // Varied human pacing shapes (quick-long-medium, pause-quick-long, etc.) so bubbles never look evenly spaced
+  const baseWeightProfiles: number[][] = [
+    [0.14, 0.52, 0.34],
+    [0.42, 0.16, 0.42],
+    [0.24, 0.14, 0.62],
+    [0.56, 0.28, 0.16],
+    [0.18, 0.35, 0.47],
+  ];
+  const chosenProfile = baseWeightProfiles[Math.floor(Math.random() * baseWeightProfiles.length)];
+  const rawWeights: number[] = [];
+  for (let i = 0; i < gaps; i++) {
+    const profileWeight = chosenProfile[i % chosenProfile.length];
+    const lenFactor = 0.85 + Math.min(0.45, (bubbles[i + 1]?.length || 10) / 80);
+    const jitter = 0.65 + Math.random() * 0.75;
+    rawWeights.push(Math.max(0.08, profileWeight * lenFactor * jitter));
+  }
+
+  const weightSum = rawWeights.reduce((acc, w) => acc + w, 0) || gaps;
+  const rawPauses = rawWeights.map((w) => Math.max(minFloorPerGap, Math.round((w / weightSum) * totalBudgetMs)));
+
+  // Guarantee non-uniform varied feel when spread is large enough (>= 10s)
+  if (totalBudgetMs >= 10_000 && rawPauses.length >= 2) {
+    for (let i = 1; i < rawPauses.length; i++) {
+      if (Math.abs(rawPauses[i] - rawPauses[i - 1]) < 1500) {
+        const shift = Math.min(2400, Math.max(800, Math.round(rawPauses[i] * 0.22)));
+        if (rawPauses[i - 1] - shift >= minFloorPerGap) {
+          rawPauses[i - 1] -= shift;
+          rawPauses[i] += shift;
+        }
+      }
+    }
+  }
+
+  // Re-clamp sum strictly inside maxSpreadMs
+  let sum = rawPauses.reduce((acc, p) => acc + p, 0);
+  if (sum > maxSpreadMs) {
+    const scale = maxSpreadMs / sum;
+    for (let i = 0; i < rawPauses.length; i++) {
+      rawPauses[i] = Math.max(700, Math.floor(rawPauses[i] * scale));
+    }
+    sum = rawPauses.reduce((acc, p) => acc + p, 0);
+    if (sum > maxSpreadMs && rawPauses.length > 0) {
+      rawPauses[0] = Math.max(500, rawPauses[0] - (sum - maxSpreadMs));
+    }
+  }
+
+  return [0, ...rawPauses];
+}
+
 export class ChatMissionEngine {
   private missions = new Map<string, ChatMissionRecord>();
   private readonly persistPath: string;

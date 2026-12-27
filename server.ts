@@ -206,7 +206,7 @@ import {
   type PronounRegister,
   type RelationshipTier,
 } from './server/adaptiveAlgorithmEngine.ts';
-import { CognitiveMemoryEngine } from './server/cognitiveMemoryEngine.ts';
+import { CognitiveMemoryEngine, isLowSignalPing } from './server/cognitiveMemoryEngine.ts';
 import {
   ChatScannerAnchorStore,
   buildChatSummaryRow,
@@ -226,7 +226,7 @@ import {
 } from './server/liquidControlEngine.ts';
 import {
   ChatMissionEngine,
-  computeMicroBubblePauseMs,
+  computeStaggeredMicroBurstPlan,
   splitIntoHumanMicroBubbles,
   summarizeScannedHistory,
   type ChatMissionArchetype,
@@ -344,6 +344,8 @@ interface BotConfig {
   agentRequireApproval?: boolean;
   dailyBriefingEnabled?: boolean;
   microBurstReplyEnabled?: boolean;
+  microBurstSpreadSec?: number;
+  microBurstRandomizeDelays?: boolean;
   configUpdatedAt: string;
 }
 
@@ -599,6 +601,8 @@ function defaultConfig(): BotConfig {
     agentRequireApproval: false,
     dailyBriefingEnabled: true,
     microBurstReplyEnabled: true,
+    microBurstSpreadSec: 55,
+    microBurstRandomizeDelays: true,
     configUpdatedAt: '',
   };
 }
@@ -923,6 +927,14 @@ function normalizeConfig(raw: Partial<BotConfig>): BotConfig {
       typeof raw.microBurstReplyEnabled === 'boolean'
         ? raw.microBurstReplyEnabled
         : base.microBurstReplyEnabled !== false,
+    microBurstSpreadSec:
+      typeof raw.microBurstSpreadSec === 'number' && Number.isFinite(raw.microBurstSpreadSec)
+        ? Math.max(0, Math.min(120, Math.round(raw.microBurstSpreadSec)))
+        : base.microBurstSpreadSec ?? 55,
+    microBurstRandomizeDelays:
+      typeof raw.microBurstRandomizeDelays === 'boolean'
+        ? raw.microBurstRandomizeDelays
+        : base.microBurstRandomizeDelays !== false,
     fastReplyMode: typeof raw.fastReplyMode === 'boolean' ? raw.fastReplyMode : base.fastReplyMode,
     telegramInlineInstantMode:
       typeof raw.telegramInlineInstantMode === 'boolean'
@@ -2005,10 +2017,23 @@ const autoChatDynamicCooldownMs = new Map<string, { ms: number; updatedAt: numbe
 const storyReplyCooldowns = new Map<string, number>();
 const processedStoryIds = new Set<string>();
 const ownerTakeoverUntil = new Map<string, number>();
+const latestInboundSeqByJid = new Map<string, number>();
 const groupDiagnosticNoticeAt = new Map<string, number>();
 const botSentMessageIds = new Set<string>();
 const summaryRefreshInFlight = new Set<string>();
 const lastSummaryRefreshAt = new Map<string, number>();
+
+function bumpInboundSeq(jids: Array<string | undefined | null>): number {
+  let maxSeq = 0;
+  for (const jid of jids) {
+    if (!jid) continue;
+    const clean = jid.split(':')[0];
+    const next = (latestInboundSeqByJid.get(clean) || 0) + 1;
+    latestInboundSeqByJid.set(clean, next);
+    if (next > maxSeq) maxSeq = next;
+  }
+  return maxSeq;
+}
 
 function pushThrottledGroupDiag(
   key: string,
@@ -2040,7 +2065,7 @@ function recordMediaStoryFeedItem(entry: Omit<MediaStoryFeedItem, 'id' | 'timest
 }
 
 const chatReplyQueues = new Map<string, Promise<void>>();
-const MAX_CONCURRENT_REPLIES = 8;
+const MAX_CONCURRENT_REPLIES = 12;
 let activeReplyWorkers = 0;
 const replySlotWaiters: Array<() => void> = [];
 
@@ -2949,7 +2974,7 @@ async function executeZeroTokenSelfChatTurn(params: {
           }
         }
 
-        const fsTurns = await adminLoadSubCollection<ChatTurn>('chat_memories', sanitizeId(cid), 'turns', 25).catch(() => []);
+        const fsTurns = await adminLoadSubCollection<ChatTurn>('chat_memories', sanitizeId(cid), 'messages', 25).catch(() => []);
         if (fsTurns.length > 0) {
           inspectTurns(label, fsTurns, 'Firebase');
         }
@@ -3188,67 +3213,15 @@ async function executeZeroTokenSelfChatTurn(params: {
         errorReason: 'সব AI প্রোভাইডার এই মুহূর্তে রেট-লিমিট বা টাইমআউটে আছে। একটু পরে আবার চেষ্টা করুন।',
       };
     },
-    dispatchDirectDm: async ({ targets, messageText, originalInstruction }) => {
-      let deliveredCount = 0;
-      let draftCount = 0;
-      const targetLabels: string[] = [];
-
-      for (const target of targets.slice(0, 15)) {
-        const targetJid = target.jid || `${normalizePhoneForWa(target.phone)}@s.whatsapp.net`;
-        if (!targetJid) continue;
-        targetLabels.push(target.name || `+${target.phone}`);
-        let sentLive = false;
-        if (currentSocket && botStatus === 'connected') {
-          try {
-            if (botConfig.humanTypingEnabled) {
-              void currentSocket.sendPresenceUpdate('composing', targetJid).catch(() => {});
-              await sleep(450);
-            }
-            const sent = await sendTrackedMessage(
-              currentSocket,
-              targetJid,
-              { text: messageText },
-              { bypassHarnessApproval: true }
-            );
-            if (sent) {
-              sentLive = true;
-              deliveredCount += 1;
-              dailyReplyCount += 1;
-            }
-          } finally {
-            if (botConfig.humanTypingEnabled) {
-              void currentSocket.sendPresenceUpdate('paused', targetJid).catch(() => {});
-            }
-          }
-        } else {
-          draftCount += 1;
-        }
-
-        await recordZeroTokenMediaExchange({
-          chatJid: targetJid,
-          displayName: target.name || `+${target.phone}`,
-          isGroup: targetJid.endsWith('@g.us'),
-          incomingSummary: `[Self-Chat Direct Command]: ${originalInstruction}`,
-          replyText: messageText,
-        });
-
-        recentDirectCommands.unshift({
-          id: `dcmd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: new Date().toISOString(),
-          actionType: 'dm_knock',
-          targetLabel: target.name || `+${target.phone}`,
-          targetJid,
-          mentionedJids: [],
-          instruction: originalInstruction,
-          messageSent: messageText,
-          deliveredLive: sentLive,
-          usedAi: false,
-          providerUsed: 'offline_emotion',
-        });
-      }
-      if (recentDirectCommands.length > 30) recentDirectCommands.length = 30;
-      return { deliveredCount, draftCount, targetLabels };
-    },
+    dispatchDirectDm: async ({ targets, messageText, originalInstruction, autoContextCraft, strictLiteral }) =>
+      executeDirectDmDispatch({
+        targets,
+        messageText,
+        originalInstruction,
+        autoContextCraft,
+        strictLiteral,
+        sourceLabel: 'self_chat',
+      }),
     dispatchGroupMention: async ({ groupJid, groupName, members, messageText, originalInstruction }) => {
       const mentionedJids = members.map((m) => m.jid || `${normalizePhoneForWa(m.phone)}@s.whatsapp.net`).filter(Boolean);
       let deliveredLive = false;
@@ -3415,6 +3388,7 @@ async function executeZeroTokenSelfChatTurn(params: {
       ownerTakeoverUntil.clear();
       return count;
     },
+    resumeAndReplyChat: async (resumeParams) => resumeChatPauseAndReply(resumeParams),
     runSelfHealNow: async () => {
       if (!selfHealingWatchdog) {
         pruneRuntimeCaches();
@@ -3556,14 +3530,21 @@ function pruneRuntimeCaches() {
 
 function enqueuePrivateReply(chatJid: string, task: () => Promise<void>) {
   const prev = chatReplyQueues.get(chatJid) || Promise.resolve();
+  const isSelfChat = chatJid === '__self_chat__';
   const next = prev
     .then(async () => {
       if (isShuttingDown) return;
-      await acquireReplySlot();
+      if (!isSelfChat) {
+        await acquireReplySlot();
+      }
       try {
-        await withTimeout(task(), 75_000, `Reply queue (${chatJid})`);
+        const spreadMs = Math.max(0, Number(botConfig.microBurstSpreadSec ?? 55)) * 1000;
+        const queueTimeoutMs = isSelfChat ? 95_000 : Math.max(125_000, spreadMs + 60_000);
+        await withTimeout(task(), queueTimeoutMs, `Reply queue (${chatJid})`);
       } finally {
-        releaseReplySlot();
+        if (!isSelfChat) {
+          releaseReplySlot();
+        }
       }
     })
     .catch((err) => {
@@ -4182,16 +4163,15 @@ async function resolveApprovalDecision(
     executionSummary = execRes.summary;
   } else if (!resolved.jid.startsWith('agent:') && currentSocket && botStatus === 'connected') {
     try {
-      const sent = await sendTrackedMessage(
-        currentSocket,
-        resolved.jid,
-        { text: resolved.draftText },
-        { bypassHarnessApproval: true }
-      );
-      delivered = Boolean(sent);
-      executionOk = Boolean(sent);
-      executionSummary = sent
-        ? `Sent WhatsApp text to ${resolved.contactName}`
+      const burst = await sendMicroBurstMessage(currentSocket, resolved.jid, resolved.draftText, {
+        bypassHarnessApproval: true,
+        microBurst: botConfig.microBurstReplyEnabled !== false,
+        maxBubbles: 4,
+      });
+      delivered = burst.sentCount > 0;
+      executionOk = burst.sentCount > 0;
+      executionSummary = burst.sentCount > 0
+        ? `Sent WhatsApp text to ${resolved.contactName}${burst.sentCount > 1 ? ` (${burst.sentCount} staggered bubbles)` : ''}`
         : `WhatsApp send did not complete for ${resolved.contactName}`;
     } catch (err) {
       delivered = false;
@@ -4275,57 +4255,120 @@ async function sendMicroBurstMessage(
     bypassHarnessApproval?: boolean;
     microBurst?: boolean;
     maxBubbles?: number;
+    spreadSec?: number;
+    randomizeDelays?: boolean;
+    abortOnInboundSeq?: number;
+    canonicalJid?: string;
   }
 ): Promise<{
   sentCount: number;
   sentMessages: Array<WAMessage | undefined>;
   bubblesUsed: string[];
+  delaysUsedMs: number[];
 }> {
   const bubbles = splitIntoHumanMicroBubbles(fullText, {
     enabled: options?.microBurst ?? botConfig.microBurstReplyEnabled !== false,
     maxBubbles: options?.maxBubbles ?? 4,
   });
   if (bubbles.length === 0) {
-    return { sentCount: 0, sentMessages: [], bubblesUsed: [] };
+    return { sentCount: 0, sentMessages: [], bubblesUsed: [], delaysUsedMs: [] };
   }
 
-  const sentMessages: Array<WAMessage | undefined> = [];
-  for (let i = 0; i < bubbles.length; i++) {
-    const bubble = bubbles[i];
-    if (!bubble) continue;
-    if (isShuttingDown || currentSocket !== sock) break;
-    if (Date.now() < (ownerTakeoverUntil.get(jid) || 0)) break;
+  const delaysMs = computeStaggeredMicroBurstPlan(bubbles, {
+    spreadSec: options?.spreadSec ?? botConfig.microBurstSpreadSec ?? 55,
+    randomizeDelays: options?.randomizeDelays ?? botConfig.microBurstRandomizeDelays !== false,
+  });
 
-    if (i > 0) {
+  const cleanJid = jid.split(':')[0];
+  const cleanCanonical = (options?.canonicalJid || cleanJid).split(':')[0];
+  const hasNewInbound = () => {
+    if (options?.abortOnInboundSeq === undefined) return false;
+    const cur = Math.max(
+      latestInboundSeqByJid.get(cleanJid) || 0,
+      latestInboundSeqByJid.get(cleanCanonical) || 0
+    );
+    return cur > options.abortOnInboundSeq;
+  };
+  const isTakeoverPaused = () =>
+    Date.now() < Math.max(ownerTakeoverUntil.get(jid) || 0, ownerTakeoverUntil.get(cleanCanonical) || 0);
+
+  const waitStaggeredPause = async (totalWaitMs: number): Promise<boolean> => {
+    if (totalWaitMs <= 0) return true;
+    const typingLeadMs = totalWaitMs > 3_200 ? Math.min(2_800, Math.round(totalWaitMs * 0.4)) : totalWaitMs;
+    const silentWaitMs = Math.max(0, totalWaitMs - typingLeadMs);
+
+    if (silentWaitMs > 0) {
+      if (botConfig.humanTypingEnabled) {
+        void sock.sendPresenceUpdate('paused', jid).catch(() => {});
+      }
+      let rem = silentWaitMs;
+      while (rem > 0) {
+        const chunk = Math.min(1000, rem);
+        await sleep(chunk);
+        rem -= chunk;
+        if (isShuttingDown || currentSocket !== sock || isTakeoverPaused() || hasNewInbound()) {
+          return false;
+        }
+      }
+    }
+
+    if (typingLeadMs > 0) {
       if (botConfig.humanTypingEnabled) {
         void sock.sendPresenceUpdate('composing', jid).catch(() => {});
       }
-      await sleep(computeMicroBubblePauseMs(bubble));
-      if (isShuttingDown || currentSocket !== sock) break;
-      if (Date.now() < (ownerTakeoverUntil.get(jid) || 0)) break;
-    }
-
-    const sent = await sendTrackedMessage(
-      sock,
-      jid,
-      {
-        text: bubble,
-        ...(i === 0 && options?.mentions && options.mentions.length > 0 ? { mentions: options.mentions } : {}),
-      },
-      {
-        ...(i === 0 && options?.quoted ? { quoted: options.quoted } : {}),
-        ...(options?.bypassHarnessApproval ? { bypassHarnessApproval: true } : {}),
+      let rem = typingLeadMs;
+      while (rem > 0) {
+        const chunk = Math.min(1000, rem);
+        await sleep(chunk);
+        rem -= chunk;
+        if (isShuttingDown || currentSocket !== sock || isTakeoverPaused() || hasNewInbound()) {
+          return false;
+        }
       }
-    );
-    if (!sent) {
-      break;
     }
-    sentMessages.push(sent);
+    return true;
+  };
+
+  const sentMessages: Array<WAMessage | undefined> = [];
+  try {
+    for (let i = 0; i < bubbles.length; i++) {
+      const bubble = bubbles[i];
+      if (!bubble) continue;
+      if (isShuttingDown || currentSocket !== sock || isTakeoverPaused()) break;
+      if (i > 0 && hasNewInbound()) break;
+
+      if (i > 0) {
+        const okToContinue = await waitStaggeredPause(delaysMs[i] || 1200);
+        if (!okToContinue) break;
+      }
+
+      const sent = await sendTrackedMessage(
+        sock,
+        jid,
+        {
+          text: bubble,
+          ...(i === 0 && options?.mentions && options.mentions.length > 0 ? { mentions: options.mentions } : {}),
+        },
+        {
+          ...(i === 0 && options?.quoted ? { quoted: options.quoted } : {}),
+          ...(options?.bypassHarnessApproval ? { bypassHarnessApproval: true } : {}),
+        }
+      );
+      if (!sent) {
+        break;
+      }
+      sentMessages.push(sent);
+    }
+  } finally {
+    if (botConfig.humanTypingEnabled) {
+      void sock.sendPresenceUpdate('paused', jid).catch(() => {});
+    }
   }
   return {
     sentCount: sentMessages.length,
     sentMessages,
     bubblesUsed: bubbles,
+    delaysUsedMs: delaysMs,
   };
 }
 
@@ -4451,7 +4494,7 @@ async function deepScanChatHistoryForMission(
       collected.push(...(pgRec as { turns: ChatTurn[] }).turns);
     }
   }
-  const fsTurns = await adminLoadSubCollection<ChatTurn>('chat_memories', chatId, 'turns', 30).catch(() => []);
+  const fsTurns = await adminLoadSubCollection<ChatTurn>('chat_memories', chatId, 'messages', 40).catch(() => []);
   if (fsTurns.length > 0) {
     sources.add('Firebase');
     collected.push(...fsTurns);
@@ -4647,6 +4690,7 @@ async function launchConversationalChatMission(params: {
     groupName: resolvedScope === 'group_funnel' ? resolvedName : undefined,
     instruction: goal,
     memory: preScan.memory,
+    fullChronologicalTurns: preScan.mergedTurns.slice(-32),
     useAiCraft: true,
     missionDirective: knockDirective,
     isFirstKnockEnglishBanglish: true,
@@ -4878,6 +4922,104 @@ async function ensureChatMemoryHydrated(
   }
 
   return existing || null;
+}
+
+async function loadFullChronologicalHistory(
+  chatId: string,
+  contactJid: string,
+  contactName: string,
+  maxTurns = 40
+): Promise<{
+  memory: ChatMemoryRecord | null;
+  turns: ChatTurn[];
+  lastIncomingTurn: ChatTurn | null;
+  lastAssistantTurn: ChatTurn | null;
+  sources: string[];
+}> {
+  const memory = await ensureChatMemoryHydrated(chatId, contactJid, contactName);
+  const sources: string[] = [];
+  const rawTurns: ChatTurn[] = [];
+
+  if (memory?.turns?.length) {
+    sources.push('RAM');
+    rawTurns.push(...memory.turns);
+  }
+  const archById = getArchiveTurns(chatId);
+  const archByJid = contactJid && contactJid !== chatId ? getArchiveTurns(contactJid) : [];
+  if (archById.length > 0 || archByJid.length > 0) {
+    sources.push('LocalArchive');
+    rawTurns.push(...archById, ...archByJid);
+  }
+
+  const [pgTurns, fsTurns] = await Promise.all([
+    isPostgresConfigured()
+      ? withTimeout(pgGetChatArchive(chatId, Math.max(45, maxTurns)), 450, 'Full PG Archive').catch(() => [] as ChatTurn[])
+      : Promise.resolve([] as ChatTurn[]),
+    withTimeout(adminLoadSubCollection<ChatTurn>('chat_memories', chatId, 'messages', 50), 450, 'Full Firestore Messages').catch(
+      () => [] as ChatTurn[]
+    ),
+  ]);
+
+  if (pgTurns.length > 0) {
+    sources.push('Postgres');
+    rawTurns.push(...pgTurns);
+  }
+  if (fsTurns.length > 0) {
+    sources.push('Firebase');
+    rawTurns.push(...fsTurns);
+  }
+
+  const seen = new Set<string>();
+  const deduped: ChatTurn[] = [];
+  for (const t of rawTurns) {
+    if (!t || !t.text || !t.text.trim()) continue;
+    const normRole = t.role === 'assistant' ? 'assistant' : 'user';
+    const normText = t.text.trim().slice(0, 160);
+    const tsBucket = (t.timestamp || '').slice(0, 15);
+    const key = `${normRole}|${normText}|${tsBucket}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push({
+      role: normRole,
+      text: t.text.trim(),
+      timestamp: t.timestamp || new Date().toISOString(),
+    });
+  }
+
+  deduped.sort((a, b) => (Date.parse(a.timestamp || '') || 0) - (Date.parse(b.timestamp || '') || 0));
+  const windowTurns = deduped.slice(-maxTurns);
+  const lastIncomingTurn = [...windowTurns].reverse().find((t) => t.role === 'user') || null;
+  const lastAssistantTurn = [...windowTurns].reverse().find((t) => t.role === 'assistant') || null;
+
+  // Keep RAM memory object updated while preserving firestore.rules turns.size() <= 20 cap
+  if (windowTurns.length > 0) {
+    const cappedRecent20 = windowTurns.slice(-20);
+    if (!chatMemories[chatId]) {
+      chatMemories[chatId] = {
+        chatId,
+        contactJid,
+        contactName: contactName || 'Contact',
+        detectedDistrict: memory?.detectedDistrict || 'Standard',
+        lastSummary: memory?.lastSummary || '',
+        turns: cappedRecent20,
+        updatedAt: cappedRecent20[cappedRecent20.length - 1]?.timestamp || new Date().toISOString(),
+      };
+    } else if (cappedRecent20.length > chatMemories[chatId].turns.length) {
+      chatMemories[chatId] = {
+        ...chatMemories[chatId],
+        turns: cappedRecent20,
+        updatedAt: cappedRecent20[cappedRecent20.length - 1]?.timestamp || chatMemories[chatId].updatedAt,
+      };
+    }
+  }
+
+  return {
+    memory: chatMemories[chatId] || memory,
+    turns: windowTurns,
+    lastIncomingTurn,
+    lastAssistantTurn,
+    sources,
+  };
 }
 
 /**
@@ -5172,7 +5314,9 @@ async function runExecutiveAssistantTurn(params: {
   fallbackReason?: string;
 }> {
   const chatId = sanitizeId(params.contactJid);
-  const memory = await ensureChatMemoryHydrated(chatId, params.contactJid, params.contactName);
+  const fullHistory = await loadFullChronologicalHistory(chatId, params.contactJid, params.contactName, 40);
+  const memory = fullHistory.memory;
+  const fullChronologicalTurns = fullHistory.turns;
   const nowIso = new Date().toISOString();
 
   const hasAnyAiKey =
@@ -5192,10 +5336,11 @@ async function runExecutiveAssistantTurn(params: {
       : undefined;
 
   const turnStartedAt = Date.now();
-  let archivedMatches = recallRelevantOlderTurns(chatId, params.incomingText, memory?.turns || []);
+  const recallExcludeWindow = fullChronologicalTurns.length > 0 ? fullChronologicalTurns.slice(-36) : memory?.turns || [];
+  let archivedMatches = recallRelevantOlderTurns(chatId, params.incomingText, recallExcludeWindow);
   if (archivedMatches.length === 0 && isPostgresConfigured()) {
     archivedMatches = await withTimeout(
-      pgRecallOlderMessages(chatId, params.incomingText, memory?.turns || []),
+      pgRecallOlderMessages(chatId, params.incomingText, recallExcludeWindow),
       500,
       'Postgres archive recall'
     ).catch(() => []);
@@ -5229,6 +5374,7 @@ async function runExecutiveAssistantTurn(params: {
       },
       settings: botConfig,
       memory,
+      fullChronologicalTurns,
       archivedMatches,
       incomingText: params.incomingText,
       contactName: params.contactName,
@@ -5709,6 +5855,470 @@ async function recordZeroTokenMediaExchange(params: {
   void pgSaveChatMemory(activeCloudOwnerId, updatedMemory, turnsToPersist);
   archiveTurnToCloud(chatId, userTurn);
   scheduleBackgroundSummaryRefresh(chatId);
+}
+
+async function executeDirectDmDispatch(params: {
+  targets: Array<{ jid: string; phone: string; name: string }>;
+  messageText: string;
+  originalInstruction: string;
+  autoContextCraft?: boolean;
+  strictLiteral?: boolean;
+  sourceLabel?: 'self_chat' | 'agent';
+}): Promise<{ deliveredCount: number; draftCount: number; targetLabels: string[] }> {
+  let deliveredCount = 0;
+  let draftCount = 0;
+  const targetLabels: string[] = [];
+
+  for (const target of params.targets.slice(0, 15)) {
+    const targetJid =
+      target.jid || (target.phone ? `${normalizePhoneForWa(target.phone)}@s.whatsapp.net` : '');
+    if (!targetJid) continue;
+    const label = target.name || (target.phone ? `+${target.phone}` : targetJid);
+    targetLabels.push(label);
+
+    let finalMessageText = params.messageText;
+    let usedAi = false;
+    let providerUsed = 'offline_emotion';
+
+    const shouldContextCraft =
+      !params.strictLiteral && (Boolean(params.autoContextCraft) || isLowSignalPing(finalMessageText));
+    if (shouldContextCraft && botConfig.aiAssistantEnabled) {
+      const chatId = sanitizeId(targetJid);
+      const hist = await loadFullChronologicalHistory(chatId, targetJid, label, 32);
+      if (hist.turns.length > 0) {
+        try {
+          const crafted = await generateDirectCommandText({
+            keyPool: geminiPool,
+            groqReader,
+            openRouterReader,
+            huggingFaceReader,
+            onKeyRotate: (rot) => tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason),
+            settings: botConfig,
+            actionType: targetJid.endsWith('@g.us') ? 'group_mention' : 'dm_knock',
+            targetName: label,
+            instruction:
+              params.originalInstruction ||
+              finalMessageText ||
+              'Continue previous conversation naturally with a warm human knock',
+            memory: hist.memory,
+            fullChronologicalTurns: hist.turns,
+            useAiCraft: true,
+          });
+          if (crafted.messageText?.trim()) {
+            finalMessageText = crafted.messageText.trim();
+            usedAi = true;
+            providerUsed = crafted.providerUsed || 'gemini';
+          }
+          if (
+            crafted.tokenUsage &&
+            (crafted.providerUsed === 'gemini' ||
+              crafted.providerUsed === 'groq' ||
+              crafted.providerUsed === 'openrouter' ||
+              crafted.providerUsed === 'huggingface')
+          ) {
+            tokenTelemetry.recordUsage({
+              provider: crafted.providerUsed,
+              model: crafted.tokenUsage.model,
+              keySlot: crafted.keySlotUsed,
+              category: 'command',
+              promptTokens: crafted.tokenUsage.promptTokens,
+              completionTokens: crafted.tokenUsage.completionTokens,
+              totalTokens: crafted.tokenUsage.totalTokens,
+            });
+          }
+        } catch {
+          // Keep original finalMessageText if crafting fails
+        }
+      }
+    }
+
+    let sentLive = false;
+    if (currentSocket && botStatus === 'connected' && !isShuttingDown) {
+      try {
+        const burst = await sendMicroBurstMessage(currentSocket, targetJid, finalMessageText, {
+          bypassHarnessApproval: true,
+          microBurst: botConfig.microBurstReplyEnabled !== false,
+          maxBubbles: 4,
+        });
+        if (burst.sentCount > 0) {
+          sentLive = true;
+          deliveredCount += 1;
+          dailyReplyCount += burst.sentCount;
+        }
+      } catch (err) {
+        pushLog(
+          'autoreply',
+          label,
+          `Direct DM staggered send failed: ${(err as Error).message.slice(0, 90)}`,
+          'error'
+        );
+      }
+    } else {
+      draftCount += 1;
+    }
+
+    await recordZeroTokenMediaExchange({
+      chatJid: targetJid,
+      displayName: label,
+      isGroup: targetJid.endsWith('@g.us'),
+      incomingSummary: `[${params.sourceLabel === 'agent' ? 'Autonomous Agent' : 'Self-Chat Direct Command'}]: ${params.originalInstruction || finalMessageText}`,
+      replyText: finalMessageText,
+    });
+
+    recentDirectCommands.unshift({
+      id: `dcmd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toISOString(),
+      actionType: 'dm_knock',
+      targetLabel: label,
+      targetJid,
+      mentionedJids: [],
+      instruction: params.originalInstruction || finalMessageText,
+      messageSent: finalMessageText,
+      deliveredLive: sentLive,
+      usedAi,
+      providerUsed,
+    });
+  }
+  if (recentDirectCommands.length > 30) recentDirectCommands.length = 30;
+  return { deliveredCount, draftCount, targetLabels };
+}
+
+async function resumeChatPauseAndReply(params: {
+  targetPhoneOrName?: string;
+  instruction?: string;
+  replyToLastSms?: boolean;
+  dryRun?: boolean;
+  bypassApproval?: boolean;
+}): Promise<{
+  ok: boolean;
+  resumedCount: number;
+  targetLabel: string;
+  targetJid?: string;
+  lastIncomingSms?: string;
+  replyPreview?: string;
+  sentCount?: number;
+  message: string;
+}> {
+  const activeTakeovers = getActiveTakeovers();
+  const rawQuery = (params.targetPhoneOrName || '').trim();
+  const directory = collectDirectoryContacts();
+  let resolvedJid = '';
+  let resolvedLabel = '';
+
+  if (rawQuery) {
+    const qDigits = normalizePhoneForWa(rawQuery);
+    const qSfx = qDigits.length >= 7 ? qDigits.slice(-10) : '';
+    const qLower = rawQuery.toLowerCase();
+
+    const takeoverHit = activeTakeovers.find((t) => {
+      const tDigits = normalizePhoneForWa(t.phone || t.jid);
+      const memName = (chatMemories[sanitizeId(t.jid)]?.contactName || '').toLowerCase();
+      return (
+        t.jid.toLowerCase() === qLower ||
+        (qSfx && tDigits.length >= 7 && tDigits.slice(-10) === qSfx) ||
+        (qLower.length >= 2 && memName.includes(qLower))
+      );
+    });
+    if (takeoverHit) {
+      resolvedJid = takeoverHit.jid;
+      resolvedLabel = chatMemories[sanitizeId(resolvedJid)]?.contactName || `+${takeoverHit.phone}`;
+    } else if (rawQuery.includes('@')) {
+      resolvedJid = rawQuery;
+    } else {
+      const dirHit = directory.find((c) => {
+        const cDigits = normalizePhoneForWa(c.phone || c.jid);
+        return (
+          (qSfx && cDigits.length >= 7 && cDigits.slice(-10) === qSfx) ||
+          (qLower.length >= 2 && c.name.toLowerCase().includes(qLower))
+        );
+      });
+      if (dirHit) {
+        resolvedJid = dirHit.jid;
+        resolvedLabel = dirHit.name || `+${dirHit.phone}`;
+      } else {
+        const memHit = Object.values(chatMemories).find((m) => {
+          const mDigits = normalizePhoneForWa(m.contactJid);
+          return (
+            (qSfx && mDigits.length >= 7 && mDigits.slice(-10) === qSfx) ||
+            (qLower.length >= 2 && (m.contactName || '').toLowerCase().includes(qLower))
+          );
+        });
+        if (memHit) {
+          resolvedJid = memHit.contactJid;
+          resolvedLabel = memHit.contactName || memHit.contactJid;
+        } else if (qDigits.length >= 7) {
+          resolvedJid = `${qDigits}@s.whatsapp.net`;
+          resolvedLabel = `+${qDigits}`;
+        }
+      }
+    }
+  } else if (activeTakeovers.length > 0) {
+    resolvedJid = activeTakeovers[0].jid;
+    resolvedLabel = chatMemories[sanitizeId(resolvedJid)]?.contactName || `+${activeTakeovers[0].phone}`;
+  } else {
+    return {
+      ok: false,
+      resumedCount: 0,
+      targetLabel: 'None',
+      message: 'ℹ️ এই মুহূর্তে কোনো চ্যাট ম্যানুয়াল টেকওভার পজে নেই এবং কোনো টার্গেট নাম/নাম্বারও দেওয়া হয়নি।',
+    };
+  }
+
+  if (!resolvedJid) {
+    return {
+      ok: false,
+      resumedCount: 0,
+      targetLabel: rawQuery || 'Unknown',
+      message: `⚠️ "${rawQuery}" নামে কোনো চ্যাট বা নাম্বার খুঁজে পাওয়া যায়নি।`,
+    };
+  }
+
+  const resolvedDigits = normalizePhoneForWa(resolvedJid);
+  const resolvedSfx = resolvedDigits.length >= 7 ? resolvedDigits.slice(-10) : '';
+  const resolvedChatId = sanitizeId(resolvedJid);
+  if (!resolvedLabel || resolvedLabel === resolvedJid) {
+    const dirName = directory.find(
+      (c) =>
+        c.jid === resolvedJid ||
+        (resolvedSfx && normalizePhoneForWa(c.phone || c.jid).slice(-10) === resolvedSfx)
+    )?.name;
+    resolvedLabel =
+      dirName ||
+      chatMemories[resolvedChatId]?.contactName ||
+      (resolvedDigits ? `+${resolvedDigits}` : resolvedJid);
+  }
+
+  const matchingTakeoverKeys: string[] = [];
+  for (const key of ownerTakeoverUntil.keys()) {
+    const kDigits = normalizePhoneForWa(key);
+    const kSfx = kDigits.length >= 7 ? kDigits.slice(-10) : '';
+    if (
+      key === resolvedJid ||
+      sanitizeId(key) === resolvedChatId ||
+      (resolvedSfx && kSfx && kSfx === resolvedSfx)
+    ) {
+      matchingTakeoverKeys.push(key);
+    }
+  }
+
+  let resumedCount = 0;
+  if (!params.dryRun) {
+    for (const key of matchingTakeoverKeys) {
+      if (ownerTakeoverUntil.delete(key)) {
+        resumedCount += 1;
+      }
+    }
+  }
+
+  const hist = await loadFullChronologicalHistory(resolvedChatId, resolvedJid, resolvedLabel, 40);
+  const lastIncomingTurn = hist.lastIncomingTurn;
+
+  if (params.replyToLastSms === false) {
+    if (!params.dryRun) {
+      pushLog(
+        'autoreply',
+        resolvedLabel,
+        `Owner resumed AI auto-reply (${resumedCount} pause lock cleared, no reply requested).`,
+        'info'
+      );
+    }
+    return {
+      ok: true,
+      resumedCount,
+      targetLabel: resolvedLabel,
+      targetJid: resolvedJid,
+      lastIncomingSms: lastIncomingTurn?.text,
+      message: `✅ *${resolvedLabel}*-এর টেকওভার পজ খোলা হয়েছে (${resumedCount}টি লক রিমুভ)। এখন অটো-রিপ্লাই আবার সচল আছে।`,
+    };
+  }
+
+  // Detect whether owner supplied a specific message instruction beyond generic resume wording
+  let strippedInstr = (params.instruction || '')
+    .replace(
+      /^(?:রিজিউম\s*(?:করে|ও)?|আনপজ\s*(?:করে|ও)?|পজ\s*খুলে|unpause|resume\s*(?:&|and)?\s*reply|resume\s*chat|takeover\s*resume)\s*[:\-–]?\s*/iu,
+      ''
+    )
+    .replace(
+      /(?:শেষ\s*(?:মেসেজ|এসএমএস)(?:ের)?\s*(?:উত্তর|রিপ্লাই)\s*(?:দাও|করো)?|(?:রিপ্লাই|উত্তর)\s*(?:দাও|করো))/giu,
+      ''
+    )
+    .trim();
+  if (rawQuery) {
+    const escapedQ = rawQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    strippedInstr = strippedInstr
+      .replace(new RegExp(escapedQ, 'giu'), '')
+      .replace(/^(?:কে|এর|র|তে|সাথে|with|to)\s+/iu, '')
+      .trim();
+  }
+  const hasCustomDirective = strippedInstr.length >= 6 && !/^[\d\s+\-():.,]+$/.test(strippedInstr);
+
+  if (!lastIncomingTurn && !hasCustomDirective) {
+    return {
+      ok: !params.dryRun,
+      resumedCount,
+      targetLabel: resolvedLabel,
+      targetJid: resolvedJid,
+      message: params.dryRun
+        ? `ℹ️ *${resolvedLabel}*-এর হিস্ট্রিতে রিপ্লাই দেওয়ার মতো কোনো আগের ইনকামিং SMS পাওয়া যায়নি।`
+        : `✅ *${resolvedLabel}*-এর টেকওভার পজ খোলা হয়েছে, তবে আগের কোনো ইনকামিং SMS না থাকায় নতুন মেসেজ পাঠানো হয়নি।`,
+    };
+  }
+
+  const incomingAnchorText = lastIncomingTurn?.text || strippedInstr;
+  const contactPolicy = findMatchingContactPolicy({
+    jids: [resolvedJid],
+    phone: resolvedDigits,
+    names: [resolvedLabel],
+  });
+  let replyText = '';
+  let detectedDistrict = hist.memory?.detectedDistrict || 'Standard';
+  let providerUsed: string = 'offline_emotion';
+
+  if (hasCustomDirective) {
+    const crafted = await generateDirectCommandText({
+      keyPool: botConfig.aiAssistantEnabled ? geminiPool : null,
+      groqReader: botConfig.aiAssistantEnabled ? groqReader : null,
+      openRouterReader: botConfig.aiAssistantEnabled ? openRouterReader : null,
+      huggingFaceReader: botConfig.aiAssistantEnabled ? huggingFaceReader : null,
+      onKeyRotate: (rot) => tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason),
+      settings: botConfig,
+      actionType: resolvedJid.endsWith('@g.us') ? 'group_mention' : 'dm_knock',
+      targetName: resolvedLabel,
+      instruction: `${strippedInstr}${lastIncomingTurn ? `\n\n[LAST INCOMING SMS TO REPLY TO (${lastIncomingTurn.timestamp.slice(0, 16)})]: "${lastIncomingTurn.text}"` : ''}`,
+      memory: hist.memory,
+      fullChronologicalTurns: hist.turns,
+      useAiCraft: true,
+    });
+    replyText = crafted.messageText;
+    providerUsed = crafted.providerUsed || 'gemini';
+  } else {
+    const recallExcludeWindow = hist.turns.length > 0 ? hist.turns.slice(-36) : hist.memory?.turns || [];
+    let archivedMatches = recallRelevantOlderTurns(resolvedChatId, incomingAnchorText, recallExcludeWindow);
+    if (archivedMatches.length === 0 && isPostgresConfigured()) {
+      archivedMatches = await withTimeout(
+        pgRecallOlderMessages(resolvedChatId, incomingAnchorText, recallExcludeWindow),
+        450,
+        'Resume PG recall'
+      ).catch(() => []);
+    }
+    const relevantDictionary = await resolveRelevantDictionaryForText(incomingAnchorText);
+    const styleCtx = adaptiveEngine.buildStylePromptContext({
+      contactJid: resolvedJid,
+      contactName: resolvedLabel,
+      isGroup: false,
+    });
+    const cognitiveRecallBlock =
+      botConfig.cognitiveReflectionEnabled !== false
+        ? cognitiveEngine.buildCognitiveRecallBlock(resolvedJid, incomingAnchorText)
+        : '';
+
+    const genRes = await generateExecutiveAssistantReply({
+      keyPool: botConfig.aiAssistantEnabled ? geminiPool : null,
+      groqReader: botConfig.aiAssistantEnabled ? groqReader : null,
+      openRouterReader: botConfig.aiAssistantEnabled ? openRouterReader : null,
+      huggingFaceReader: botConfig.aiAssistantEnabled ? huggingFaceReader : null,
+      onKeyRotate: (rot) => tokenTelemetry.markGeminiSlotError(rot.fromSlot, rot.reason),
+      settings: botConfig,
+      memory: hist.memory,
+      fullChronologicalTurns: hist.turns,
+      archivedMatches,
+      incomingText: incomingAnchorText,
+      contactName: resolvedLabel,
+      dictionaryEntries: relevantDictionary,
+      contactPolicy: contactPolicy || undefined,
+      learnedStyleBlock: styleCtx.promptBlock,
+      cognitiveRecallBlock,
+    });
+    replyText = genRes.replyText;
+    detectedDistrict = genRes.detectedDistrict || detectedDistrict;
+    providerUsed = genRes.providerUsed || (genRes.usedFallback ? 'offline_emotion' : 'gemini');
+    if (
+      genRes.tokenUsage &&
+      (providerUsed === 'gemini' ||
+        providerUsed === 'groq' ||
+        providerUsed === 'openrouter' ||
+        providerUsed === 'huggingface')
+    ) {
+      tokenTelemetry.recordUsage({
+        provider: providerUsed,
+        model: genRes.tokenUsage.model,
+        keySlot: genRes.keySlotUsed,
+        category: 'dm',
+        promptTokens: genRes.tokenUsage.promptTokens,
+        completionTokens: genRes.tokenUsage.completionTokens,
+        totalTokens: genRes.tokenUsage.totalTokens,
+      });
+    }
+  }
+
+  if (params.dryRun) {
+    return {
+      ok: true,
+      resumedCount: matchingTakeoverKeys.length,
+      targetLabel: resolvedLabel,
+      targetJid: resolvedJid,
+      lastIncomingSms: lastIncomingTurn?.text,
+      replyPreview: replyText,
+      message: `📝 প্রিভিউ প্রস্তুত (${resolvedLabel}):\n• শেষ SMS: _"${(lastIncomingTurn?.text || '').slice(0, 120)}"_\n• উত্তর: _"${replyText.slice(0, 180)}"_`,
+    };
+  }
+
+  let sentCount = 0;
+  if (replyText && currentSocket && botStatus === 'connected' && !isShuttingDown) {
+    const burst = await sendMicroBurstMessage(currentSocket, resolvedJid, replyText, {
+      bypassHarnessApproval: true,
+      microBurst: botConfig.microBurstReplyEnabled !== false,
+      maxBubbles: 4,
+    });
+    sentCount = burst.sentCount;
+    if (sentCount > 0) {
+      dailyReplyCount += sentCount;
+      const nowIso = new Date().toISOString();
+      const assistantTurn: ChatTurn = { role: 'assistant', text: replyText, timestamp: nowIso };
+      const existingMem = hist.memory;
+      const updatedMemory: ChatMemoryRecord = {
+        chatId: resolvedChatId,
+        contactJid: resolvedJid,
+        contactName: resolvedLabel,
+        detectedDistrict,
+        lastSummary: existingMem?.lastSummary || incomingAnchorText.slice(0, 120),
+        turns: [...(existingMem?.turns || []), assistantTurn].slice(-20),
+        updatedAt: nowIso,
+      };
+      chatMemories[resolvedChatId] = updatedMemory;
+      persistMemories();
+      void adminSaveDocument('chat_memories', resolvedChatId, {
+        ownerId: activeCloudOwnerId,
+        ...updatedMemory,
+      });
+      void pgSaveChatMemory(activeCloudOwnerId, updatedMemory, [
+        { ...assistantTurn, providerUsed, latencyMs: 1 },
+      ]);
+      archiveTurnToCloud(resolvedChatId, assistantTurn);
+      scheduleBackgroundSummaryRefresh(resolvedChatId);
+    }
+  }
+
+  pushLog(
+    'autoreply',
+    resolvedLabel,
+    `Resumed pause (${resumedCount}) & replied to last SMS (${sentCount} staggered bubble(s))`,
+    sentCount > 0 ? 'success' : 'info'
+  );
+
+  return {
+    ok: true,
+    resumedCount,
+    targetLabel: resolvedLabel,
+    targetJid: resolvedJid,
+    lastIncomingSms: lastIncomingTurn?.text,
+    replyPreview: replyText,
+    sentCount,
+    message:
+      sentCount > 0
+        ? `✅ *${resolvedLabel}*-এর পজ খুলে শেষ মেসেজের উত্তর পাঠানো হয়েছে! (${sentCount}টি বাবল)\n${lastIncomingTurn ? `• শেষ SMS: _"${lastIncomingTurn.text.slice(0, 100)}"_\n` : ''}• পাঠানো উত্তর: "${replyText.slice(0, 220)}"`
+        : `✅ *${resolvedLabel}*-এর পজ খোলা হয়েছে, কিন্তু WhatsApp কানেক্টেড না থাকায় রিপ্লাই পাঠানো যায়নি।\n• ড্রাফট: "${replyText.slice(0, 200)}"`,
+  };
 }
 
 function getPreviousAssistantRepliesForChat(chatJid: string): string[] {
@@ -7539,6 +8149,7 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       extractPhoneDigitsOnly(isPhoneJid(remoteJid) ? remoteJid : isPhoneJid(dmAlt) ? dmAlt : '') ||
       (dmLid ? await resolveLidToPnDigits(sock, dmLid) : '');
     const canonicalDmJid = dmPhoneDigits ? `${dmPhoneDigits}@s.whatsapp.net` : remoteJid.split(':')[0];
+    const entryInboundSeq = bumpInboundSeq([canonicalDmJid, remoteJid]);
 
     const activeDmMission = chatMissionEngine.findActiveMissionForChat({
       jids: [canonicalDmJid, remoteJid, dmAlt, dmLid],
@@ -7650,6 +8261,11 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       activeContactName: string,
       burstCount = 1
     ) => {
+      const workerInboundSeq = Math.max(
+        entryInboundSeq,
+        latestInboundSeqByJid.get(canonicalDmJid) || 0,
+        latestInboundSeqByJid.get(remoteJid.split(':')[0]) || 0
+      );
       const currentMission = chatMissionEngine.findActiveMissionForChat({
         jids: [canonicalDmJid, remoteJid, dmAlt, dmLid],
         phone: dmPhoneDigits || extractPhoneDigitsOnly(remoteJid),
@@ -7657,7 +8273,11 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
       });
       if ((!botConfig.autoreply && !currentMission) || currentSocket !== sock) return;
       const inFlightKey = `dm:${canonicalDmJid}`;
-      if (!adaptiveEngine.acquireInFlightLock(inFlightKey, 30_000)) return;
+      const inFlightTtlMs = Math.max(
+        45_000,
+        Math.max(0, Number(botConfig.microBurstSpreadSec ?? 55)) * 1000 + 25_000
+      );
+      if (!adaptiveEngine.acquireInFlightLock(inFlightKey, inFlightTtlMs)) return;
       try {
 
       let mediaInsight: MediaInsight | null = null;
@@ -8083,6 +8703,8 @@ async function handleLiveMessage(sock: WASocket, msg: WAMessage) {
           bypassHarnessApproval: Boolean(currentMission),
           microBurst: currentMission?.microBurstEnabled ?? botConfig.microBurstReplyEnabled !== false,
           maxBubbles: 4,
+          abortOnInboundSeq: workerInboundSeq,
+          canonicalJid: canonicalDmJid,
         });
 
         if (botConfig.dmCooldownAuto) {
@@ -9709,38 +10331,15 @@ async function bootstrap() {
       }
       return agentLiveBridge.checkAllAiProvidersLive();
     },
-    dispatchDirectDm: async ({ targets, messageText, originalInstruction }) => {
-      let deliveredCount = 0;
-      let draftCount = 0;
-      const targetLabels: string[] = [];
-      for (const target of targets.slice(0, 15)) {
-        const targetJid = target.jid || `${normalizePhoneForWa(target.phone)}@s.whatsapp.net`;
-        if (!targetJid) continue;
-        targetLabels.push(target.name || `+${target.phone}`);
-        if (currentSocket && botStatus === 'connected') {
-          const sent = await sendTrackedMessage(
-            currentSocket,
-            targetJid,
-            { text: messageText },
-            { bypassHarnessApproval: true }
-          );
-          if (sent) {
-            deliveredCount += 1;
-            dailyReplyCount += 1;
-          }
-        } else {
-          draftCount += 1;
-        }
-        await recordZeroTokenMediaExchange({
-          chatJid: targetJid,
-          displayName: target.name || `+${target.phone}`,
-          isGroup: false,
-          incomingSummary: `[Autonomous Agent]: ${originalInstruction}`,
-          replyText: messageText,
-        });
-      }
-      return { deliveredCount, draftCount, targetLabels };
-    },
+    dispatchDirectDm: async ({ targets, messageText, originalInstruction, autoContextCraft, strictLiteral }) =>
+      executeDirectDmDispatch({
+        targets,
+        messageText,
+        originalInstruction,
+        autoContextCraft,
+        strictLiteral,
+        sourceLabel: 'agent',
+      }),
     dispatchGroupMention: async ({ groupJid, groupName, members, messageText }) => {
       let deliveredLive = false;
       const mentionJids = members.map((m) => m.jid).filter(Boolean).slice(0, 20);
@@ -9871,6 +10470,19 @@ async function bootstrap() {
         ok: res.ok,
         summaryText: res.message,
         missionsCount: chatMissionEngine.listMissions().length,
+      };
+    },
+    resumeAndReplyChat: async (resumeParams) => {
+      const r = await resumeChatPauseAndReply(resumeParams);
+      return {
+        ok: r.ok,
+        unpausedCount: r.resumedCount,
+        targetName: r.targetLabel,
+        targetJid: r.targetJid,
+        lastIncomingText: r.lastIncomingSms,
+        draftedReply: r.replyPreview,
+        deliveredLive: (r.sentCount || 0) > 0,
+        message: r.message,
       };
     },
     resetSafeDefaults: async () => {
@@ -10715,10 +11327,29 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/security/resume-takeover', (req, res) => {
-    const jid = String(req.body?.jid || '');
+  app.post('/api/security/resume-takeover', async (req, res) => {
+    const jid = String(req.body?.jid || '').trim();
+    const replyToLastSms = Boolean(req.body?.replyToLastSms);
+    const instruction = req.body?.instruction ? String(req.body.instruction) : undefined;
+
+    if (replyToLastSms) {
+      const resumeResult = await resumeChatPauseAndReply({
+        targetPhoneOrName: jid || undefined,
+        instruction,
+        replyToLastSms: true,
+        bypassApproval: true,
+      });
+      res.json({ activeTakeovers: getActiveTakeovers(), resumeResult });
+      return;
+    }
+
     if (jid) {
-      ownerTakeoverUntil.delete(jid);
+      const targetSfx = normalizePhoneForWa(jid).slice(-10);
+      for (const k of [...ownerTakeoverUntil.keys()]) {
+        if (k === jid || sanitizeId(k) === sanitizeId(jid) || (targetSfx.length >= 7 && normalizePhoneForWa(k).slice(-10) === targetSfx)) {
+          ownerTakeoverUntil.delete(k);
+        }
+      }
       pushLog('autoreply', extractDigits(jid) || jid, 'Owner manually resumed AI auto-reply.', 'info');
     } else {
       ownerTakeoverUntil.clear();
@@ -12772,7 +13403,8 @@ async function bootstrap() {
       }
 
       const chatId = sanitizeId(resolvedJid);
-      const mem = await ensureChatMemoryHydrated(chatId, resolvedJid, resolvedName);
+      const hist = await loadFullChronologicalHistory(chatId, resolvedJid, resolvedName, 32);
+      const mem = hist.memory;
       const crafted = await generateDirectCommandText({
         keyPool: botConfig.aiAssistantEnabled ? geminiPool : null,
         groqReader: botConfig.aiAssistantEnabled ? groqReader : null,
@@ -12784,6 +13416,7 @@ async function bootstrap() {
         targetName: resolvedName,
         instruction,
         memory: mem,
+        fullChronologicalTurns: hist.turns,
         useAiCraft,
       });
 

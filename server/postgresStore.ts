@@ -9,6 +9,7 @@ import type {
 } from './assistantEngine.ts';
 import {
   expandBanglaBanglishSynonyms,
+  isLowSignalPing,
   scoreHybridRecallMatch,
 } from './cognitiveMemoryEngine.ts';
 
@@ -463,6 +464,7 @@ export async function pgRecallOlderMessages(
   maxResults = 5
 ): Promise<ChatTurn[]> {
   if (!(await ensureSchema()) || !pool) return [];
+  if (isLowSignalPing(incomingText)) return [];
   const expandedTerms = expandBanglaBanglishSynonyms(incomingText, 24)
     .map((t) => t.trim())
     .filter((t) => t.length >= 2);
@@ -486,7 +488,7 @@ export async function pgRecallOlderMessages(
     for (const row of res.rows) {
       if (recentHashes.has(`${row.role}|${row.text_hash}`)) continue;
       const score = scoreHybridRecallMatch(incomingText, row.text);
-      if (score <= 0) continue;
+      if (score < 5) continue;
       const tsMs = row.msg_timestamp.getTime();
       scored.push({
         turn: {

@@ -49,6 +49,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [takeoverMin, setTakeoverMin] = useState(
     Math.max(1, Math.round((config.takeoverPauseMs || 1800000) / 60000))
   );
+  const [microBurstSpreadSec, setMicroBurstSpreadSec] = useState(config.microBurstSpreadSec ?? 55);
 
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
@@ -80,6 +81,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setDailyLimit(config.dailyReplyLimit);
     setCooldownSec(Math.round((config.cooldownMs || 0) / 1000));
     setTakeoverMin(Math.max(1, Math.round((config.takeoverPauseMs || 1800000) / 60000)));
+    setMicroBurstSpreadSec(config.microBurstSpreadSec ?? 55);
   }, [config]);
 
   const loadEnvStatus = useCallback(async () => {
@@ -191,6 +193,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         dailyReplyLimit: Math.max(10, Math.min(1000, Number(dailyLimit) || 120)),
         cooldownMs: Math.max(0, Math.min(300, Number(cooldownSec) || 0)) * 1000,
         takeoverPauseMs: Math.max(1, Math.min(240, Number(takeoverMin) || 30)) * 60000,
+        microBurstSpreadSec: Math.max(0, Math.min(120, Math.round(Number(microBurstSpreadSec) || 0))),
       });
       setSaveMsg('Settings saved cleanly.');
     } catch (err) {
@@ -444,7 +447,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Daily Reply Cap</label>
                 <input
@@ -477,6 +480,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   max={240}
                   value={takeoverMin}
                   onChange={(e) => setTakeoverMin(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-slate-50"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Bubble Spread (sec · 0-120)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={120}
+                  value={microBurstSpreadSec}
+                  onChange={(e) => setMicroBurstSpreadSec(Number(e.target.value))}
                   className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-slate-50"
                 />
               </div>
@@ -549,6 +563,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 key: 'microBurstReplyEnabled' as const,
                 label: 'Human Micro-Burst Split Bubbles (ছোট ভাঙা বাক্যে চ্যাট)',
                 value: config.microBurstReplyEnabled !== false,
+              },
+              {
+                key: 'microBurstRandomizeDelays' as const,
+                label: 'Randomized Human Bubble Delays (অসম র‍্যান্ডম ডিলে: ২s, ৫s, ১০s, ১৫s)',
+                value: config.microBurstRandomizeDelays !== false,
               },
               {
                 key: 'storyAutoReadEnabled' as const,

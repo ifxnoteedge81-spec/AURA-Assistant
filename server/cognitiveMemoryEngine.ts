@@ -114,6 +114,28 @@ export function tokenizeBanglaBanglish(text: string): string[] {
     .filter((t) => t.length >= 2);
 }
 
+const LOW_SIGNAL_FILLER_WORDS = new Set([
+  'hi', 'hii', 'hey', 'heyy', 'hello', 'hlw', 'yo', 'sup', 'ok', 'okay', 'kk', 'k',
+  'hm', 'hmm', 'hmmm', 'ha', 'haa', 'haan', 'ji', 'jii', 'accha', 'achha', 'acha',
+  'thik', 'ase', 'ache', 'lol', 'lmao', 'haha', 'hahaha', 'hehe', 'hehehe', 'nice',
+  'good', 'bye', 'gn', 'gm', 'tc', 'oh', 'oo', 'ooo', 'uff', 'uhh', 'hmm+',
+  'হাই', 'হ্যালো', 'হেলো', 'হুম', 'হু', 'হ্যাঁ', 'ওকে', 'আচ্ছা', 'ঠিক', 'আছে', 'হাহা', 'ভালো', 'বাই',
+]);
+
+export function isLowSignalPing(text: string): boolean {
+  const cleaned = String(text || '')
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\uFE00-\uFE0F\u200D]/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
+    .trim();
+  if (!cleaned) return true;
+  const tokens = tokenizeBanglaBanglish(cleaned);
+  if (tokens.length === 0) return true;
+  if (tokens.length <= 2 && tokens.every((t) => LOW_SIGNAL_FILLER_WORDS.has(t))) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Expands Bangla / Banglish / English query terms with concept synonyms so
  * `"tk"` matches `"টাকা"`, `"meeting"` matches `"দেখা"`, `"basha"` matches `"ঢাকা"`, etc.
@@ -547,23 +569,32 @@ export class CognitiveMemoryEngine {
     const chatId = sanitizeChatKey(contactJid);
     const activeFacts = (this.state.facts[chatId] || []).filter((f) => !f.invalidatedAt);
     const allOpenEpisodes = (this.state.episodes[chatId] || []).filter((e) => e.status === 'open');
+    const lowSignal = isLowSignalPing(incomingText);
 
     const lines: string[] = [];
 
     if (activeFacts.length > 0) {
       const factStr = activeFacts
-        .slice(0, 4)
+        .slice(0, lowSignal ? 3 : 4)
         .map((f) => `${f.factKey}=${f.factValue}`)
         .join(', ');
       lines.push(`- Verified current facts: ${factStr}`);
     }
 
-    if (allOpenEpisodes.length > 0) {
+    if (!lowSignal && allOpenEpisodes.length > 0) {
       const ranked = allOpenEpisodes
-        .map((ep) => ({
-          ep,
-          score: scoreHybridRecallMatch(incomingText, `${ep.category} ${ep.summary} ${ep.amountHint || ''}`) * 2 + ep.importance,
-        }))
+        .map((ep) => {
+          const matchScore = scoreHybridRecallMatch(
+            incomingText,
+            `${ep.category} ${ep.summary} ${ep.amountHint || ''}`
+          );
+          return {
+            ep,
+            matchScore,
+            score: matchScore * 2 + ep.importance,
+          };
+        })
+        .filter((item) => item.matchScore > 0)
         .sort((a, b) => b.score - a.score)
         .slice(0, 3);
 
@@ -576,7 +607,7 @@ export class CognitiveMemoryEngine {
     }
 
     if (lines.length === 0) return '';
-    return `EPISODIC TIMELINE & TEMPORAL FACTS (Recall naturally if relevant — never invent missing details):\n${lines.join('\n')}`;
+    return `EPISODIC TIMELINE & TEMPORAL FACTS (Only reference if directly relevant to current message — never force unrelated past jokes/topics):\n${lines.join('\n')}`;
   }
 
   public getContactMemorySnapshot(contactJid: string) {

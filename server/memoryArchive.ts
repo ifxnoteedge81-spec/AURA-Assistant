@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { ChatTurn } from './assistantEngine.ts';
 import {
   expandBanglaBanglishSynonyms,
+  isLowSignalPing,
   scoreHybridRecallMatch,
 } from './cognitiveMemoryEngine.ts';
 
@@ -124,6 +125,8 @@ export function recallRelevantOlderTurns(
   const full = archiveStore[chatId];
   if (!full || full.length <= recentTurns.length) return [];
 
+  if (isLowSignalPing(incomingText)) return [];
+
   const tokens = tokenizeQuery(incomingText);
   const expanded = expandBanglaBanglishSynonyms(incomingText, 12);
   if (tokens.length === 0 && expanded.length === 0) return [];
@@ -136,7 +139,7 @@ export function recallRelevantOlderTurns(
     if (recentSet.has(turnKey(turn))) continue;
 
     const score = scoreHybridRecallMatch(incomingText, turn.text);
-    if (score > 0) {
+    if (score >= 5) {
       scored.push({ turn, score, idx: i });
     }
   }

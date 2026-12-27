@@ -84,6 +84,8 @@ export interface ControlPatchInput {
   agentRequireApproval?: boolean;
   dailyBriefingEnabled?: boolean;
   microBurstReplyEnabled?: boolean;
+  microBurstSpreadSec?: number;
+  microBurstRandomizeDelays?: boolean;
   preset?: 'max_speed' | 'balanced' | 'ultra_safe';
   confirmedOverride?: boolean;
 }
@@ -430,6 +432,19 @@ export function getFullControlSnapshot(
       recommendedState: 'on',
       recommendationNoteBn: 'ওনারের স্টাইলে ছোট ছোট বাক্যে পরপর ২–৪ বাবলে কথা বলার জন্য ON রাখুন।',
     },
+    {
+      key: 'microBurstSpreadSec',
+      labelBn: 'বাবল স্ট্যাগার্ড টাইম স্প্রেড',
+      labelEn: 'Micro-Burst Spread Window',
+      category: 'speed',
+      enabled: Number(cfg.microBurstSpreadSec ?? 55) > 0,
+      valueDisplay: Number(cfg.microBurstSpreadSec ?? 55) > 0
+        ? `${Number(cfg.microBurstSpreadSec ?? 55)}s (${cfg.microBurstRandomizeDelays !== false ? 'Randomized' : 'Even'})`
+        : '0s (Fast burst)',
+      latencyImpactSec: 0,
+      recommendedState: 'on',
+      recommendationNoteBn: '৩–৪টি ছোট বাবল মানুষের মতো ১ মিনিট (যেমন ২স/৫স/১০স/১৫স) ভাগ করে পাঠাতে 45–60s রাখুন।',
+    },
   ];
 
   const onList = items.filter((i) => i.enabled).map((i) => `${i.labelBn} (${i.valueDisplay})`);
@@ -752,6 +767,15 @@ export function buildPatchFromInput(
   if (typeof input.microBurstReplyEnabled === 'boolean') {
     patch.microBurstReplyEnabled = input.microBurstReplyEnabled;
     changedLabels.push(`Micro-Burst Split Bubbles -> ${input.microBurstReplyEnabled ? 'ON' : 'OFF'}`);
+  }
+  if (typeof input.microBurstSpreadSec === 'number' && Number.isFinite(input.microBurstSpreadSec)) {
+    const val = Math.max(0, Math.min(120, Math.round(input.microBurstSpreadSec)));
+    patch.microBurstSpreadSec = val;
+    changedLabels.push(`Micro-Burst Spread Window -> ${val}s`);
+  }
+  if (typeof input.microBurstRandomizeDelays === 'boolean') {
+    patch.microBurstRandomizeDelays = input.microBurstRandomizeDelays;
+    changedLabels.push(`Micro-Burst Randomized Gaps -> ${input.microBurstRandomizeDelays ? 'ON' : 'OFF'}`);
   }
 
   for (const textKey of [

@@ -175,9 +175,17 @@ export const AGENT_TOOL_REGISTRY: Readonly<Record<string, AgentToolSpec>> = Obje
   send_whatsapp_message: {
     name: 'send_whatsapp_message',
     riskLevel: 'approval',
-    description: 'Send outbound WhatsApp message (approval-gated)',
+    description: 'Send history-aware staggered outbound WhatsApp message (approval-gated)',
     validateArgs: (args) =>
       isNonEmptyStr(args.messageText) ? okValidation : { ok: false, error: 'messageText string is required' },
+  },
+  resume_and_reply_chat: {
+    name: 'resume_and_reply_chat',
+    riskLevel: 'approval',
+    description: 'Unpause a chat takeover and craft/send a context-continuous reply to the contact last incoming SMS',
+    validateArgs: (args) =>
+      args && typeof args === 'object' ? okValidation : { ok: false, error: 'args object required' },
+    resolveRiskLevel: (args) => (args.replyToLastSms === false ? 'write' : 'approval'),
   },
   send_email_outreach: {
     name: 'send_email_outreach',

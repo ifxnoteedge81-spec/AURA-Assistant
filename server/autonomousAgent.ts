@@ -111,7 +111,26 @@ export interface AutonomousAgentAdapters {
     targets: Array<{ jid: string; phone: string; name: string }>;
     messageText: string;
     originalInstruction: string;
+    autoContextCraft?: boolean;
+    strictLiteral?: boolean;
   }) => Promise<{ deliveredCount: number; draftCount: number; targetLabels: string[] }>;
+  resumeAndReplyChat?: (params: {
+    targetPhoneOrName?: string;
+    instruction?: string;
+    replyToLastSms?: boolean;
+    dryRun?: boolean;
+    bypassApproval?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    unpausedCount: number;
+    targetName?: string;
+    targetJid?: string;
+    lastIncomingText?: string;
+    draftedReply?: string;
+    deliveredLive: boolean;
+    requiresApproval?: boolean;
+    message: string;
+  }>;
   dispatchGroupMention: (params: {
     groupJid: string;
     groupName: string;
@@ -343,8 +362,38 @@ const AGENT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
           description: 'Phone numbers that MUST NEVER be messaged and will be added to mute_ai policy.',
         },
         maxCount: { type: Type.NUMBER, description: 'Max recipients when sending to leads (1-15).' },
+        autoContextCraft: {
+          type: Type.BOOLEAN,
+          description: 'When true (default for short knocks), scan A-to-Z chat history and craft natural continuous lines.',
+        },
+        strictLiteral: {
+          type: Type.BOOLEAN,
+          description: 'Set true if messageText must be sent verbatim without rewriting.',
+        },
       },
       required: ['messageText'],
+    },
+  },
+  {
+    name: 'resume_and_reply_chat',
+    description:
+      'Unpause/resume manual takeover pause for a specific contact/chat (or latest paused chat), scan A-to-Z history + exact last incoming SMS, and send (or draft) a context-continuous reply.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        targetPhoneOrName: {
+          type: Type.STRING,
+          description: 'Target phone number or contact name (optional; defaults to latest paused chat if omitted).',
+        },
+        instruction: {
+          type: Type.STRING,
+          description: 'Optional strict owner instruction on what to say when replying to their last SMS.',
+        },
+        replyToLastSms: {
+          type: Type.BOOLEAN,
+          description: 'Set true (default) to also draft & send a context-continuous reply to their last incoming SMS.',
+        },
+      },
     },
   },
   {
@@ -459,6 +508,8 @@ const AGENT_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
         agentRequireApproval: { type: Type.BOOLEAN, description: 'Require owner approval queue before outbound/destructive tools' },
         dailyBriefingEnabled: { type: Type.BOOLEAN, description: 'Send zero-token morning/night briefing to Self-Chat at 09:00 and 22:00 Asia/Dhaka' },
         microBurstReplyEnabled: { type: Type.BOOLEAN, description: 'Split replies into 2-4 ultra-short broken WhatsApp bubbles matching owner texting style' },
+        microBurstSpreadSec: { type: Type.NUMBER, description: 'Total staggered spread window in seconds across micro-burst bubbles (0-120s; e.g. 55 or 60 spreads 3-4 bubbles across ~1 minute; 0 = fast instant)' },
+        microBurstRandomizeDelays: { type: Type.BOOLEAN, description: 'true (default) = varied randomized gaps (e.g. 2s, 5s, 10s, 15s) across the spread window; false = even spacing' },
         ownerName: { type: Type.STRING },
         ownerProfession: { type: Type.STRING },
         ownerLocation: { type: Type.STRING },
@@ -1137,7 +1188,9 @@ export class AutonomousAgentEngine {
           const dispatched = await this.adapters.dispatchDirectDm({
             targets: targets.slice(0, maxCount),
             messageText,
-            originalInstruction: 'Autonomous Agent WhatsApp Dispatch',
+            originalInstruction: String(args.originalInstruction || messageText || 'Autonomous Agent WhatsApp Dispatch'),
+            autoContextCraft: typeof args.autoContextCraft === 'boolean' ? args.autoContextCraft : undefined,
+            strictLiteral: args.strictLiteral === true,
           });
           const deliveredOrDrafted = dispatched.deliveredCount + dispatched.draftCount > 0;
           return {
@@ -1146,6 +1199,23 @@ export class AutonomousAgentEngine {
               ? `Delivered ${dispatched.deliveredCount}, drafted ${dispatched.draftCount} (${dispatched.targetLabels.join(', ')})`
               : `Failed to deliver WhatsApp message to ${dispatched.targetLabels.join(', ') || 'target'}.`,
             data: dispatched as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'resume_and_reply_chat': {
+          if (!this.adapters.resumeAndReplyChat) {
+            return { ok: false, summary: 'Resume & reply adapter not wired.', data: {} };
+          }
+          const res = await this.adapters.resumeAndReplyChat({
+            targetPhoneOrName: typeof args.targetPhoneOrName === 'string' ? args.targetPhoneOrName.trim() : undefined,
+            instruction: typeof args.instruction === 'string' ? args.instruction.trim() : undefined,
+            replyToLastSms: args.replyToLastSms !== false,
+            bypassApproval: true,
+          });
+          return {
+            ok: res.ok,
+            summary: res.message,
+            data: res as unknown as Record<string, unknown>,
           };
         }
 
@@ -2060,12 +2130,12 @@ export class AutonomousAgentEngine {
       '- STRICT ISOLATION: Live public group & private DM replies sent on the owner\'s behalf ALWAYS run strictly on their existing rules, Bot Guard, Human Pacing, Cognitive Memory, and fixed failover — NEVER mix them with this control-plane engine.',
       'PHYSICAL & CONTROL OPERATING RULES:',
       '1. ALWAYS perform the requested real physical task immediately via tools — NEVER refuse legitimate requests or reply with empty promises without calling the tool.',
-      '2. WhatsApp Outreach & Messaging: Use `send_whatsapp_message` for direct messages/knocks to saved names, numbers, or Lead Vault leads (honoring `excludePhones`).',
+      '2. WhatsApp Outreach & Messaging: Use `send_whatsapp_message` for direct messages/knocks to saved names, numbers, or Lead Vault leads (honoring `excludePhones`). Use `resume_and_reply_chat` whenever asked to unpause/resume a paused chat and reply to their last incoming SMS.',
       '3. WhatsApp Groups: Use `manage_whatsapp_groups` for listing groups, kick/add/promote/demote/warn/reset_warn/mute_lock/unmute_unlock, anti-link/anti-sticker/anti-badword, group_mention/tagall/hidetag, and group summaries.',
       '4. Chrome Browser ("Hands & Feet"): Use `chrome_browser_task` whenever asked to open websites, browse, log in, sign up, click buttons, fill forms, or scrape JS pages; use `chrome_vault_inspect` to check browser/vault readiness.',
       '5. Web Research & Email Outreach: Use `web_search`, `smart_read_url`, `verify_whatsapp_leads`, and `send_email_outreach` to research leads/companies and send real emails.',
       '6. Media & Scheduling: Use `generate_image` to create AI images and deliver to Self-Chat; use `schedule_autonomous_mission` for timed or recurring runs.',
-      '7. Settings, Speed, Neuron & Undo: Use `configure_system_and_email` (Warn-Once -> Confirm-Override via `confirmedOverride: true`), `read_inbox_and_system` (list exact ON/OFF states + speed tips), `rollback_settings` ("আগের মতো করে দাও" / undo), and `settings_reset` (preserve contacts/schedules).',
+      '7. Settings, Micro-Burst Staggered Delays, Speed & Undo: Use `configure_system_and_email` directly for ALL tuning including `microBurstReplyEnabled`, `microBurstSpreadSec` (0–120s — e.g. 55 or 60 spreads 3–4 bubbles across ~1 minute), and `microBurstRandomizeDelays` (true = varied human gaps like 2s, 5s, 10s, 15s). NEVER claim micro-burst timing cannot be configured! Also supports `read_inbox_and_system`, `rollback_settings`, and `settings_reset`.',
       '8. Diagnostics & Scanning: Use `scan_chat_history` for conversations/contacts/groups, `check_api_health` for live Gemini/Groq/OpenRouter/HF probes, `algo_status` for state machine/approvals, and `liquid_control_status` for router ranking & policies.',
       '9. Use tools sequentially, NEVER fabricate tool outcomes (report exact failures honestly if any adapter or connection is down), and write the final report clearly in Bengali.',
       ...(isDryRun

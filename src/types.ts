@@ -164,6 +164,8 @@ export interface BotConfig {
   botStaticFallbackEnabled?: boolean;
   callAutoReplyEnabled?: boolean;
   microBurstReplyEnabled?: boolean;
+  microBurstSpreadSec?: number;
+  microBurstRandomizeDelays?: boolean;
   configUpdatedAt?: string;
 }
 

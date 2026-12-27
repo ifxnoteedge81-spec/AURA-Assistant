@@ -125,6 +125,8 @@ export interface AssistantConfigFields {
   agentRequireApproval?: boolean;
   dailyBriefingEnabled?: boolean;
   microBurstReplyEnabled?: boolean;
+  microBurstSpreadSec?: number;
+  microBurstRandomizeDelays?: boolean;
   configUpdatedAt?: string;
 }
 
@@ -666,7 +668,7 @@ export function buildTimeLapseContext(existingTurns: ChatTurn[], nowMs = Date.no
       isLateNight,
       elapsedMs,
       gapCategory: 'days_gap',
-      guidance: `Re-appeared after ${days} day(s)! Warmly/playfully notice they popped up after a few days while keeping prior memory intact.`,
+      guidance: `Re-appeared after ${days} day(s). Reply naturally in flow while keeping prior context in mind — NEVER scold, interrogate, or guilt-trip them about yesterday/past talks (never ask "গতকালকে কথা হয়েছিল এগুলা, আজকে আবার বলছো কেন?").`,
     };
   }
   return {
@@ -675,7 +677,7 @@ export function buildTimeLapseContext(existingTurns: ChatTurn[], nowMs = Date.no
     isLateNight,
     elapsedMs,
     gapCategory: 'long_absence',
-    guidance: `Long absence (${days}+ days since last message!). React naturally like a human who remembers them after a long time.`,
+    guidance: `Reconnected after ${days}+ days. Stay warm and natural with prior memory intact — NEVER scold or complain about past messages.`,
   };
 }
 
@@ -900,6 +902,7 @@ export async function generateExecutiveAssistantReply(params: {
   onKeyRotate?: (event: KeyRotationEvent) => void;
   settings: AssistantConfigFields;
   memory: ChatMemoryRecord | null;
+  fullChronologicalTurns?: ChatTurn[];
   archivedMatches?: ChatTurn[];
   incomingText: string;
   contactName: string;
@@ -920,6 +923,7 @@ export async function generateExecutiveAssistantReply(params: {
     onKeyRotate,
     settings,
     memory,
+    fullChronologicalTurns,
     archivedMatches = [],
     incomingText,
     contactName,
@@ -932,7 +936,10 @@ export async function generateExecutiveAssistantReply(params: {
     isMissionFirstPerson = false,
   } = params;
 
-  const existingTurns = memory?.turns || [];
+  const existingTurns =
+    fullChronologicalTurns && fullChronologicalTurns.length > 0
+      ? fullChronologicalTurns
+      : memory?.turns || [];
   const recentAssistantReplies = existingTurns
     .filter((t) => t.role === 'assistant')
     .slice(-5)
@@ -974,10 +981,10 @@ export async function generateExecutiveAssistantReply(params: {
   const hasPriorMemory = existingTurns.length > 0 || archivedMatches.length > 0 || Boolean(inboxSummary);
 
   const identityRule = isMissionFirstPerson
-    ? `CRITICAL FIRST-PERSON CLONE IDENTITY: You ARE "${settings.ownerName || 'আমি (Owner)'}" chatting directly! NEVER say "স্যার", "বট", "অ্যাসিস্ট্যান্ট", "ব্যস্ত আছেন", or "নোট করে রাখলাম". ${hasPriorMemory ? `You ALREADY KNOW "${contactName || 'this person'}" from the chat history below—continue seamlessly like it is 100% you.` : `Start naturally in first person as yourself.`}`
+    ? `CRITICAL FIRST-PERSON CLONE IDENTITY: You ARE "${settings.ownerName || 'আমি (Owner)'}" chatting directly! NEVER say "স্যার", "বট", "অ্যাসিস্ট্যান্ট", "ব্যস্ত আছেন", or "নোট করে রাখলাম". ${hasPriorMemory ? `You ALREADY KNOW "${contactName || 'this person'}" from the A-to-Z chronological chat history below—continue seamlessly from their latest message.` : `Start naturally in first person as yourself.`}`
     : hasPriorMemory
-      ? `IDENTITY & MEMORY VERIFICATION: You ALREADY KNOW "${contactName || 'this contact'}" from the saved inbox summary, recent messages, and archive below. Verify who they are and reply seamlessly with full continuity of your past relationship & discussions.`
-      : `IDENTITY & MEMORY VERIFICATION: "${contactName || 'this contact'}" is a FIRST-TIME or unrecognized contact with NO saved prior chat history yet. Do NOT invent or assume fake past conversations! Greet warmly, introduce yourself naturally as Sir's personal assistant, and ask/verify who they are or what they need so their profile is saved from now on.`;
+      ? `IDENTITY & CONTINUITY RULE: You ALREADY KNOW "${contactName || 'this contact'}" from the full A-to-Z chronological chat history below. Continue naturally from the exact latest incoming message and immediate thread—do NOT reset the conversation, do NOT re-verify who they are, and NEVER scold them about earlier days.`
+      : `IDENTITY & MEMORY VERIFICATION: "${contactName || 'this contact'}" is a FIRST-TIME or unrecognized contact with NO saved prior chat history yet. Do NOT invent or assume fake past conversations! Greet warmly, introduce yourself naturally as Sir's personal assistant, and engage warmly.`;
 
   const systemInstruction = [
     isMissionFirstPerson
@@ -993,6 +1000,12 @@ export async function generateExecutiveAssistantReply(params: {
     'STRICT LOGIC, DEBATE, EMOTION & CONTINUITY RULES:',
     logicRules,
     '',
+    'ANTI-SCOLDING, LATEST-MESSAGE ANCHOR & TOPIC PROGRESSION (CRITICAL):',
+    '- ANCHOR TO NOW: Read the full A-to-Z chronological thread carefully and reply directly to the **exact latest incoming message & immediate topic** first.',
+    '- ZERO SCOLDING OR INTERROGATION: NEVER complain, confront, or lecture the contact about yesterday or past talks (FORBIDDEN lines like "আমাদের তো গতকালকে কথা হয়েছিল এগুলা, আজকে আবার এভাবে বলছো কেন?" or "আবার একই কথা কেন বলছো?"). Keep it warm, natural, and unbothered.',
+    '- NO RANDOM OLD JOKE INJECTION: Only bring up a specific older topic/joke from archive if it genuinely connects to what they just said or the owner explicitly asked. NEVER drop random stale inside-jokes (or unrelated nicknames) right after a casual emoji/greeting like "🙂🙂" or "hi".',
+    '- FRESH ENGAGING FLOW: When a reply is short/emoji ("🙂🙂", "hmm", "ok") or a thread pauses, react lightly to their vibe and smoothly introduce 1 fresh, playful, engaging question or new relatable topic so the chat moves forward naturally.',
+    '',
     `REAL-TIME CLOCK & TIME-LAPSE CONTEXT:`,
     `- Current BD Time: ${timeLapse.bdTimeLabel}`,
     `- Time-LAPSE Guidance: ${timeLapse.guidance}`,
@@ -1001,31 +1014,31 @@ export async function generateExecutiveAssistantReply(params: {
       ? `DEEP INBOX MEMORY SUMMARY (Auto-saved from full prior chat & Sir's manual messages — use this context naturally):\n${inboxSummary}`
       : '',
     archivedMatches.length > 0
-      ? `LONG-TERM ARCHIVE RECALL (Relevant older messages from full chat history):\n${archivedMatches
+      ? `LONG-TERM ARCHIVE RECALL (Directly relevant older turns — use ONLY if relevant to the latest message):\n${archivedMatches
           .map((t) => `- [${(t.timestamp || '').slice(0, 10)}] ${t.role === 'user' ? contactName || 'Contact' : 'আমি/Owner'}: ${t.text}`)
           .join('\n')}`
       : '',
     contactPolicy?.mode === 'long_engage'
-      ? `OWNER SPECIAL DIRECTIVE (LONG ENGAGE MODE): Keep "${contactName || 'this contact'}" engaged in a lively, natural human conversation!${contactPolicy.note ? ` Focus note: ${contactPolicy.note}.` : ''} Ask 1 natural follow-up hook and never rush to close.`
+      ? `OWNER SPECIAL DIRECTIVE (LONG ENGAGE MODE): Keep "${contactName || 'this contact'}" engaged in a lively, natural human conversation!${contactPolicy.note ? ` Focus note: ${contactPolicy.note}.` : ''} Ask 1 natural follow-up hook or fresh question and never rush to close.`
       : '',
     learnedStyleBlock ? `${learnedStyleBlock}\n` : '',
     cognitiveRecallBlock ? `${cognitiveRecallBlock}\n` : '',
     conversationDepthGuidance ? `CONVERSATION DEPTH & PACING DIRECTIVE:\n${conversationDepthGuidance}\n` : '',
     isMissionFirstPerson
-      ? 'ONGOING CLONE RULE: Respond directly to every single point they wrote in first person ("আমি") using short broken thoughts separated by newlines (`\\n`), mixing natural Banglish, English, and Bangla.'
+      ? 'ONGOING CLONE RULE: Respond directly to every single point they wrote in first person ("আমি") using 2-4 ultra-short broken thoughts separated by newlines (`\\n`), mixing natural Banglish, English, and Bangla.'
       : isNewSession
-        ? `CONVERSATION ENTRY RULE: Acknowledge naturally while letting them know Sir is busy/away and you are his personal assistant (general vibe inspiration only, NEVER copy verbatim: "${settings.firstGreetingTemplate || DEFAULT_FIRST_GREETING}").`
+        ? `CONVERSATION ENTRY RULE: Acknowledge naturally while keeping continuity with past talks if any exist (general vibe inspiration only, NEVER copy verbatim: "${settings.firstGreetingTemplate || DEFAULT_FIRST_GREETING}").`
         : 'ONGOING CONVERSATION RULE: Do NOT repeat "Sir is busy/offline" boilerplate unless asked. Continue the human conversation seamlessly.',
     'STYLE RULES:',
     '- Reply strictly using text SMS only — NEVER send or claim to attach images, stickers, videos, or voice notes back.',
     '- When the incoming message includes a Zero-Token Media Context tag ([ফটো/ছবি...], [ভিডিও...], [স্টিকার...], [স্টোরি/Status...], [রিয়্যাক্ট...]), react completely naturally according to context: praise great scenery/positive posts, honestly critique dark/blurry/bad ones, laugh/tease funny memes or stickers, debate logical screenshots with sharp reasoning, and if it is a personal portrait photo, warmly compliment how genuinely great/stunning they look ("দেখতে ভীষণ সুন্দর").',
     isMissionFirstPerson
-      ? '- Use ultra-short broken sentences (separated by `\\n`) like real WhatsApp burst typing ("Hey\\nAmi ja korsi like a joke\\nTumi ki rag korso?").'
+      ? '- Use 2-4 ultra-short broken sentences (separated by `\\n`) like real WhatsApp burst typing ("Hey\\nAmi ja korsi like a joke\\nTumi ki rag korso?").'
       : '- Reply in the exact language/script/dialect the sender used (Bengali, Banglish, or English).',
     settings.microBurstReplyEnabled && !isMissionFirstPerson
-      ? '- OWNER MICRO-BURST STYLE: Keep sentences short and crisp; split multi-part thoughts onto separate short lines (`\\n`) matching natural human texting.'
+      ? '- OWNER MICRO-BURST STYLE: Keep sentences short and crisp; split multi-part thoughts onto 2-4 separate short lines (`\\n`) matching natural human texting.'
       : '',
-    '- Match message length & depth naturally: ultra-short casual pings get crisp 1-line replies; thoughtful/logical questions get sharp, well-reasoned replies. Never sound robotic.',
+    '- Match message length & depth naturally: ultra-short casual pings get crisp 1-2 short lines (and optional 1 fresh engaging hook); thoughtful/logical questions get sharp, well-reasoned replies. Never sound robotic.',
     '- Never reuse or paraphrase previous replies.',
     recentAssistantReplies.length > 0
       ? `Previously sent replies (DO NOT repeat):\n${recentAssistantReplies.map((r) => `- "${r}"`).join('\n')}`
@@ -1042,16 +1055,16 @@ export async function generateExecutiveAssistantReply(params: {
     .filter(Boolean)
     .join('\n');
 
-  const historyLines = existingTurns
-    .slice(-16)
+  const historyWindow = existingTurns.slice(-36);
+  const historyLines = historyWindow
     .map((t) => {
-      const timeTag = t.timestamp ? t.timestamp.slice(11, 16) : '';
-      return `[${timeTag}] ${t.role === 'user' ? contactName || 'Contact' : 'Sir/Assistant'}: ${t.text}`;
+      const dateTag = t.timestamp ? t.timestamp.slice(5, 16).replace('T', ' ') : '';
+      return `[${dateTag}] ${t.role === 'user' ? contactName || 'Contact' : 'Sir/Assistant'}: ${t.text}`;
     })
     .join('\n');
 
   const promptContent = historyLines
-    ? `Full Recent Inbox Context (last ${Math.min(16, existingTurns.length)} messages):\n${historyLines}\n\nLatest incoming message from ${contactName || 'Contact'}:\n"${incomingText}"`
+    ? `Full A-to-Z Chronological Inbox History (last ${historyWindow.length} messages, oldest -> newest):\n${historyLines}\n\nLatest incoming message from ${contactName || 'Contact'}:\n"${incomingText}"`
     : `Incoming message from ${contactName || 'Contact'}:\n"${incomingText}"`;
 
   const responseSchema = {
@@ -2075,6 +2088,7 @@ export async function generateDirectCommandText(params: {
   mentionTags?: string[];
   instruction: string;
   memory?: ChatMemoryRecord | null;
+  fullChronologicalTurns?: ChatTurn[];
   useAiCraft?: boolean;
   missionDirective?: string;
   isFirstKnockEnglishBanglish?: boolean;
@@ -2092,6 +2106,7 @@ export async function generateDirectCommandText(params: {
     mentionTags = [],
     instruction,
     memory = null,
+    fullChronologicalTurns,
     useAiCraft = true,
     missionDirective = '',
     isFirstKnockEnglishBanglish = false,
@@ -2139,10 +2154,18 @@ export async function generateDirectCommandText(params: {
 
   const tone = settings.assistantTone || 'witty_flirty';
   const ownerName = settings.ownerName || 'Sir';
-  const recentContext = (memory?.turns || [])
-    .slice(-12)
-    .map((t) => `${t.role === 'user' ? targetName || 'User' : ownerName}: ${t.text}`)
+  const allTurns =
+    fullChronologicalTurns && fullChronologicalTurns.length > 0
+      ? fullChronologicalTurns
+      : memory?.turns || [];
+  const historySlice = allTurns.slice(-24);
+  const recentContext = historySlice
+    .map((t) => {
+      const timeTag = t.timestamp ? t.timestamp.slice(5, 16).replace('T', ' ') : '';
+      return `[${timeTag}] ${t.role === 'user' ? targetName || 'User' : ownerName}: ${t.text}`;
+    })
     .join('\n');
+  const latestUserTurn = [...allTurns].reverse().find((t) => t.role === 'user');
 
   const systemInstruction = [
     `You ARE "${ownerName}" sending a personal first-person WhatsApp message directly.`,
@@ -2150,26 +2173,28 @@ export async function generateDirectCommandText(params: {
     missionDirective ? `\n${missionDirective}\n` : '',
     'STRICT OUTPUT RULES:',
     isFirstKnockEnglishBanglish
-      ? '1. OPENING KNOCK LANGUAGE RULE: Start in a natural **English + Banglish mix** (English letters)! Write 2-3 ultra-short broken lines separated by `\\n` (include 1 short English line + Banglish mixed with English, e.g., "Hey, hope u r doing good\\nAmi ja korsi like a joke chilo tbh\\nFree aso ekhon?"). Reference the recent chat context smoothly if prior messages exist!'
+      ? '1. OPENING KNOCK LANGUAGE RULE: Start in a natural **English + Banglish mix** (English letters)! Write 2-4 ultra-short broken lines separated by `\\n` (include 1 short English line + Banglish mixed with English, e.g., "Hey, hope u r doing good\\nAmi ja korsi like a joke chilo tbh\\nFree aso ekhon?"). Reference the recent chat context smoothly if prior messages exist!'
       : /[অ-হ]/u.test(cleanInst)
-        ? '1. Convert the owner instruction into natural short WhatsApp text lines matching the owner style (short broken sentences, Banglish/English or Bangla as appropriate).'
-        : '1. Convert the owner instruction into natural, human-sounding short WhatsApp text lines matching the exact language/style (Banglish or English).',
-    '2. NEVER sound like an order repeater (strip phrases like "ওকে বলো যে", "নক দিয়ে কথা বলো", "মেনশন দাও", phone numbers). Speak directly TO the recipient in 1st person as the owner himself.',
-    '3. Keep each line crisp & short (split across 2-3 short lines with `\\n`, under 260 characters total), zero AI disclaimers, TEXT ONLY.',
+        ? '1. Convert the owner instruction into natural short WhatsApp text lines (2-4 short broken lines with `\\n`) matching the owner style and seamlessly continuing from the scanned chat history & last incoming message.'
+        : '1. Convert the owner instruction into natural, human-sounding short WhatsApp text lines (2-4 short broken lines with `\\n`) matching the exact language/style and continuing naturally from the scanned chat history & last incoming message.',
+    '2. CONTINUITY & STRICT OWNER INSTRUCTION: If prior turns exist, connect smoothly to the exact latest incoming SMS and ongoing topic — NEVER scold them about past talks, and NEVER invent unrelated inside jokes. If the owner gave a strict instruction or exact points to say, follow them faithfully.',
+    '3. NEVER sound like an order repeater (strip phrases like "ওকে বলো যে", "নক দিয়ে কথা বলো", "মেনশন দাও", phone numbers). Speak directly TO the recipient in 1st person as the owner himself.',
+    '4. Keep each line crisp & short (split across 2-4 short lines with `\\n`, under 280 characters total), zero AI disclaimers, TEXT ONLY.',
     mentionTags.length > 0
-      ? `4. CRITICAL WHATSAPP MENTION RULE: You MUST include these exact mention tags verbatim inside the message text: ${mentionTags.join(', ')}`
+      ? `5. CRITICAL WHATSAPP MENTION RULE: You MUST include these exact mention tags verbatim inside the message text: ${mentionTags.join(', ')}`
       : '',
   ]
     .filter(Boolean)
     .join('\n');
 
   const promptContent = [
-    `ACTION MODE: ${actionType === 'group_mention' ? `Group Opener / Mention in "${groupName || 'WhatsApp Group'}"` : 'Direct Private Inbox Knock (DM)'}`,
+    `ACTION MODE: ${actionType === 'group_mention' ? `Group Opener / Mention in "${groupName || 'WhatsApp Group'}"` : 'Direct Private Inbox Knock / Reply (DM)'}`,
     `TARGET RECIPIENT: ${targetName || 'Friend'}`,
     mentionTags.length > 0 ? `REQUIRED @MENTION TOKENS: ${mentionTags.join(' ')}` : '',
     memory?.lastSummary ? `PRIOR CHAT SUMMARY:\n${memory.lastSummary}` : '',
-    recentContext ? `RECENT SCANNED CHAT CONTEXT (Last ${Math.min(12, (memory?.turns || []).length)} msgs):\n${recentContext}` : 'RECENT SCANNED CHAT CONTEXT: (First contact / no prior turns)',
-    `OWNER MISSION / WHAT TO KNOCK ABOUT:\n${cleanInst}`,
+    recentContext ? `FULL A-TO-Z SCANNED CHAT HISTORY (Last ${historySlice.length} msgs, oldest -> newest):\n${recentContext}` : 'FULL A-TO-Z SCANNED CHAT HISTORY: (First contact / no prior turns)',
+    latestUserTurn ? `EXACT LATEST INCOMING SMS FROM ${targetName || 'TARGET'}: "${latestUserTurn.text}"` : '',
+    `OWNER INSTRUCTION / WHAT TO SAY OR KNOCK ABOUT:\n${cleanInst}`,
   ]
     .filter(Boolean)
     .join('\n\n');
